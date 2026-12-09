@@ -9,13 +9,12 @@ import (
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 )
 
-// grpcWebHTTPFilter builds the listener-level grpc_web HTTP filter. It has no
-// configurable fields.
+// grpcWebHTTPFilter builds the listener-level grpc_web HTTP filter, disabled.
+// It has no configurable fields and no per-route config, so it is wrapped in
+// match_delegate (matchDelegateHTTPFilter); routes with a grpcweb middleware
+// enable it with matchDelegateRouteEnable.
 func grpcWebHTTPFilter() *hcmv3.HttpFilter {
-	return &hcmv3.HttpFilter{
-		Name:       grpcWebFilterName,
-		ConfigType: &hcmv3.HttpFilter_TypedConfig{TypedConfig: mustAny(&grpcwebv3.GrpcWeb{})},
-	}
+	return matchDelegateHTTPFilter(grpcWebFilterName, grpcWebFilterName, &grpcwebv3.GrpcWeb{})
 }
 
 // validateGRPCWebUpstream enforces that a route carrying a grpcweb

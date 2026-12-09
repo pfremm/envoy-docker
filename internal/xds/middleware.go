@@ -44,7 +44,11 @@ func applyRouteMiddlewares(er *routev3.Route, chain []model.Middleware) error {
 	if er.TypedPerFilterConfig != nil {
 		delete(er.TypedPerFilterConfig, mutationFilterName)
 		delete(er.TypedPerFilterConfig, corsFilterName)
-		delete(er.TypedPerFilterConfig, compressorFilterName)
+		for name := range er.TypedPerFilterConfig {
+			if strings.HasPrefix(name, compressorFilterName+".") {
+				delete(er.TypedPerFilterConfig, name)
+			}
+		}
 		delete(er.TypedPerFilterConfig, bufferFilterName)
 		delete(er.TypedPerFilterConfig, bufferLimitFilterName)
 		delete(er.TypedPerFilterConfig, grpcWebFilterName)
@@ -97,10 +101,22 @@ func applyRouteMiddlewares(er *routev3.Route, chain []model.Middleware) error {
 			er.TypedPerFilterConfig[bufferFilterName] = bufferRouteFilterConfig(m.Buffering)
 			er.TypedPerFilterConfig[bufferLimitFilterName] = bufferLimitRouteFilterConfig(m.Buffering)
 		case m.Compress != nil:
-			// Compression is listener-level in Envoy v1.37; per-route config is too limited.
-			// Handled in planSecurity/listener assembly instead.
+			// Enable the (listener-disabled) compressor pair matching this
+			// middleware's settings; non-default settings have their own
+			// pair (planSecurity collects them, buildCompressorFilters).
+			if er.TypedPerFilterConfig == nil {
+				er.TypedPerFilterConfig = map[string]*anypb.Any{}
+			}
+			gzipName, brotliName := compressorFilterNames(m.Compress)
+			er.TypedPerFilterConfig[gzipName] = compressorRouteEnable()
+			if brotliSupported() {
+				er.TypedPerFilterConfig[brotliName] = compressorRouteEnable()
+			}
 		case m.GRPCWeb != nil:
-			// gRPC-Web is listener-level; handled in planSecurity/listener assembly.
+			if er.TypedPerFilterConfig == nil {
+				er.TypedPerFilterConfig = map[string]*anypb.Any{}
+			}
+			er.TypedPerFilterConfig[grpcWebFilterName] = matchDelegateRouteEnable()
 		case m.CircuitBreaker != nil:
 			// Circuit breakers are cluster-scoped; handled in cluster building.
 		case m.Errors != nil:
