@@ -1347,8 +1347,14 @@ func acmeSDSConfigSource(clusterName string) *corev3.ConfigSource {
 // The only way this fails is a programming error (e.g. a nil message), so a
 // panic here surfaces a bug immediately rather than needing to be threaded
 // through every caller as a runtime error.
+//
+// The marshaling is deterministic: an Any carries opaque bytes, and map
+// fields inside it (jwt_authn providers, RBAC policies, ...) would otherwise
+// serialize in random order, so an unchanged resource could differ byte for
+// byte between two snapshot builds.
 func mustAny(msg proto.Message) *anypb.Any {
-	any, err := anypb.New(msg)
+	any := &anypb.Any{}
+	err := anypb.MarshalFrom(any, msg, proto.MarshalOptions{Deterministic: true})
 	if err != nil {
 		panic(fmt.Sprintf("xds: marshaling %T: %v", msg, err))
 	}
