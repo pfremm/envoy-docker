@@ -451,6 +451,8 @@ func basicAuthRemovePerRoute() *luav3.LuaPerRoute {
 //   - authrequestheaders lists further client headers to forward.
 //   - authresponseheaders / authresponseheaderregex list successful auth
 //     response headers to copy into the upstream request.
+//   - Envoy matches header names lowercased: exact names are matched
+//     case-insensitively, regexes see the lowercased name.
 func extAuthzPerRoute(clusterName string, fa *model.ForwardAuthMiddleware) *extauthzv3.ExtAuthzPerRoute {
 	httpService := &extauthzv3.HttpService{
 		ServerUri: &corev3.HttpUri{
@@ -503,13 +505,16 @@ func authServicePathPrefix(fa *model.ForwardAuthMiddleware) string {
 	return ""
 }
 
-// stringMatcherList builds a ListStringMatcher from exact-match names and
-// regex patterns.
+// stringMatcherList builds a ListStringMatcher of HTTP header names from
+// exact-match names and regex patterns. Envoy matches these against
+// lowercased header names, so exact names match case-insensitively; regexes
+// are passed through unchanged and see the lowercased name.
 func stringMatcherList(exact, regex []string) *matcherv3.ListStringMatcher {
 	lsm := &matcherv3.ListStringMatcher{}
 	for _, e := range exact {
 		lsm.Patterns = append(lsm.Patterns, &matcherv3.StringMatcher{
 			MatchPattern: &matcherv3.StringMatcher_Exact{Exact: e},
+			IgnoreCase:   true,
 		})
 	}
 	for _, r := range regex {

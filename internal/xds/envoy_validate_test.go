@@ -184,6 +184,57 @@ func TestEnvoyValidatesHTTPSStaticRoutes(t *testing.T) {
 	runEnvoyValidate(t, envoyBin, dir, snap)
 }
 
+// TestEnvoyValidatesForwardAuthHeaders renders a forwardauth router with
+// mixed-case authrequestheaders/authresponseheaders (case-insensitive exact
+// matchers), an authresponseheaderregex and trustforwardheader next to a
+// public router, and runs `envoy --mode validate` on it. Same environment as
+// TestEnvoyValidatesHTTPSStaticRoutes.
+func TestEnvoyValidatesForwardAuthHeaders(t *testing.T) {
+	envoyBin := os.Getenv("ENVOY_BIN")
+	if envoyBin == "" {
+		t.Skip("ENVOY_BIN not set")
+	}
+	dir := os.Getenv("ENVOY_VALIDATE_DIR")
+	if dir == "" {
+		dir = t.TempDir()
+	} else if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	httpsPort := envPort(t, "ENVOY_VALIDATE_HTTPS_PORT", 18443)
+	httpPort := envPort(t, "ENVOY_VALIDATE_HTTP_PORT", 18080)
+	upstreamPort := envPort(t, "ENVOY_VALIDATE_UPSTREAM_PORT", 1)
+
+	fa := model.Middleware{Name: "fa", ForwardAuth: &model.ForwardAuthMiddleware{
+		Address:                 "http://127.0.0.1:9/check",
+		TrustForwardHeader:      true,
+		AuthRequestHeaders:      []string{"X-Custom-Req"},
+		AuthResponseHeaders:     []string{"X-User", "Remote-Groups"},
+		AuthResponseHeaderRegex: []string{"(?i)^X-Auth-.*"},
+	}}
+	route := func(name string, mws ...model.Middleware) model.Route {
+		r := model.Route{
+			Subdomain: name, RouterName: name, Source: model.SourceDocker,
+			Endpoints: []model.Endpoint{{Address: "127.0.0.1", Port: upstreamPort}},
+		}
+		for _, mw := range mws {
+			r.MiddlewareNames = append(r.MiddlewareNames, mw.Name)
+		}
+		r.Middlewares = mws
+		return r
+	}
+	snap, err := xds.BuildSnapshotForConfig("1", model.HTTPConfiguration{Routes: map[string]model.Route{
+		"app": route("app", fa),
+		"www": route("www"),
+	}, Middlewares: map[string]model.Middleware{"fa": fa}}, xds.Config{
+		BaseDomain: "example.com", HTTPPort: httpPort, HTTPSPort: httpsPort,
+		CertSecretName: "cert", ACMESDSClusterName: "acme",
+	})
+	if err != nil {
+		t.Fatalf("BuildSnapshotForConfig: %v", err)
+	}
+	runEnvoyValidate(t, envoyBin, dir, snap)
+}
+
 // runEnvoyValidate writes snap as a static bootstrap (bootstrap.json in dir,
 // listener certificate from dir/tls.crt+tls.key, generated if absent) and
 // runs `envoy --mode validate` on it.

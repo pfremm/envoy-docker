@@ -820,3 +820,47 @@ var _ = durationpb.New
 var _ = matcherv3.StringMatcher{}
 var _ = endpointv3.LbEndpoint{}
 var _ = corev3.Address{}
+
+// matchesHeaderName evaluates an exact StringMatcher the way Envoy's
+// ext_authz does: against the lowercased header name, honouring ignore_case.
+func matchesHeaderName(p *matcherv3.StringMatcher, lowerName string) bool {
+	if p.GetIgnoreCase() {
+		return strings.EqualFold(p.GetExact(), lowerName)
+	}
+	return p.GetExact() == lowerName
+}
+
+// Envoy lowercases header names before matching allowed_headers and
+// allowed_upstream_headers, so mixed-case authrequestheaders and
+// authresponseheaders must still match.
+func TestForwardAuthHeaderNamesMatchCaseInsensitively(t *testing.T) {
+	per := extAuthzPerRoute("auth-fa", &model.ForwardAuthMiddleware{
+		Address:             "http://auth:9000",
+		TrustForwardHeader:  true,
+		AuthRequestHeaders:  []string{"X-Custom-Req"},
+		AuthResponseHeaders: []string{"X-User", "Remote-Groups"},
+	})
+	hsvc := per.GetCheckSettings().GetHttpService()
+	for _, tc := range []struct {
+		list  string
+		pats  []*matcherv3.StringMatcher
+		names []string
+	}{
+		{"allowed_headers", hsvc.GetAuthorizationRequest().GetAllowedHeaders().GetPatterns(),
+			[]string{"x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-custom-req"}},
+		{"allowed_upstream_headers", hsvc.GetAuthorizationResponse().GetAllowedUpstreamHeaders().GetPatterns(),
+			[]string{"x-user", "remote-groups"}},
+	} {
+		if len(tc.pats) != len(tc.names) {
+			t.Fatalf("%s: %d patterns, want %d", tc.list, len(tc.pats), len(tc.names))
+		}
+		for i, p := range tc.pats {
+			if !p.GetIgnoreCase() {
+				t.Errorf("%s[%d] (%q): ignore_case not set", tc.list, i, p.GetExact())
+			}
+			if !matchesHeaderName(p, tc.names[i]) {
+				t.Errorf("%s[%d] (%q) does not match lowercased name %q", tc.list, i, p.GetExact(), tc.names[i])
+			}
+		}
+	}
+}
