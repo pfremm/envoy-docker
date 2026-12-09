@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net"
+	"time"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	clusterservice "github.com/envoyproxy/go-control-plane/envoy/service/cluster/v3"
@@ -62,8 +63,34 @@ func (s *Server) Serve(ln net.Listener) error {
 	return s.grpc.Serve(ln)
 }
 
-// GracefulStop stops accepting new streams and waits for existing ones to
-// finish.
+// DefaultGracefulStopTimeout is how long GracefulStop waits for open
+// streams to finish before forcibly closing them.
+const DefaultGracefulStopTimeout = 5 * time.Second
+
+// GracefulStop is GracefulStopTimeout with DefaultGracefulStopTimeout.
 func (s *Server) GracefulStop() {
-	s.grpc.GracefulStop()
+	s.GracefulStopTimeout(DefaultGracefulStopTimeout)
+}
+
+// GracefulStopTimeout stops accepting new streams and waits up to d for
+// existing ones to finish, then forcibly closes whatever is still open. ADS
+// streams never end on their own while Envoy is connected, so an unbounded
+// grpc GracefulStop would hang shutdown indefinitely.
+func (s *Server) GracefulStopTimeout(d time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		s.grpc.GracefulStop()
+		close(done)
+	}()
+
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		// Stop cancels the remaining streams, which also unblocks the
+		// pending GracefulStop.
+		s.grpc.Stop()
+		<-done
+	}
 }
