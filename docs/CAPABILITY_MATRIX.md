@@ -18,5 +18,7 @@ entries below describe behavior rather than claiming wire-compatible
 | Docker weighted services | Supported | Indexed definitions are sorted and validated; cycles and malformed children are isolated to referencing routers. |
 | Listener-stable middleware changes | Supported | The HTTPS filter chain is fixed; routers using middlewares or SSO change only RDS/CDS/EDS, so open connections (WebSockets included) are not drained. Remaining listener triggers: operator config, `ipstrategy`, a new non-default `compress` setting, a new `basicauth.headerfield`. |
 | Mixed BasicAuth / compress coverage | Supported | BasicAuth, compression and gRPC-Web apply only to routes that reference them; routes with different compress settings or BasicAuth header fields coexist. |
+| Docker event-driven reload | Supported | Only lifecycle actions (start, die, stop, kill, destroy, rename, update, pause, unpause, health_status) rescan; healthcheck `exec_*` events are ignored. Bursts are debounced (`DOCKER_EVENT_DEBOUNCE`, default 300ms, capped at 10x) and `RESYNC_INTERVAL` remains as a fallback. |
+| Snapshot versioning | Supported | Versions are a content hash of the resources; unchanged rebuilds are not re-pushed to Envoy. |
 | Plain named HTTP entrypoints | Not supported | Named HTTP listeners terminate TLS; the legacy HTTP port remains redirect-only. |
 | Native `traefik.*` labels | Not supported | Use the documented `envoy.*` namespace. |

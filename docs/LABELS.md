@@ -576,6 +576,42 @@ rule-based virtual host joins that virtual host and is ordered by the shared
 precedence rules above. With no rule-based routes at all, the configuration
 is exactly the legacy shape (one virtual host per subdomain, no catch-all).
 
+## Docker events and config reload
+
+The control plane rescans every container on the Docker socket and rebuilds
+the whole Envoy configuration (Docker routes merged with the static routes
+loaded at startup, plus the SSO profiles, which are re-read on each build):
+
+- **at startup**, immediately;
+- **after relevant container events.** Only the container actions `start`,
+  `die`, `stop`, `kill`, `destroy`, `rename`, `update`, `pause`, `unpause`
+  and `health_status` (e.g. `health_status: unhealthy`) trigger a rescan.
+  They are requested as a server-side filter on the event stream and
+  checked again client-side. Other events, notably the
+  `exec_create`/`exec_start`/`exec_die` events every healthcheck emits, are
+  ignored (logged at debug level only);
+- **every `RESYNC_INTERVAL`** (default `30s`), as a fallback for missed
+  events.
+
+Relevant events are coalesced by a trailing debounce of
+`DOCKER_EVENT_DEBOUNCE` (a Go duration, default `300ms`): the first event
+starts the window, and each further event within it restarts the window.
+So that continuous churn cannot defer an update forever, the rescan runs
+at most 10x `DOCKER_EVENT_DEBOUNCE` (3s at the default) after the first
+event of a burst. `DOCKER_EVENT_DEBOUNCE=0` disables debouncing: every
+relevant event rescans immediately. Negative or unparseable values are
+rejected at startup. A `RESYNC_INTERVAL` tick that fires while a debounced
+rescan is pending runs immediately and replaces it.
+
+**Snapshot version.** The xDS snapshot version is a hash of its content:
+the first 16 hex characters of a sha256 over every resource, ordered by
+type URL and then resource name, each serialized deterministically. A
+rebuild that produces exactly the same resources (a resync with no change,
+or an event that changed nothing routable) is not re-sent to Envoy; only a
+changed configuration logs `published snapshot` and is pushed. The info
+page shows the current hash as its snapshot version and refreshes on every
+successful build.
+
 ## Static YAML config
 
 For non-Docker backends, routes can be declared in a YAML file (path from
@@ -910,8 +946,10 @@ sso_profiles:
   it. A router naming an unknown or invalid profile, or any profile while
   `SSO_CONFIG_PATH` is unset or unparseable, is skipped with a warning (it is
   not served unprotected). The file is re-read on every snapshot build
-  (docker events and every `RESYNC_INTERVAL`), so edits apply without a
-  restart.
+  (relevant docker events and every `RESYNC_INTERVAL`, see
+  [Docker events and config reload](#docker-events-and-config-reload)), so
+  edits apply without a restart. A build whose output is unchanged is not
+  re-sent to Envoy.
 
 All generated HTTPS route configurations also add
 `Strict-Transport-Security: max-age=31536000; includeSubDomains` to responses
