@@ -52,6 +52,13 @@ type Config struct {
 	// container state, in addition to reacting to docker events.
 	ResyncInterval time.Duration
 
+	// DockerEventDebounce is the trailing debounce window applied to
+	// relevant docker container events before a rescan: a burst of events
+	// within the window triggers a single scan (capped at
+	// dockerwatch.MaxWaitFactor times the window). Zero disables
+	// debouncing, so every relevant event rescans immediately.
+	DockerEventDebounce time.Duration
+
 	// InfoEndpointEnabled turns on a read-only HTML page showing the
 	// current discovered/configured routes. Off by default.
 	InfoEndpointEnabled bool
@@ -92,13 +99,14 @@ type Config struct {
 
 func Load() (Config, error) {
 	cfg := Config{
-		HTTPPort:           80,
-		HTTPSPort:          443,
-		XDSPort:            18000,
-		CertSecretName:     "wildcard-cert",
-		ACMESDSClusterName: "acme_sds_cluster",
-		ResyncInterval:     30 * time.Second,
-		InfoPort:           9902,
+		HTTPPort:            80,
+		HTTPSPort:           443,
+		XDSPort:             18000,
+		CertSecretName:      "wildcard-cert",
+		ACMESDSClusterName:  "acme_sds_cluster",
+		ResyncInterval:      30 * time.Second,
+		DockerEventDebounce: 300 * time.Millisecond,
+		InfoPort:            9902,
 	}
 
 	cfg.BaseDomain = os.Getenv("BASE_DOMAIN")
@@ -136,6 +144,17 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("RESYNC_INTERVAL: %w", err)
 		}
 		cfg.ResyncInterval = d
+	}
+
+	if v := os.Getenv("DOCKER_EVENT_DEBOUNCE"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("DOCKER_EVENT_DEBOUNCE: %w", err)
+		}
+		if d < 0 {
+			return Config{}, fmt.Errorf("DOCKER_EVENT_DEBOUNCE: must not be negative, got %q (use 0 to disable debouncing)", v)
+		}
+		cfg.DockerEventDebounce = d
 	}
 
 	if v := os.Getenv("INFO_ENDPOINT_ENABLED"); v != "" {

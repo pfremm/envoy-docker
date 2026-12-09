@@ -1,6 +1,6 @@
 // Package dockerwatch watches the Docker socket for containers carrying
 // envoy.* labels and turns them into a routing table, updating it on
-// container lifecycle events.
+// (filtered, debounced) container lifecycle events.
 package dockerwatch
 
 import (
@@ -13,7 +13,6 @@ import (
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/events"
-	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/client"
 
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
@@ -28,10 +27,13 @@ type Watcher struct {
 	cli            *client.Client
 	defaultNetwork string
 	resyncInterval time.Duration
+	eventDebounce  time.Duration
 	logger         *slog.Logger
 }
 
-func New(dockerHost, defaultNetwork string, resyncInterval time.Duration, logger *slog.Logger) (*Watcher, error) {
+// New creates a Watcher. eventDebounce is the trailing debounce window for
+// container events (0 rescans on every relevant event immediately).
+func New(dockerHost, defaultNetwork string, resyncInterval, eventDebounce time.Duration, logger *slog.Logger) (*Watcher, error) {
 	opts := []client.Opt{client.FromEnv, client.WithAPIVersionNegotiation()}
 	if dockerHost != "" {
 		opts = append(opts, client.WithHost(dockerHost))
@@ -44,6 +46,7 @@ func New(dockerHost, defaultNetwork string, resyncInterval time.Duration, logger
 		cli:            cli,
 		defaultNetwork: defaultNetwork,
 		resyncInterval: resyncInterval,
+		eventDebounce:  eventDebounce,
 		logger:         logger,
 	}, nil
 }
@@ -53,9 +56,10 @@ func (w *Watcher) Close() error {
 }
 
 // Run watches docker container state and sends the current full route map
-// on updates whenever it changes: once at startup, on every container
-// lifecycle event, and periodically as a fallback in case an event is
-// missed. It blocks until ctx is cancelled, closing updates on return.
+// on updates whenever it changes: once at startup, after relevant container
+// lifecycle events (debounced, see eventLoop), and periodically as a
+// fallback in case an event is missed. It blocks until ctx is cancelled,
+// closing updates on return.
 func (w *Watcher) Run(ctx context.Context, updates chan<- model.Configuration) error {
 	defer close(updates)
 
@@ -80,33 +84,10 @@ func (w *Watcher) Run(ctx context.Context, updates chan<- model.Configuration) e
 	ticker := time.NewTicker(w.resyncInterval)
 	defer ticker.Stop()
 
-	evFilter := filters.NewArgs(filters.Arg("type", string(events.ContainerEventType)))
-	evCh, errCh := w.cli.Events(ctx, events.ListOptions{Filters: evFilter})
+	evCh, errCh := w.cli.Events(ctx, events.ListOptions{Filters: eventFilters()})
 
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-			if !resync() {
-				return ctx.Err()
-			}
-		case _, ok := <-evCh:
-			if !ok {
-				return fmt.Errorf("docker event stream closed unexpectedly")
-			}
-			if !resync() {
-				return ctx.Err()
-			}
-		case err, ok := <-errCh:
-			if !ok {
-				continue
-			}
-			if err != nil {
-				w.logger.Error("docker event stream error, relying on periodic resync", "error", err)
-			}
-		}
-	}
+	loop := eventLoop{debounce: w.eventDebounce, clock: realClock{}, logger: w.logger}
+	return loop.run(ctx, evCh, errCh, ticker.C, resync)
 }
 
 type mergeAction int

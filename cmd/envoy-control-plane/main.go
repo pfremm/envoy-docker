@@ -51,7 +51,7 @@ func run(logger *slog.Logger) error {
 	}
 	logger.Info("loaded static routes", "count", len(staticRoutes))
 
-	watcher, err := dockerwatch.New(cfg.DockerHost, cfg.DockerNetwork, cfg.ResyncInterval, logger)
+	watcher, err := dockerwatch.New(cfg.DockerHost, cfg.DockerNetwork, cfg.ResyncInterval, cfg.DockerEventDebounce, logger)
 	if err != nil {
 		return fmt.Errorf("creating docker watcher: %w", err)
 	}

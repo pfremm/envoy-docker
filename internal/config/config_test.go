@@ -4,6 +4,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func withEnv(t *testing.T, values map[string]string, fn func()) {
@@ -43,4 +44,38 @@ func TestLoadRejectsDefaultHTTPHTTPSPortCollision(t *testing.T) {
 			t.Fatalf("err=%v", err)
 		}
 	})
+}
+
+func TestLoadDockerEventDebounce(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string
+		want    time.Duration
+		wantErr string
+	}{
+		{name: "default", value: "", want: 300 * time.Millisecond},
+		{name: "custom", value: "1s", want: time.Second},
+		{name: "zero disables", value: "0", want: 0},
+		{name: "negative", value: "-1s", wantErr: "must not be negative"},
+		{name: "invalid", value: "soon", wantErr: "DOCKER_EVENT_DEBOUNCE"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			withEnv(t, map[string]string{"BASE_DOMAIN": "example.com", "DOCKER_EVENT_DEBOUNCE": tt.value}, func() {
+				cfg, err := Load()
+				if tt.wantErr != "" {
+					if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+						t.Fatalf("err=%v, want containing %q", err, tt.wantErr)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if cfg.DockerEventDebounce != tt.want {
+					t.Fatalf("DockerEventDebounce=%v, want %v", cfg.DockerEventDebounce, tt.want)
+				}
+			})
+		})
+	}
 }
