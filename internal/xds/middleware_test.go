@@ -111,10 +111,17 @@ func TestCompileReplacePathRegexUsesNativeRE2(t *testing.T) {
 }
 
 func TestBuildSnapshotForConfigRejectsUnknownMiddlewareReference(t *testing.T) {
-	cfg := model.HTTPConfiguration{Routes: map[string]model.Route{"app": {Subdomain: "app", RouterName: "web", Endpoints: []model.Endpoint{{Address: "10.0.0.1", Port: 8080}}, MiddlewareNames: []string{"missing"}}}}
-	if _, err := BuildSnapshotForConfig("1", cfg, Config{BaseDomain: "example.com", HTTPPort: 80, HTTPSPort: 443}); err == nil || !strings.Contains(err.Error(), "missing") {
-		t.Fatalf("expected actionable unknown middleware error, got %v", err)
+	cfg := model.HTTPConfiguration{Routes: map[string]model.Route{
+		"app":   {Subdomain: "app", RouterName: "web", Endpoints: []model.Endpoint{{Address: "10.0.0.1", Port: 8080}}, MiddlewareNames: []string{"missing"}},
+		"other": {Subdomain: "other", RouterName: "other", Endpoints: []model.Endpoint{{Address: "10.0.0.2", Port: 8080}}},
+	}}
+	base, logs := rejectTestConfig()
+	snap, err := BuildSnapshotForConfig("1", cfg, base)
+	if err != nil {
+		t.Fatalf("unknown middleware must reject only its router: %v", err)
 	}
+	assertRouters(t, snap, []string{"other"}, []string{"web", "app"})
+	assertRejectionLogged(t, logs, "web", `unknown middleware \"missing\"`)
 }
 
 func TestNoMiddlewarePreservesLegacyRouteShape(t *testing.T) {

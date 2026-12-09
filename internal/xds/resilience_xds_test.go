@@ -134,10 +134,14 @@ func TestBuildSnapshotForConfig_GRPCWebRejectsNonHTTP2Upstream(t *testing.T) {
 			"svc": {Name: "svc", Endpoints: []model.Endpoint{{Address: "10.0.0.1", Port: 8080}}, Protocol: model.ProtocolHTTP1},
 		},
 	}
-	_, err := BuildSnapshotForConfig("1", cfg, Config{BaseDomain: "example.com", HTTPPort: 80, HTTPSPort: 443})
-	if err == nil || !strings.Contains(err.Error(), "grpcweb") {
-		t.Fatalf("expected grpcweb upstream protocol validation error, got %v", err)
+	cfg.Routes["other"] = model.Route{Subdomain: "other", RouterName: "other", ServiceName: "svc"}
+	base, logs := rejectTestConfig()
+	snap, err := BuildSnapshotForConfig("1", cfg, base)
+	if err != nil {
+		t.Fatalf("grpcweb upstream problem must reject only its router: %v", err)
 	}
+	assertRouters(t, snap, []string{"other"}, []string{"web"})
+	assertRejectionLogged(t, logs, "web", "grpcweb middleware requires")
 }
 
 func TestBuildSnapshotForConfig_GRPCWebRejectsLegacyRoute(t *testing.T) {
@@ -148,10 +152,14 @@ func TestBuildSnapshotForConfig_GRPCWebRejectsLegacyRoute(t *testing.T) {
 		},
 		Services: map[string]model.HTTPService{},
 	}
-	_, err := BuildSnapshotForConfig("1", cfg, Config{BaseDomain: "example.com", HTTPPort: 80, HTTPSPort: 443})
-	if err == nil {
-		t.Fatal("expected error for legacy route with grpcweb")
+	cfg.Routes["other"] = model.Route{Subdomain: "other", RouterName: "other", Endpoints: []model.Endpoint{{Address: "10.0.0.2", Port: 8080}}}
+	base, logs := rejectTestConfig()
+	snap, err := BuildSnapshotForConfig("1", cfg, base)
+	if err != nil {
+		t.Fatalf("grpcweb on a legacy route must reject only its router: %v", err)
 	}
+	assertRouters(t, snap, []string{"other"}, []string{"web", "app"})
+	assertRejectionLogged(t, logs, "web", "grpcweb middleware requires a named HTTP service")
 }
 
 // --- Circuit breakers: cluster-scoped CDS, variant derivation + dedup ---
@@ -270,10 +278,14 @@ func TestBuildSnapshotForConfig_CircuitBreakerRejectsWeightedService(t *testing.
 			"rollout": {Name: "rollout", Weighted: []model.WeightedService{{Name: "blue", Weight: 1}, {Name: "green", Weight: 1}}},
 		},
 	}
-	_, err := BuildSnapshotForConfig("1", cfg, Config{BaseDomain: "example.com", HTTPPort: 80, HTTPSPort: 443})
-	if err == nil || !strings.Contains(err.Error(), "weighted-service") {
-		t.Fatalf("expected weighted-service rejection, got %v", err)
+	cfg.Routes["other"] = model.Route{Subdomain: "other", RouterName: "other", ServiceName: "rollout"}
+	base, logs := rejectTestConfig()
+	snap, err := BuildSnapshotForConfig("1", cfg, base)
+	if err != nil {
+		t.Fatalf("circuitbreaker on a weighted service must reject only its router: %v", err)
 	}
+	assertRouters(t, snap, []string{"other"}, []string{"web"})
+	assertRejectionLogged(t, logs, "web", "weighted-service")
 }
 
 // --- Error pages: RDS internal redirect + recursion rejection ---
@@ -352,10 +364,13 @@ func TestBuildSnapshotForConfig_ErrorsRecursionRejected(t *testing.T) {
 			"errpage": {Name: "errpage", Endpoints: []model.Endpoint{{Address: "10.0.0.9", Port: 9999}}},
 		},
 	}
-	_, err := BuildSnapshotForConfig("1", cfg, Config{BaseDomain: "example.com", HTTPPort: 80, HTTPSPort: 443})
-	if err == nil || !strings.Contains(err.Error(), "recursive") {
-		t.Fatalf("expected recursion rejection, got %v", err)
+	base, logs := rejectTestConfig()
+	snap, err := BuildSnapshotForConfig("1", cfg, base)
+	if err != nil {
+		t.Fatalf("errors recursion must reject only the recursive router: %v", err)
 	}
+	assertRouters(t, snap, []string{"web"}, []string{"errpage-route"})
+	assertRejectionLogged(t, logs, "errpage-route", "recursive")
 }
 
 func TestBuildSnapshotForConfig_ErrorsUnresolvableServiceRejected(t *testing.T) {
@@ -368,10 +383,14 @@ func TestBuildSnapshotForConfig_ErrorsUnresolvableServiceRejected(t *testing.T) 
 			"api": {Name: "api", Endpoints: []model.Endpoint{{Address: "10.0.0.1", Port: 8080}}},
 		},
 	}
-	_, err := BuildSnapshotForConfig("1", cfg, Config{BaseDomain: "example.com", HTTPPort: 80, HTTPSPort: 443})
-	if err == nil || !strings.Contains(err.Error(), "not a named HTTP service") {
-		t.Fatalf("expected unresolvable errors.service rejection, got %v", err)
+	cfg.Routes["other"] = model.Route{Subdomain: "other", RouterName: "other", ServiceName: "api"}
+	base, logs := rejectTestConfig()
+	snap, err := BuildSnapshotForConfig("1", cfg, base)
+	if err != nil {
+		t.Fatalf("unresolvable errors.service must reject only its router: %v", err)
 	}
+	assertRouters(t, snap, []string{"other"}, []string{"web"})
+	assertRejectionLogged(t, logs, "web", "not a named HTTP service")
 }
 
 // --- Composed filter ordering across all resilience/protocol filters ---

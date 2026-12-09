@@ -167,10 +167,16 @@ func TestBuildSnapshotForConfigKeepsPoliciesPerRouterSharingService(t *testing.T
 
 func TestBuildSnapshotForConfigRejectsUnknownAndCycle(t *testing.T) {
 	base := Config{BaseDomain: "example.com", HTTPPort: 80, HTTPSPort: 443}
-	_, err := BuildSnapshotForConfig("1", model.HTTPConfiguration{Routes: map[string]model.Route{"app": {Subdomain: "app", ServiceName: "missing"}}, Services: map[string]model.HTTPService{}}, base)
-	if err == nil {
-		t.Fatal("expected unknown service error")
+	// An unknown service is a router-level label problem: only that router
+	// is rejected.
+	snap, err := BuildSnapshotForConfig("1", model.HTTPConfiguration{Routes: map[string]model.Route{
+		"app":   {Subdomain: "app", RouterName: "app", ServiceName: "missing"},
+		"other": {Subdomain: "other", RouterName: "other", Endpoints: []model.Endpoint{{Address: "10.0.0.1", Port: 8080}}},
+	}, Services: map[string]model.HTTPService{}}, base)
+	if err != nil {
+		t.Fatalf("unknown service must reject only its router: %v", err)
 	}
+	assertRouters(t, snap, []string{"other"}, []string{"app"})
 	_, err = BuildSnapshotForConfig("1", model.HTTPConfiguration{Routes: map[string]model.Route{}, Services: map[string]model.HTTPService{"a": {Name: "a", Weighted: []model.WeightedService{{Name: "b", Weight: 1}}}, "b": {Name: "b", Weighted: []model.WeightedService{{Name: "a", Weight: 1}}}}}, base)
 	if err == nil {
 		t.Fatal("expected cycle error")
