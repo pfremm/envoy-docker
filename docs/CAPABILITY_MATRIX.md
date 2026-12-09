@@ -16,5 +16,7 @@ entries below describe behavior rather than claiming wire-compatible
 | Per-router access logging | Partial | `.accesslog` is metadata intent only because the pinned Envoy API makes access logs listener-scoped. It does not install or suppress a sink. |
 | Docker service/network replicas | Supported | Compatible definitions merge endpoints deterministically; conflicting service shape/network definitions are rejected without dropping unrelated routers. |
 | Docker weighted services | Supported | Indexed definitions are sorted and validated; cycles and malformed children are isolated to referencing routers. |
+| Docker event-driven reload | Supported | Only lifecycle actions (start, die, stop, kill, destroy, rename, update, pause, unpause, health_status) rescan; healthcheck `exec_*` events are ignored. Bursts are debounced (`DOCKER_EVENT_DEBOUNCE`, default 300ms, capped at 10x) and `RESYNC_INTERVAL` remains as a fallback. |
+| Snapshot versioning | Supported | Versions are a content hash of the resources; unchanged rebuilds are not re-pushed to Envoy. |
 | Plain named HTTP entrypoints | Not supported | Named HTTP listeners terminate TLS; the legacy HTTP port remains redirect-only. |
 | Native `traefik.*` labels | Not supported | Use the documented `envoy.*` namespace. |
