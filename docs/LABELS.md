@@ -188,26 +188,33 @@ standard middleware stack. Unsupported orderings reject only that router.
 
 #### Resilience and protocol middleware
 
-**Compression** installs Envoy's native compressor filter listener-wide when
-at least one route references a `compress` middleware: gzip is always
-installed, and brotli is installed alongside it when
-`COMPRESSION_BROTLI_ENABLED` is not explicitly set to false (default true;
-the go-control-plane API this control plane is built against always carries
-the brotli compressor proto, but the actual deployed Envoy binary must also
-have been built with the brotli extension — the standard `envoyproxy/envoy`
-image does, minimal/alpine variants may not, hence the override). Because
-Envoy's compressor filter is listener-scoped, every route referencing
-`compress` must configure identical settings; conflicting definitions are
-rejected rather than one silently winning. `minresponsebytes`,
-`contenttypes`, and `disableonetagheader` are wired to the filter's
-response-direction config. `excludedcontenttypes` has no Envoy equivalent
-(the compressor filter only exposes an allow-list) and is rejected at model
-validation.
+**Compression** uses Envoy's native compressor filter, which every HTTPS
+listener carries disabled (see [Fixed HTTPS filter chain](#fixed-https-filter-chain));
+a route with a `compress` middleware enables it, and only that route's
+responses are compressed. gzip is always installed, and brotli is installed
+alongside it when `COMPRESSION_BROTLI_ENABLED` is not explicitly set to false
+(default true; the go-control-plane API this control plane is built against
+always carries the brotli compressor proto, but the actual deployed Envoy
+binary must also have been built with the brotli extension — the standard
+`envoyproxy/envoy` image does, minimal/alpine variants may not, hence the
+override). `minresponsebytes`, `contenttypes`, and `disableonetagheader` are
+wired to the filter's response-direction config, which Envoy only accepts on
+the listener (`CompressorPerRoute` can only toggle the filter). A `compress`
+middleware with none of them set uses the default gzip/brotli pair every
+listener already has. Each distinct non-default combination gets its own
+disabled gzip/brotli pair (`envoy.filters.http.compressor.gzip.<hash>`), which
+routes with exactly those settings enable; routes with different settings no
+longer conflict. The first router using a new non-default combination (or
+the removal of the last one) therefore changes the listener; default settings
+never do. `excludedcontenttypes` has no Envoy equivalent (the compressor
+filter only exposes an allow-list) and is rejected at model validation.
 
-**gRPC-Web** installs Envoy's native `grpc_web` filter listener-wide when at
-least one route references a `grpcweb` middleware, positioned before CORS in
+**gRPC-Web** uses Envoy's native `grpc_web` filter, positioned before CORS in
 the filter chain (gRPC-Web must translate the browser request before CORS
-preflight logic runs). A route with `grpcweb` must select a named HTTP
+preflight logic runs). `grpc_web` has no per-route config, so it is wrapped
+in Envoy's `match_delegate` filter (`ExtensionWithMatcher`), installed
+disabled on every HTTPS listener and enabled by routes with a `grpcweb`
+middleware; other routes on the listener never see gRPC-Web translation. A route with `grpcweb` must select a named HTTP
 service configured with `loadbalancer.protocol=grpc` or `http2`; a legacy
 port-only route or an http1/https-protocol service is rejected, since the
 grpc_web filter's framing translation only round-trips over an HTTP/2
@@ -226,9 +233,10 @@ suffix, so identical policies always produce identical cluster names.
 weighted service, since a weighted service has no single base cluster to
 vary; this is rejected at snapshot build time.
 
-**Error pages** install Envoy's native `custom_response` filter
-listener-wide when at least one route references an `errors` middleware,
-with the actual matching/redirect behavior entirely in a per-route override:
+**Error pages** use Envoy's native `custom_response` filter, installed
+disabled on every HTTPS listener and enabled by routes with an `errors`
+middleware, with the actual matching/redirect behavior entirely in that
+per-route config:
 a matcher over the configured status codes/ranges (using Envoy's status
 class matcher for a `NxxN` pattern spanning a full class, exact-code
 matchers otherwise) redirects internally (via `redirect_policy`) to a
@@ -245,12 +253,12 @@ defaults when present.
 **Buffering** is per-route and implemented for `maxrequestbytes` only; Envoy's
 buffer filter does not expose `maxresponsebytes`, `memrequestbytes`,
 `memresponsebytes`, or retry-expression at the per-route level. Unsupported
-settings are rejected at model validation rather than silently ignored. When
-any router uses buffering, two filters are added to the HTTPS filter chain in
-a disabled state, just before the router: Envoy's buffer filter and a small
-Lua size guard (`envoy.filters.http.lua.buffer_limit`) right after it. Each
-buffered route enables both with its own limit, so other routes, including
-WebSocket ones, are not affected. A buffered route holds the request body
+settings are rejected at model validation rather than silently ignored. Every
+HTTPS filter chain carries two disabled filters just before the router:
+Envoy's buffer filter and a small Lua size guard
+(`envoy.filters.http.lua.buffer_limit`) right after it. Each buffered route
+enables both with its own limit, so other routes, including WebSocket ones,
+are not affected. A buffered route holds the request body
 until it is complete and answers `413 Payload Too Large` (`text/plain` body
 `Payload Too Large`) when the body is larger than `maxrequestbytes`:
 
@@ -343,11 +351,23 @@ but disables certificate verification and must not be used across an untrusted
 network. `tls.servername` overrides the TLS SNI name. A path in the auth
 address is emitted as Envoy's authorization path prefix; query strings and
 fragments are rejected because Envoy HTTP ext_authz cannot represent them
-without silently changing the request. Envoy's native `basic_auth` cannot be
-disabled per route, so when BasicAuth is used every published route must opt
-into it. ForwardAuth can be selective: routes without it receive an explicit
-disabled override rather than inheriting the listener's default auth service.
-Mixed BasicAuth coverage is rejected rather than accidentally changing access.
+without silently changing the request.
+
+BasicAuth and ForwardAuth are both selective: only routes with the
+middleware are authenticated, and other routes on the same listener stay
+public (verified live on Envoy 1.37: a basicauth route answers 401 without
+and 200 with credentials while a sibling route answers 200). Every HTTPS
+listener carries `basic_auth` and `ext_authz` disabled; a route enables
+`basic_auth` with its own user list (`BasicAuthPerRoute.users` replaces the
+listener's inert placeholder user) and `ext_authz` with its own auth service
+(the per-route `check_settings` replace the listener's placeholder service,
+which is never contacted). A route without the middleware carries no
+per-route config, so the filter does not run for it. `headerfield`
+(`forward_username_header`) only exists on the listener-level BasicAuth
+config, so routes without it share the default `basic_auth` instance and each
+distinct header name (case-insensitive) gets its own disabled instance
+(`envoy.filters.http.basic_auth.header.<name>`); the first router using a new
+header name changes the listener.
 
 IP allow/deny rules use only Envoy's direct downstream peer by default, so a
 client-supplied `X-Forwarded-For` cannot bypass them. `ipstrategy.depth=N`
@@ -364,14 +384,85 @@ and local to one Envoy proxy process. They are not distributed/global limits,
 so N replicas permit roughly N times the configured aggregate rate.
 
 Security filters have unavoidable Envoy filter-phase ordering: local rate
-limit, realm response hook (when needed), basic auth, and IP RBAC run first;
-request mutation follows, then forward auth sees the final path and headers,
+limit, realm response hook, basic auth, and IP RBAC run first; request
+mutation follows, then forward auth sees the final path and headers,
 BasicAuth credential removal runs after all auth checks, and CORS/routing
 finish the chain. Order is preserved within the mutation family and response
 mutations unwind in reverse. Security types cannot be arbitrarily interleaved
-per route because Envoy installs HTTP filter implementations listener-wide;
+per route because Envoy's HTTP filter chain order is set on the listener;
 the fixed phase order is deterministic and documented rather than inferred
 from map iteration.
+
+#### Fixed HTTPS filter chain
+
+Envoy drains every connection on a listener whose configuration changes,
+WebSockets and other long-lived streams included (after `--drain-time-s`).
+Route configuration (RDS) updates, by contrast, apply in place. So every
+HTTPS listener (the default one and each named entrypoint) carries the same
+fixed, ordered HTTP filter chain no matter which middlewares routers use:
+
+1. `envoy.filters.http.header_mutation.sso_hsts`, one
+   `envoy.filters.http.oauth2.<profile>` per browser SSO profile (sorted),
+   `envoy.filters.http.jwt_authn`, and `envoy.filters.http.rbac.sso_clients`
+   when a profile sets `allowed_client_ids` — only when SSO profiles are
+   configured (see [SSO](#sso-oauth2--jwt))
+2. `envoy.filters.http.local_ratelimit`
+3. `envoy.filters.http.lua.basic_auth_realm`
+4. `envoy.filters.http.basic_auth`, then one
+   `envoy.filters.http.basic_auth.header.<name>` per `headerfield` in use
+5. `envoy.filters.http.rbac` (IP allow/deny)
+6. `envoy.filters.http.lua` (request/response mutations; always enabled, a
+   no-op without a per-route program)
+7. `envoy.filters.http.ext_authz`
+8. `envoy.filters.http.lua.basic_auth_remove`
+9. `envoy.filters.http.grpc_web` (wrapped in `match_delegate`)
+10. `envoy.filters.http.compressor.gzip` and `.brotli`, then one pair per
+    non-default `compress` setting in use
+11. `envoy.filters.http.custom_response`
+12. `envoy.filters.http.cors` (always enabled; a no-op without a per-route
+    policy)
+13. `envoy.filters.http.buffer`, `envoy.filters.http.lua.buffer_limit`
+14. `envoy.filters.http.router`
+
+Every filter except HSTS, mutation, CORS and the router is installed with
+`disabled: true`. A route enables exactly the filters its middleware chain
+(or SSO profile) needs by carrying their per-route config in
+`typed_per_filter_config`; Envoy runs a listener-disabled filter for a route
+that has such a config. Filters without a per-route config type in Envoy
+1.37 (`grpc_web`, `oauth2`) are wrapped in `match_delegate`, whose (empty)
+`ExtensionWithMatcherPerRoute` enables them. The listener-level configs of
+the disabled filters are fixed placeholders that never depend on labels (no
+rate-limit bucket, no RBAC rules, an inert BasicAuth user, an ext_authz
+service that is never contacted, a pass-through custom_response).
+
+As a result, adding or removing a router (or a container) that uses
+`compress` (default settings), `grpcweb`, `buffering`, `errors`,
+`forwardauth`, `basicauth` (without a new `headerfield`), `ratelimit`,
+`ipallowlist`/`ipdenylist` (without `ipstrategy`), `headers`, path and
+redirect middlewares, `cors`, `retry`, `circuitbreaker`, or an SSO opt-in
+leaves every Listener resource byte-identical: only RDS, CDS and EDS change,
+and open connections, including WebSockets, are kept. The remaining
+listener-change triggers are:
+
+- **Operator configuration:** ports and entrypoints, the certificate secret
+  and SDS cluster names, `COMPRESSION_BROTLI_ENABLED`, and the SSO profile
+  file (adding, removing or editing a profile rebuilds the SSO filters).
+- **`ipstrategy`** (XFF trust depth or trusted CIDRs): original-IP detection
+  (`xff_num_trusted_hops`, `use_remote_address`, the XFF original-IP
+  extension) is an HTTP connection manager setting with no per-route
+  equivalent. The first router with an `ipstrategy`, or the removal of the
+  last one, changes the listener.
+- **A new non-default `compress` setting** (`minresponsebytes`,
+  `contenttypes`, `disableonetagheader`) or the removal of its last user:
+  Envoy 1.37's `CompressorPerRoute` cannot override these, so each distinct
+  setting is a separate filter instance.
+- **A new `basicauth.headerfield` name** or the removal of its last user:
+  `forward_username_header` is listener-level only, so each distinct name is
+  a separate `basic_auth` instance.
+
+Every generated resource is serialized deterministically, so republishing
+unchanged configuration (each docker event and `RESYNC_INTERVAL`) never
+looks like a change to Envoy.
 
 #### Complete mutation example
 
@@ -518,9 +609,11 @@ on port `443`: a backend that serves HTTPS needs `protocol: https` (see
 
 `tls` is a mapping. `insecure_skip_verify` is its only key for now.
 
-Static routes without `sso` are public and never inherit SSO: each gets
-explicit disabled `oauth2`/`jwt_authn` overrides. A host with no matching
-route at all still falls through to the listener SSO filter.
+Static routes without `sso` are public and never inherit SSO: the SSO
+filters are disabled on the listener, and routes in a route configuration
+that has SSO routers also carry explicit disabled `oauth2`/`jwt_authn`
+overrides. A request that matches no route gets a plain 404 (the SSO filters
+only run on routes of opted-in hosts).
 
 ### Static routes with SSO
 
@@ -762,13 +855,22 @@ sso_profiles:
     pass_through_matcher: {header: authorization, prefix: "Bearer "}  # optional (default shown)
 ```
 
-- **Envoy filters.** Each HTTPS listener serving at least one opted-in
-  router gets one `envoy.filters.http.oauth2.<profile>` filter per profile
-  it uses, then one `envoy.filters.http.jwt_authn` filter, at the front of
-  its filter chain. Every route on that listener carries explicit per-route
-  overrides: the oauth2 filters of other profiles are disabled, and
-  jwt_authn either requires the route's profile or is disabled. Listeners
-  without opted-in routers are unchanged. The oauth2 filter forwards the
+- **Envoy filters.** When SSO profiles are configured, every HTTPS listener
+  gets one `envoy.filters.http.oauth2.<profile>` filter per browser profile
+  and one `envoy.filters.http.jwt_authn` filter (with a provider per
+  profile) at the front of its filter chain, for **every valid configured
+  profile**, whether or not a router uses it, so opting a router in or out
+  never changes a listener (see [Fixed HTTPS filter chain](#fixed-https-filter-chain)).
+  All of them are installed disabled. The routes of an opted-in virtual host
+  enable their profile's oauth2 filter (wrapped in `match_delegate`, as
+  oauth2 has no per-route config) and select its jwt_authn requirement; the
+  other routes of that route configuration carry explicit disables (the
+  oauth2 filters of other profiles, jwt_authn disabled). Route
+  configurations without opted-in routers carry no SSO per-route config.
+  Because the filters reference them, every configured profile's IdP
+  clusters are emitted and its SDS secret files must exist in the Envoy
+  container, even before a router uses it: a missing secret file of an
+  unused profile now fails the listener update like a used one would. The oauth2 filter forwards the
   access token as `Authorization: Bearer`, which jwt_authn validates against
   the profile's issuer/JWKS, so the IdP must issue **JWT** access tokens.
   Requests already carrying a matching `pass_through_matcher` header (by
@@ -795,8 +897,11 @@ sso_profiles:
   inline in the profile file.
 - **IdP clusters.** The `cluster` names in `token_endpoint`/`jwks` are
   generated by the control plane (STRICT_DNS to the URI host, port default
-  443, upstream TLS with SNI and certificate validation) for each profile
-  used by at least one accepted router. Profiles may share a cluster name
+  443, upstream TLS with SNI and certificate validation) for every valid
+  configured profile, used or not: Envoy rejects an oauth2 filter whose token
+  endpoint cluster does not exist, and the filters are always installed. An
+  unused profile only costs the clusters' DNS resolution; oauth2 and
+  jwt_authn contact the IdP only for requests on opted-in routes. Profiles may share a cluster name
   only if they point at the same host:port; a name that collides with any
   other generated cluster fails the snapshot like other cluster collisions.
 - **Failure isolation.** Each profile is validated on its own (absolute
@@ -811,9 +916,10 @@ sso_profiles:
 All generated HTTPS route configurations also add
 `Strict-Transport-Security: max-age=31536000; includeSubDomains` to responses
 that do not already carry the header (never on the plain-HTTP redirect
-listener). Listeners with SSO add it through a leading `header_mutation`
-filter as well, because the oauth2 filter's own redirects and errors bypass
-the route configuration's response headers.
+listener). When SSO profiles are configured, the HTTPS listeners add it
+through a leading, always-enabled `header_mutation` filter as well, because
+the oauth2 filter's own redirects and errors bypass the route configuration's
+response headers.
 
 ### Profile field reference
 
@@ -912,6 +1018,16 @@ On a bearer host:
 - `/.well-known/oauth-protected-resource` (and `/.well-known/oauth-protected-resource/mcp`)
   serve the RFC 9728 document (`resource`, `authorization_servers: [issuer]`,
   `scopes_supported: auth_scopes`) without authentication.
+
+The challenge is added by one host-independent HTTP connection manager
+`local_reply_config` mapper: it matches 401 local replies whose route
+carries the `envoy-control-plane.sso` route metadata (a CEL access-log filter
+on `xds.route_metadata`) and copies the URL from that metadata
+(`%METADATA(ROUTE:envoy-control-plane.sso:resource_metadata)%`). Every route
+of an sso-enabled virtual host carries the metadata, so 401s on other hosts
+(basic auth, ForwardAuth) are untouched and the listener does not change when
+hosts opt in. The Envoy build must include the CEL access-log filter
+(`envoy.access_loggers.extension_filters.cel`, in the standard images).
 
 That is the discovery chain MCP clients follow (MCP authorization spec): 401
 → protected resource metadata → the issuer's authorization server / OIDC
@@ -1110,6 +1226,10 @@ upgrades turned off automatically, as if `websocket: "false"` were set. A
 handshake on such a router gets a quick `403`, and `websocket: "true"` does
 not turn upgrades back on. The buffer filter and its Lua size guard are
 only active on buffered routes, so WebSockets on every other router of the listener work as usual.
+Adding or removing routers with middlewares does not drain open WebSockets
+either: the HTTPS listener's filter chain is fixed (see
+[Fixed HTTPS filter chain](#fixed-https-filter-chain) for the few settings
+that still change it).
 
 ## Observability hooks
 
