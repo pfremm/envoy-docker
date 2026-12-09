@@ -13,8 +13,6 @@ import (
 	"os"
 	"os/signal"
 	"sort"
-	"strconv"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -89,25 +87,35 @@ func run(logger *slog.Logger) error {
 
 	updates := make(chan model.Configuration)
 
-	var version atomic.Uint64
+	// Snapshots are versioned by a hash of their content; a rebuild that
+	// produces the same resources (a resync, or a docker event that changed
+	// nothing routable) is not re-pushed to Envoy.
+	publisher := xds.NewPublisher(adsServer)
 
 	applyUpdate := func(dockerConfig model.Configuration) error {
 		merged := xds.Merge(dockerConfig.HTTP.Routes, staticRoutes, logger)
 		httpConfig := model.HTTPConfiguration{Routes: merged, Services: dockerConfig.HTTP.Services, Middlewares: dockerConfig.HTTP.Middlewares}
-		v := version.Add(1)
 		buildCfg := snapCfg
 		buildCfg.SSO = ssoLoader.Current()
-		snap, err := xds.BuildSnapshotForConfigWithTCP(strconv.FormatUint(v, 10), httpConfig, dockerConfig.TCP, buildCfg)
+		snap, err := xds.BuildSnapshotForConfigWithTCP("", httpConfig, dockerConfig.TCP, buildCfg)
 		if err != nil {
 			return fmt.Errorf("building snapshot: %w", err)
 		}
-		if err := adsServer.SetSnapshot(ctx, snap); err != nil {
+		version, published, err := publisher.Publish(ctx, snap)
+		if err != nil {
 			return fmt.Errorf("publishing snapshot: %w", err)
 		}
-		logger.Info("published snapshot", "version", v, "routes", len(merged), "tcp_routers", len(dockerConfig.TCP.Routers))
+		if published {
+			logger.Info("published snapshot", "version", version, "routes", len(merged), "tcp_routers", len(dockerConfig.TCP.Routers))
+		} else {
+			logger.Debug("snapshot unchanged, not republishing", "version", version)
+		}
 
+		// The info page follows every successful build, not just published
+		// ones: route metadata that never reaches Envoy (e.g. the origin
+		// container name after a rename) still shows up.
 		if infoSrv != nil {
-			infoSrv.Update(buildInfoView(cfg, merged, strconv.FormatUint(v, 10)))
+			infoSrv.Update(buildInfoView(cfg, merged, version))
 		}
 		return nil
 	}
