@@ -342,7 +342,11 @@ is applied to 401 responses by a pre-auth response-only Lua filter.
 Forward auth is fail-closed: an auth-server denial, error, or timeout does not
 reach the upstream. Checks have a fixed two-second upper bound and use an
 explicit static auth cluster. `authresponseheaders` and its regex variant copy
-successful auth response headers into the upstream request. Enabling
+successful auth response headers into the upstream request. Header names in
+`authrequestheaders` and `authresponseheaders` are case-insensitive (`X-User`
+and `x-user` are equivalent). `authresponseheaderregex` patterns are matched
+as written against the lowercased header name, so `^X-User$` never matches;
+write lowercase patterns or prefix them with `(?i)`. Enabling
 `trustforwardheader` deliberately forwards existing `X-Forwarded-*` identity
 headers to the auth service; only do this behind a proxy that overwrites or
 sanitizes those headers. An `http://` address selects plaintext. HTTPS verifies
