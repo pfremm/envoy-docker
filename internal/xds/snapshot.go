@@ -82,10 +82,12 @@ type Config struct {
 	// Logger, when non-nil, receives warnings for label-derived problems
 	// that are handled by skipping the offending router (unknown
 	// entrypoint names, overlapping TCP filter-chain matches,
-	// untranslatable rules). Label-derived input is untrusted, so such
-	// problems never fail the whole snapshot: one bad container label must
-	// not wedge config updates for every other container. A nil Logger
-	// skips silently.
+	// untranslatable rules, unknown middleware/service references,
+	// conflicting forwardauth or ipstrategy settings, recursive or
+	// unresolvable errors middleware; see rejectConflictingRoutes).
+	// Label-derived input is untrusted, so such problems never fail the
+	// whole snapshot: one bad container label must not wedge config
+	// updates for every other container. A nil Logger skips silently.
 	Logger *slog.Logger
 
 	// SSO is the operator's SSO profile config (SSO_CONFIG_PATH). Nil means
@@ -134,9 +136,6 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 	if err := validateEntrypointPorts(cfg); err != nil {
 		return nil, err
 	}
-	if err := validateNoErrorRecursion(routes); err != nil {
-		return nil, err
-	}
 
 	// Group the routes by HTTP entrypoint. The default entrypoint (the
 	// legacy HTTP/HTTPS pair) always exists and carries every router that
@@ -152,6 +151,7 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 	}
 	routes = dedupeRouteNames(routes, logger)
 	routes = filterSSORoutes(routes, cfg, logger)
+	routes = rejectConflictingRoutes(routes, false, logger)
 	byEntrypoint, entrypointNames := groupRoutesByEntrypoint(routes, cfg, logger)
 
 	// One RDS route configuration per entrypoint. The default entrypoint

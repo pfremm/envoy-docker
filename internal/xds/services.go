@@ -46,6 +46,11 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 			return nil, fmt.Errorf("invalid HTTP middleware %q: %w", name, err)
 		}
 	}
+	// Router-level problems (an unknown middleware reference, an invalid
+	// chain or timeout, an unresolvable service) reject only that router:
+	// labels are untrusted input, and one bad router must not wedge the
+	// snapshot for every other container.
+	invalid := map[string]error{}
 	for key, route := range httpCfg.Routes {
 		if len(route.MiddlewareNames) == 0 {
 			continue
@@ -54,7 +59,8 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 		for _, name := range route.MiddlewareNames {
 			middleware, ok := httpCfg.Middlewares[name]
 			if !ok {
-				return nil, fmt.Errorf("router %q references unknown middleware %q", route.RouterName, name)
+				invalid[key] = fmt.Errorf("router %q references unknown middleware %q", route.RouterName, name)
+				break
 			}
 			resolved = append(resolved, middleware)
 		}
@@ -72,45 +78,15 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 			return nil, err
 		}
 	}
-	for _, route := range httpCfg.Routes {
-		if err := model.ValidateMiddlewareChain(route.Middlewares); err != nil {
-			return nil, fmt.Errorf("router %q has invalid middleware chain: %w", route.RouterName, err)
+	for key, route := range httpCfg.Routes {
+		if _, bad := invalid[key]; bad {
+			continue
 		}
-		if route.Timeout != nil && *route.Timeout < 0 {
-			return nil, fmt.Errorf("router %q has a negative timeout", route.RouterName)
-		}
-		if route.IdleTimeout != nil && *route.IdleTimeout < 0 {
-			return nil, fmt.Errorf("router %q has a negative idle timeout", route.RouterName)
-		}
-		if route.Retry != nil {
-			if strings.TrimSpace(route.Retry.RetryOn) == "" {
-				return nil, fmt.Errorf("router %q retry policy requires retryon", route.RouterName)
-			}
-			if route.Retry.PerTryTimeout < 0 {
-				return nil, fmt.Errorf("router %q has a negative per-try timeout", route.RouterName)
-			}
-		}
-		if route.ServiceName != "" {
-			if _, err := httpCfg.ResolveService(route.ServiceName); err != nil {
-				return nil, fmt.Errorf("router %q: %w", route.RouterName, err)
-			}
-		}
-		for _, m := range route.Middlewares {
-			if m.Errors != nil {
-				if _, ok := httpCfg.Services[m.Errors.Service]; !ok {
-					return nil, fmt.Errorf("router %q: errors middleware %q references service %q, which is not a named HTTP service (envoy.http.services.%s.*)", route.RouterName, m.Name, m.Errors.Service, m.Errors.Service)
-				}
-			}
-			if m.GRPCWeb != nil {
-				if err := validateGRPCWebUpstream(route, httpCfg); err != nil {
-					return nil, err
-				}
-			}
+		if err := validateRouteForConfig(route, httpCfg); err != nil {
+			invalid[key] = err
 		}
 	}
-	if err := validateNoErrorRecursion(httpCfg.Routes); err != nil {
-		return nil, err
-	}
+	httpCfg.Routes = rejectRoutes(httpCfg.Routes, invalid, cfg.Logger)
 
 	// Group the routes by HTTP entrypoint. The default entrypoint (the legacy
 	// HTTP/HTTPS pair) always exists and carries every router that sets no
@@ -123,6 +99,7 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 	// the whole snapshot.
 	httpCfg.Routes = dedupeRouteNames(httpCfg.Routes, cfg.Logger)
 	httpCfg.Routes = filterSSORoutes(httpCfg.Routes, cfg, cfg.Logger)
+	httpCfg.Routes = rejectConflictingRoutes(httpCfg.Routes, true, cfg.Logger)
 	byEntrypoint, entrypointNames := groupRoutesByEntrypoint(httpCfg.Routes, cfg, cfg.Logger)
 	// One RDS route configuration per entrypoint. The default entrypoint keeps
 	// the legacy resource name (https_routes); extra entrypoints get a
@@ -369,6 +346,49 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 		return nil, fmt.Errorf("building snapshot: %w", err)
 	}
 	return snap, nil
+}
+
+// validateRouteForConfig checks one router's own label-derived settings
+// against the HTTP configuration. A non-nil error rejects just that router.
+func validateRouteForConfig(route model.Route, httpCfg model.HTTPConfiguration) error {
+	if err := model.ValidateMiddlewareChain(route.Middlewares); err != nil {
+		return fmt.Errorf("router %q has invalid middleware chain: %w", route.RouterName, err)
+	}
+	if route.Timeout != nil && *route.Timeout < 0 {
+		return fmt.Errorf("router %q has a negative timeout", route.RouterName)
+	}
+	if route.IdleTimeout != nil && *route.IdleTimeout < 0 {
+		return fmt.Errorf("router %q has a negative idle timeout", route.RouterName)
+	}
+	if route.Retry != nil {
+		if strings.TrimSpace(route.Retry.RetryOn) == "" {
+			return fmt.Errorf("router %q retry policy requires retryon", route.RouterName)
+		}
+		if route.Retry.PerTryTimeout < 0 {
+			return fmt.Errorf("router %q has a negative per-try timeout", route.RouterName)
+		}
+	}
+	if route.ServiceName != "" {
+		if _, err := httpCfg.ResolveService(route.ServiceName); err != nil {
+			return fmt.Errorf("router %q: %w", route.RouterName, err)
+		}
+	}
+	for _, m := range route.Middlewares {
+		if m.Errors != nil {
+			if _, ok := httpCfg.Services[m.Errors.Service]; !ok {
+				return fmt.Errorf("router %q: errors middleware %q references service %q, which is not a named HTTP service (envoy.http.services.%s.*)", route.RouterName, m.Name, m.Errors.Service, m.Errors.Service)
+			}
+		}
+		if m.GRPCWeb != nil {
+			if err := validateGRPCWebUpstream(route, httpCfg); err != nil {
+				return err
+			}
+		}
+		if m.CircuitBreaker != nil && route.ServiceName != "" && len(httpCfg.Services[route.ServiceName].Weighted) > 0 {
+			return fmt.Errorf("router %q: circuitbreaker middleware cannot be combined with a weighted-service route; there is no single base cluster to vary", route.RouterName)
+		}
+	}
+	return nil
 }
 
 func buildServiceCluster(s model.HTTPService) *clusterv3.Cluster {

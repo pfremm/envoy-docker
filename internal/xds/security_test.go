@@ -687,6 +687,9 @@ func TestHTTPQuotedStringEscapesRealmDelimiters(t *testing.T) {
 }
 
 func TestBuildSnapshotRejectsApplicationAuthClusterCollision(t *testing.T) {
+	// The router's own cluster "auth-fa" would collide with its forwardauth
+	// middleware "fa": only that router is rejected.
+	cfg, logs := rejectTestConfig()
 	routes := map[string]model.Route{
 		"auth-fa": {
 			Subdomain: "auth-fa",
@@ -695,10 +698,15 @@ func TestBuildSnapshotRejectsApplicationAuthClusterCollision(t *testing.T) {
 				Address: "https://auth.example.com/check",
 			}}},
 		},
+		"web": legacyRoute("web", "10.0.0.2"),
 	}
-	_, err := BuildSnapshot("1", routes, Config{BaseDomain: "example.com", HTTPPort: 80, HTTPSPort: 443})
-	if err == nil || !strings.Contains(err.Error(), "collides") {
-		t.Fatalf("expected auth/application cluster collision error, got %v", err)
+	snap, err := BuildSnapshot("1", routes, cfg)
+	if err != nil {
+		t.Fatalf("auth/application cluster collision must not fail the snapshot: %v", err)
+	}
+	assertRouters(t, snap, []string{"web"}, []string{"auth-fa"})
+	if !strings.Contains(logs.String(), "collides with application route") {
+		t.Fatalf("expected collision warning, got logs:\n%s", logs.String())
 	}
 }
 

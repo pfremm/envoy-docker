@@ -231,7 +231,8 @@ cluster with no variant. Variant cluster names are a deterministic
 suffix, so identical policies always produce identical cluster names.
 `circuitbreaker` middleware cannot be combined with a route selecting a
 weighted service, since a weighted service has no single base cluster to
-vary; this is rejected at snapshot build time.
+vary; such a router is rejected (skipped with a warning) at snapshot build
+time.
 
 **Error pages** use Envoy's native `custom_response` filter, installed
 disabled on every HTTPS listener and enabled by routes with an `errors`
@@ -241,9 +242,11 @@ a matcher over the configured status codes/ranges (using Envoy's status
 class matcher for a `NxxN` pattern spanning a full class, exact-code
 matchers otherwise) redirects internally (via `redirect_policy`) to a
 synthetic virtual host for the named `errors.service`. `errors.service` must
-resolve to a named HTTP service (`envoy.http.services.<name>.*`); a service
-that is itself served by a route carrying its own `errors` middleware is
-rejected outright (no recursive error handling).
+resolve to a named HTTP service (`envoy.http.services.<name>.*`), otherwise
+the router using that middleware is rejected. A router that serves an
+`errors.service` target while carrying its own `errors` middleware is
+rejected too (no recursive error handling); routers that merely point their
+error pages at that service keep working.
 
 **Retry** policies are per-route and fully implemented via
 `RouteAction.RetryPolicy`. `attempts` is the total number of tries, so Envoy's
@@ -379,8 +382,20 @@ explicitly trusts N right-most proxy hops. `ipstrategy.excludedips` instead
 configures those CIDRs as trusted proxy hops; depth and excluded IPs are
 mutually exclusive. Both modes trust forwarding metadata and are spoofable if
 the direct peer is not a controlled proxy. Because original-IP detection is an
-HTTP-listener property, routes that opt into XFF must agree on one strategy;
-conflicting strategies reject the snapshot rather than silently weakening it.
+HTTP-listener property applied to every HTTPS listener, routes that opt into
+XFF must agree on one strategy. On a conflict the strategy used by the most
+routers wins (a tie goes to the strategy of the router whose route key, i.e.
+subdomain, sorts first); routers with any other strategy are rejected and
+logged rather than silently weakened, and the rest of the configuration still
+publishes. Routers matching on the direct peer (no `ipstrategy`) never
+conflict.
+
+Each ForwardAuth middleware gets one auth cluster (`auth-<name>`, non
+`[A-Za-z0-9-]` characters replaced by `_`). If middlewares mapping to the same
+cluster disagree on `address`/`tls.*`, the setting used by the most routers
+wins (ties go to the router whose route key sorts first) and the other routers
+are rejected; a router whose auth cluster name would collide with an
+application route's cluster is rejected too.
 
 Rate limiting uses Envoy's native local token bucket. `burst` is the bucket
 capacity; `average` tokens are refilled each `period`. Buckets are per route
