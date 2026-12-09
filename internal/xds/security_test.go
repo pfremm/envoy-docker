@@ -68,8 +68,8 @@ func TestPlanSecurity_NoSecurityMiddleware_EmptyPlan(t *testing.T) {
 	if err != nil {
 		t.Fatalf("planSecurity() unexpected error: %v", err)
 	}
-	if len(plan.listenerFilters) != 0 {
-		t.Errorf("expected no listener security filters, got %v", plan.listenerFilters)
+	if len(plan.basicAuthHeaderFields) != 0 || len(plan.compressVariants) != 0 {
+		t.Errorf("expected no listener-level variants, got %v %v", plan.basicAuthHeaderFields, plan.compressVariants)
 	}
 	if len(plan.authClusters) != 0 {
 		t.Errorf("expected no auth clusters, got %d", len(plan.authClusters))
@@ -79,7 +79,10 @@ func TestPlanSecurity_NoSecurityMiddleware_EmptyPlan(t *testing.T) {
 	}
 }
 
-func TestPlanSecurity_FilterOrdering(t *testing.T) {
+// TestPlanSecurity_MiddlewareUseAddsNoListenerVariants: security middleware
+// on its own never needs a listener-level variant; only a basicauth
+// headerfield or non-default compress settings do.
+func TestPlanSecurity_MiddlewareUseAddsNoListenerVariants(t *testing.T) {
 	routes := map[string]model.Route{
 		"app": {
 			Subdomain: "app",
@@ -87,52 +90,38 @@ func TestPlanSecurity_FilterOrdering(t *testing.T) {
 			Source:    model.SourceDocker,
 			Middlewares: []model.Middleware{
 				{Name: "rl", RateLimit: &model.RateLimitMiddleware{Average: 10, Burst: 20, Period: "1s"}},
-				{Name: "ba", BasicAuth: &model.BasicAuthMiddleware{Users: []string{"alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g="}}},
+				{Name: "ba", BasicAuth: &model.BasicAuthMiddleware{Users: []string{"alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g="}, Realm: "r", RemoveHeader: true}},
 				{Name: "allow", IPAllowList: &model.IPAllowListMiddleware{SourceRange: []string{"10.0.0.0/8"}}},
 				{Name: "fa", ForwardAuth: &model.ForwardAuthMiddleware{Address: "auth.example.com:8080"}},
+				{Name: "gz", Compress: &model.CompressMiddleware{}},
 			},
 		},
-	}
-	plan, err := planSecurity(routes)
-	if err != nil {
-		t.Fatalf("planSecurity() unexpected error: %v", err)
-	}
-	got := make([]string, 0, len(plan.listenerFilters))
-	for _, f := range plan.listenerFilters {
-		got = append(got, f.Name)
-	}
-	want := []string{localRLFilterName, basicAuthFilterName, rbacFilterName, extAuthzFilterName}
-	if len(got) != len(want) {
-		t.Fatalf("listener filter count = %d, want %d: %v", len(got), len(want), got)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("listener filter[%d] = %q, want %q (order: %v)", i, got[i], want[i], got)
-		}
-	}
-}
-
-func TestPlanSecurity_OnlyNeededFiltersPresent(t *testing.T) {
-	routes := map[string]model.Route{
-		"app": {
-			Subdomain: "app",
-			Endpoints: []model.Endpoint{{Address: "10.0.0.1", Port: 8080}},
+		"hdr": {
+			Subdomain: "hdr",
+			Endpoints: []model.Endpoint{{Address: "10.0.0.2", Port: 8080}},
 			Source:    model.SourceDocker,
 			Middlewares: []model.Middleware{
-				{Name: "deny", IPDenyList: &model.IPDenyListMiddleware{SourceRange: []string{"192.168.0.0/16"}}},
+				{Name: "ba2", BasicAuth: &model.BasicAuthMiddleware{Users: []string{"alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g="}, HeaderField: "X-User"}},
+				{Name: "gz2", Compress: &model.CompressMiddleware{MinResponseBytes: 100}},
 			},
 		},
 	}
-	plan, err := planSecurity(routes)
+	plan, err := planSecurity(map[string]model.Route{"app": routes["app"]})
 	if err != nil {
 		t.Fatalf("planSecurity() unexpected error: %v", err)
 	}
-	got := make([]string, 0, len(plan.listenerFilters))
-	for _, f := range plan.listenerFilters {
-		got = append(got, f.Name)
+	if len(plan.basicAuthHeaderFields) != 0 || len(plan.compressVariants) != 0 || plan.xffNumTrustedHops != 0 || len(plan.xffTrustedCIDRs) != 0 {
+		t.Fatalf("default middleware settings produced listener-level variants: %+v", plan)
 	}
-	if len(got) != 1 || got[0] != rbacFilterName {
-		t.Errorf("expected only the rbac filter, got %v", got)
+	plan, err = planSecurity(routes)
+	if err != nil {
+		t.Fatalf("planSecurity() unexpected error: %v", err)
+	}
+	if got := plan.basicAuthHeaderFields; len(got) != 1 || got[0] != "x-user" {
+		t.Errorf("basicAuthHeaderFields = %v, want [x-user]", got)
+	}
+	if len(plan.compressVariants) != 1 || plan.compressVariants[0].MinResponseBytes != 100 {
+		t.Errorf("compressVariants = %v, want the minresponsebytes=100 setting", plan.compressVariants)
 	}
 }
 
@@ -151,11 +140,13 @@ func TestPlanSecurity_LocalRateLimitBucket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("planSecurity() unexpected error: %v", err)
 	}
-	if len(plan.listenerFilters) != 1 {
-		t.Fatalf("expected 1 listener filter, got %d", len(plan.listenerFilters))
+	_ = plan
+	listenerRL := localRateLimitHTTPFilter()
+	if !listenerRL.Disabled {
+		t.Fatal("listener local_ratelimit filter must be disabled (enabled per route)")
 	}
 	global := &localrlv3.LocalRateLimit{}
-	unmarshalAny(t, plan.listenerFilters[0].GetTypedConfig(), global)
+	unmarshalAny(t, listenerRL.GetTypedConfig(), global)
 	if global.TokenBucket != nil {
 		t.Fatal("listener-wide local rate filter must not share one bucket across routes")
 	}
@@ -219,14 +210,14 @@ func TestPlanSecurity_ForwardAuthCluster(t *testing.T) {
 	if len(plan.authClusters) != 1 {
 		t.Fatalf("expected 1 auth cluster, got %d", len(plan.authClusters))
 	}
+	listenerExtAuthz := extAuthzHTTPFilter()
 	main := &extauthzv3.ExtAuthz{}
-	for _, filter := range plan.listenerFilters {
-		if filter.Name == extAuthzFilterName {
-			unmarshalAny(t, filter.GetTypedConfig(), main)
-		}
+	unmarshalAny(t, listenerExtAuthz.GetTypedConfig(), main)
+	if !listenerExtAuthz.Disabled || main.GetHttpService() == nil || main.FailureModeAllow {
+		t.Fatal("listener ext_authz must be disabled, have a valid placeholder HTTP service and fail closed")
 	}
-	if main.GetHttpService() == nil || main.FailureModeAllow {
-		t.Fatal("listener ext_authz must have a valid default HTTP service and fail closed")
+	if got := main.GetHttpService().GetServerUri().GetCluster(); got != extAuthzPlaceholderCluster {
+		t.Errorf("listener ext_authz cluster = %q, want the label-independent placeholder %q", got, extAuthzPlaceholderCluster)
 	}
 	c := plan.authClusters[0]
 	if c.Name != "auth-authsvc" {
@@ -383,8 +374,8 @@ func TestComposedAuthFilterOrderAuthorizesFinalRequestAndRemovesCredentials(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	hcm := decodeHCM(t, buildHTTPSListener(httpsListenerName, 443, httpsRouteConfigName, "cert", "sds", plan, nil, nil))
-	got := strings.Join(filterNames(hcm), ",")
+	hcm := decodeHCM(t, buildHTTPSListener(httpsListenerName, 443, httpsRouteConfigName, "cert", "sds", plan, nil))
+	got := strings.Join(subsequence(filterNames(hcm), basicAuthFilterName, mutationFilterName, extAuthzFilterName, basicAuthRemoveFilterName, wellknown.CORS, wellknown.Router), ",")
 	want := strings.Join([]string{
 		basicAuthFilterName,
 		mutationFilterName,
@@ -409,8 +400,9 @@ func TestBasicAuthRealmUsesPreAuthResponseFilter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(plan.listenerFilters) != 2 || plan.listenerFilters[0].Name != basicAuthRealmFilterName || plan.listenerFilters[1].Name != basicAuthFilterName {
-		t.Fatalf("realm response filter must run before basic auth: %v", filterNames(&hcmv3.HttpConnectionManager{HttpFilters: plan.listenerFilters}))
+	names := filterNames(&hcmv3.HttpConnectionManager{HttpFilters: buildHTTPSFilters(plan, nil)})
+	if got := subsequence(names, basicAuthRealmFilterName, basicAuthFilterName); len(got) != 2 || got[0] != basicAuthRealmFilterName {
+		t.Fatalf("realm response filter must run before basic auth: %v", names)
 	}
 	er := &routev3.Route{}
 	applyRouteSecurity(er, routes["app"].Middlewares)
@@ -630,18 +622,14 @@ func TestBuildSnapshot_SecurityWiring(t *testing.T) {
 		t.Errorf("expected auth cluster auth-fa in CDS, got %v", clusterNames(clusters))
 	}
 
-	// LDS: cheap/local security runs first, request mutation precedes the
-	// external authorization decision, then CORS/router finish the chain.
+	// LDS: the fixed chain; cheap/local security runs first, request
+	// mutation precedes the external authorization decision, then
+	// CORS/router finish the chain.
 	hcm := httpsHCM(t, snap)
 	names := filterNames(hcm)
 	wantOrder := []string{localRLFilterName, basicAuthFilterName, rbacFilterName, mutationFilterName, extAuthzFilterName, corsFilterName, wellknown.Router}
-	if len(names) != len(wantOrder) {
-		t.Fatalf("HTTPS filter count = %d, want %d: %v", len(names), len(wantOrder), names)
-	}
-	for i := range wantOrder {
-		if names[i] != wantOrder[i] {
-			t.Errorf("HTTPS filter[%d] = %q, want %q (order: %v)", i, names[i], wantOrder[i], names)
-		}
+	if got := subsequence(names, wantOrder...); strings.Join(got, ",") != strings.Join(wantOrder, ",") {
+		t.Errorf("HTTPS filter order = %v, want %v as a subsequence of %v", got, wantOrder, names)
 	}
 	// XFF trusted hops from the IP strategy depth.
 	if hcm.XffNumTrustedHops != 1 {
@@ -724,20 +712,33 @@ func TestBuildSnapshotAllowsSelectiveForwardAuthAndDisablesPublicRoute(t *testin
 		t.Fatal(err)
 	}
 	rc := snap.GetResources(resourcev3.RouteType)[httpsRouteConfigName].(*routev3.RouteConfiguration)
+	if f := httpFilterByName(t, httpsHCM(t, snap), extAuthzFilterName); !f.Disabled {
+		t.Fatal("listener ext_authz must be disabled; only forwardauth routes enable it")
+	}
+	found := map[string]bool{}
 	for _, vh := range rc.VirtualHosts {
 		for _, er := range vh.Routes {
-			if er.Name != "public" {
-				continue
+			found[er.Name] = true
+			_, has := er.TypedPerFilterConfig[extAuthzFilterName]
+			switch er.Name {
+			case "public":
+				// Any per-route config would re-enable the listener-disabled
+				// filter, so the public route carries none.
+				if has {
+					t.Fatalf("public route carries an ext_authz per-route config; it must leave the filter disabled")
+				}
+			case "private":
+				cfg := &extauthzv3.ExtAuthzPerRoute{}
+				unmarshalAny(t, er.TypedPerFilterConfig[extAuthzFilterName], cfg)
+				if cfg.GetCheckSettings().GetHttpService() == nil {
+					t.Fatalf("private route ext_authz config = %+v, want its own HTTP service", cfg)
+				}
 			}
-			cfg := &extauthzv3.ExtAuthzPerRoute{}
-			unmarshalAny(t, er.TypedPerFilterConfig[extAuthzFilterName], cfg)
-			if !cfg.GetDisabled() {
-				t.Fatalf("public route ext_authz config = %+v, want disabled", cfg)
-			}
-			return
 		}
 	}
-	t.Fatal("public route not found")
+	if !found["public"] || !found["private"] {
+		t.Fatalf("routes missing: %v", found)
+	}
 }
 
 func TestSkippedUntranslatableRouteDoesNotAffectSecurityPlan(t *testing.T) {
@@ -753,10 +754,12 @@ func TestSkippedUntranslatableRouteDoesNotAffectSecurityPlan(t *testing.T) {
 	if err != nil {
 		t.Fatalf("skipped route affected security plan: %v", err)
 	}
-	for _, name := range filterNames(httpsHCM(t, snap)) {
-		if name == basicAuthFilterName {
-			t.Fatal("unpublished route caused BasicAuth listener filter to be installed")
-		}
+	base, err := BuildSnapshot("1", map[string]model.Route{"good": routes["good"]}, Config{BaseDomain: "example.com", HTTPPort: 80, HTTPSPort: 443})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(httpsListener(t, snap), httpsListener(t, base)) {
+		t.Fatal("unpublished route changed the HTTPS listener")
 	}
 }
 
@@ -786,15 +789,12 @@ func TestBuildSnapshotForConfig_SecurityWiring(t *testing.T) {
 	}
 	hcm := httpsHCM(t, snap)
 	names := filterNames(hcm)
-	// Only ext_authz is present (single forwardauth middleware).
-	foundExtAuthz := false
-	for _, n := range names {
-		if n == extAuthzFilterName {
-			foundExtAuthz = true
-		}
+	if f := httpFilterByName(t, hcm, extAuthzFilterName); !f.Disabled {
+		t.Errorf("expected a disabled ext_authz filter in HTTPS chain, got %v", names)
 	}
-	if !foundExtAuthz {
-		t.Errorf("expected ext_authz filter in HTTPS chain, got %v", names)
+	rc := snap.GetResources(resourcev3.RouteType)[httpsRouteConfigName].(*routev3.RouteConfiguration)
+	if _, ok := routesByName(rc)["app"].TypedPerFilterConfig[extAuthzFilterName]; !ok {
+		t.Error("forwardauth route does not enable ext_authz per route")
 	}
 }
 

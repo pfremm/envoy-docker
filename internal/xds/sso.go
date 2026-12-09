@@ -3,7 +3,6 @@ package xds
 import (
 	"encoding/json"
 	"log/slog"
-	"regexp"
 	"strings"
 
 	accesslogv3 "github.com/envoyproxy/go-control-plane/envoy/config/accesslog/v3"
@@ -12,6 +11,7 @@ import (
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	rbacv3 "github.com/envoyproxy/go-control-plane/envoy/config/rbac/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
+	celv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/filters/cel/v3"
 	headermutationv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/header_mutation/v3"
 	jwtauthnv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/jwt_authn/v3"
 	oauth2v3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/oauth2/v3"
@@ -21,6 +21,7 @@ import (
 	matcherv3 "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 	"github.com/bryanpfremm/envoy-control-plane/internal/sso"
@@ -32,8 +33,11 @@ import (
 // provider and one requirement per profile.
 const (
 	oauth2FilterPrefix = "envoy.filters.http.oauth2."
-	jwtAuthnFilterName = "envoy.filters.http.jwt_authn"
-	ssoHSTSFilterName  = "envoy.filters.http.header_mutation.sso_hsts"
+	// oauth2FilterBaseName is the extension name of the oauth2 filter each
+	// per-profile match_delegate wrapper delegates to.
+	oauth2FilterBaseName = "envoy.filters.http.oauth2"
+	jwtAuthnFilterName   = "envoy.filters.http.jwt_authn"
+	ssoHSTSFilterName    = "envoy.filters.http.header_mutation.sso_hsts"
 
 	// ssoClientsRBACFilterName enforces profiles' allowed_client_ids. It is
 	// distinct from the IP allow/deny RBAC filter (rbacFilterName) so the
@@ -120,34 +124,52 @@ func filterSSORoutes(routes map[string]model.Route, cfg Config, logger *slog.Log
 	return out
 }
 
-// ssoPlan is the snapshot-wide SSO configuration: which profiles each HTTPS
-// route configuration (and therefore its listener) uses, and the IdP
-// clusters to emit.
+// ssoPlan is the snapshot-wide SSO configuration: the profiles whose
+// filters every HTTPS listener carries, and the IdP clusters to emit.
 type ssoPlan struct {
-	byRouteConfig map[string][]sso.Profile
-	// hostsByRouteConfig lists, per route configuration, the sso-enabled
-	// virtual host domains (sorted). The HTTPS listener serving that route
-	// config stamps the RFC 9728 challenge on their jwt_authn 401s.
-	hostsByRouteConfig map[string][]string
-	clusters           []*clusterv3.Cluster
+	// profiles are every valid configured profile, sorted by name. They
+	// come from the operator's SSO_CONFIG_PATH, never from labels, so the
+	// listeners' SSO filters do not change when routers opt in or out.
+	profiles []sso.Profile
+	clusters []*clusterv3.Cluster
+}
+
+// configuredSSOProfiles returns every valid profile of cfg, sorted by name
+// (none when SSO is not configured or the file failed to load).
+func configuredSSOProfiles(cfg *sso.Config) []sso.Profile {
+	if cfg == nil || cfg.LoadErr != nil {
+		return nil
+	}
+	names := cfg.SortedProfileNames()
+	profiles := make([]sso.Profile, 0, len(names))
+	for _, name := range names {
+		profiles = append(profiles, cfg.Profiles[name])
+	}
+	return profiles
 }
 
 // planSSO assigns profiles to virtual hosts, writes the per-route oauth2 /
-// jwt_authn overrides, and adds callback routes, mutating the route configs
-// in place. It must run after per-route middleware compilation and before
-// applySecurityDefaultsToAll (so synthesized callback routes also receive
-// the ext_authz disabled default). Route configs with no opted-in router
-// are left untouched.
+// jwt_authn enables and overrides, and adds callback routes, mutating the
+// route configs in place. It must run after per-route middleware
+// compilation. Route configs with no opted-in router are left untouched.
 //
-// Clusters are emitted only for profiles used by at least one published
-// router: an unused profile costs nothing at runtime (no DNS resolution of
-// the IdP, no TLS handshakes) and keeps the output of SSO-free deployments
-// identical to before.
+// Every configured profile's filters are installed on every HTTPS listener
+// (disabled; see ssoHTTPFilters) so a router opting in or out never changes
+// a listener, and so every profile's IdP clusters are emitted too: Envoy
+// rejects an oauth2 filter whose token endpoint cluster does not exist. An
+// unused profile costs only the clusters' DNS resolution; the oauth2 and
+// jwt_authn filters contact the IdP only for requests on opted-in routes.
 func planSSO(rcs []*routev3.RouteConfiguration, published map[string]model.Route, cfg Config, logger *slog.Logger) *ssoPlan {
-	plan := &ssoPlan{byRouteConfig: map[string][]sso.Profile{}, hostsByRouteConfig: map[string][]string{}}
-	if cfg.SSO == nil {
+	plan := &ssoPlan{profiles: configuredSSOProfiles(cfg.SSO)}
+	if len(plan.profiles) == 0 {
 		return plan
 	}
+	all := make(map[string]sso.Profile, len(plan.profiles))
+	for _, p := range plan.profiles {
+		all[p.Name] = p
+	}
+	plan.clusters = ssoClusters(all)
+
 	profileByRoute := map[string]string{}
 	for _, route := range published {
 		if route.SSOProfile != "" {
@@ -157,34 +179,20 @@ func planSSO(rcs []*routev3.RouteConfiguration, published map[string]model.Route
 	if len(profileByRoute) == 0 {
 		return plan
 	}
-	usedAnywhere := map[string]sso.Profile{}
 	for _, rc := range rcs {
-		profiles, hosts := applySSOToRouteConfig(rc, profileByRoute, cfg.SSO, logger)
-		if len(profiles) == 0 {
-			continue
-		}
-		plan.byRouteConfig[rc.Name] = profiles
-		if len(hosts) > 0 {
-			plan.hostsByRouteConfig[rc.Name] = hosts
-		}
-		for _, p := range profiles {
-			usedAnywhere[p.Name] = p
-		}
+		applySSOToRouteConfig(rc, profileByRoute, cfg.SSO, logger)
 	}
-	plan.clusters = ssoClusters(usedAnywhere)
 	return plan
 }
 
-// applySSOToRouteConfig applies SSO to one route configuration and returns
-// the profiles it uses (sorted by name) and the sso-enabled virtual host
-// domains (sorted).
+// applySSOToRouteConfig applies SSO to one route configuration.
 //
 // SSO is whole-virtual-host: if any router on a virtual host opts in, every
 // route on that host is protected, so a public router sharing a host with an
 // SSO router cannot silently expose part of the subdomain. Should two
 // routers on one host name different profiles, each keeps its own and the
 // host's unlabeled routes take the alphabetically first one (logged).
-func applySSOToRouteConfig(rc *routev3.RouteConfiguration, profileByRoute map[string]string, cfg *sso.Config, logger *slog.Logger) ([]sso.Profile, []string) {
+func applySSOToRouteConfig(rc *routev3.RouteConfiguration, profileByRoute map[string]string, cfg *sso.Config, logger *slog.Logger) {
 	assigned := map[*routev3.Route]string{}
 	used := map[string]bool{}
 	for _, vh := range rc.VirtualHosts {
@@ -223,7 +231,7 @@ func applySSOToRouteConfig(rc *routev3.RouteConfiguration, profileByRoute map[st
 		}
 	}
 	if len(used) == 0 {
-		return nil, nil
+		return
 	}
 
 	profiles := make([]sso.Profile, 0, len(used))
@@ -253,12 +261,17 @@ func applySSOToRouteConfig(rc *routev3.RouteConfiguration, profileByRoute map[st
 			if er.TypedPerFilterConfig == nil {
 				er.TypedPerFilterConfig = map[string]*anypb.Any{}
 			}
-			// A bearer profile's routes get every oauth2 filter disabled:
-			// no login redirect, jwt_authn alone answers a missing token
-			// with 401 (plus the RFC 9728 challenge).
+			// The listener's SSO filters are disabled; a route enables its
+			// own profile's oauth2 filter and keeps explicit disables for
+			// the other profiles used on this route config. A bearer
+			// profile's routes get every oauth2 filter disabled: no login
+			// redirect, jwt_authn alone answers a missing token with 401
+			// (plus the RFC 9728 challenge).
 			for _, p := range browser {
 				if p.Name != enabled {
 					er.TypedPerFilterConfig[oauth2FilterName(p.Name)] = mustAny(&routev3.FilterConfig{Disabled: true})
+				} else {
+					er.TypedPerFilterConfig[oauth2FilterName(p.Name)] = matchDelegateRouteEnable()
 				}
 			}
 			if _, isCallback := callbacks[er]; enabled != "" && !isCallback {
@@ -293,7 +306,7 @@ func applySSOToRouteConfig(rc *routev3.RouteConfiguration, profileByRoute map[st
 		}
 	}
 	addProtectedResourceMetadataRoutes(rc, firstProfileByHost, browser)
-	return profiles, sortedStringKeys(firstProfileByHost)
+	addSSOChallengeMetadata(rc, firstProfileByHost)
 }
 
 // addSSOCallbackRoutes makes each profile's redirect_path and signout_path
@@ -445,14 +458,49 @@ func firstVirtualHostDomain(vh *routev3.VirtualHost) string {
 }
 
 // ssoChallengeRuntimeKey is the (optional) runtime override key for the
-// status code the challenge mappers match. It only exists because
+// status code the challenge mapper matches. It only exists because
 // ComparisonFilter takes a RuntimeUInt32; nothing is expected to set it.
 const ssoChallengeRuntimeKey = "sso_challenge.status_code"
+
+// ssoRouteMetadataNamespace is the route-metadata namespace marking the routes
+// of sso-enabled virtual hosts; ssoResourceMetadataKey holds the absolute
+// URL of the host's RFC 9728 document there. The HCM's challenge mapper
+// selects on the namespace and copies the URL, so the listener does not
+// enumerate sso hosts.
+const (
+	ssoRouteMetadataNamespace = "envoy-control-plane.sso"
+	ssoResourceMetadataKey    = "resource_metadata"
+)
 
 // protectedResourceMetadataURL is the absolute URL of the RFC 9728 document
 // served on an sso host (see addProtectedResourceMetadataRoutes).
 func protectedResourceMetadataURL(domain string) string {
 	return "https://" + domain + ssoProtectedResourceWellKnownPath
+}
+
+// addSSOChallengeMetadata marks every route of the sso-enabled virtual hosts
+// (byHost keys: their lowercased domains) with the route metadata the
+// challenge mapper reads (ssoChallengeLocalReplyConfig).
+func addSSOChallengeMetadata(rc *routev3.RouteConfiguration, byHost map[string]sso.Profile) {
+	for _, vh := range rc.VirtualHosts {
+		if vh.Name == catchAllVHName || strings.HasPrefix(vh.Name, ssoCallbackVHPrefix) {
+			continue
+		}
+		domain := firstVirtualHostDomain(vh)
+		if _, ok := byHost[domain]; !ok {
+			continue
+		}
+		md := structpb.NewStringValue(protectedResourceMetadataURL(domain))
+		for _, er := range vh.Routes {
+			if er.Metadata == nil {
+				er.Metadata = &corev3.Metadata{}
+			}
+			if er.Metadata.FilterMetadata == nil {
+				er.Metadata.FilterMetadata = map[string]*structpb.Struct{}
+			}
+			er.Metadata.FilterMetadata[ssoRouteMetadataNamespace] = &structpb.Struct{Fields: map[string]*structpb.Value{ssoResourceMetadataKey: md}}
+		}
+	}
 }
 
 // ssoChallengeLocalReplyConfig makes every 401 local reply on an sso-enabled
@@ -465,65 +513,67 @@ func protectedResourceMetadataURL(domain string) string {
 // missing or invalid bearer token); browsers never see it because the oauth2
 // filter redirects them to the IdP first.
 //
-// The HCM is shared by every host on the listener, so each mapper is scoped
-// to one sso host by :authority (exact host, optional :port, case-insensitive):
-// a basic-auth or ForwardAuth 401 on another host is left untouched. The
-// challenge is appended, not substituted, so jwt_authn's own
+// The HCM is shared by every host on the listener, so the mapper only
+// applies to routes carrying the sso route metadata (addSSOChallengeMetadata,
+// selected with a CEL access-log filter) and takes the URL from that
+// metadata: a basic-auth or ForwardAuth 401 on another host is left
+// untouched, and the listener config does not depend on which hosts use SSO.
+// The challenge is appended, not substituted, so jwt_authn's own
 // WWW-Authenticate (with error="invalid_token" for a bad token) is kept.
-// Returns nil when there are no sso hosts.
-func ssoChallengeLocalReplyConfig(hosts []string) *hcmv3.LocalReplyConfig {
-	if len(hosts) == 0 {
+// Returns nil when no SSO profile is configured.
+func ssoChallengeLocalReplyConfig(profiles []sso.Profile) *hcmv3.LocalReplyConfig {
+	if len(profiles) == 0 {
 		return nil
 	}
-	mappers := make([]*hcmv3.ResponseMapper, 0, len(hosts))
-	for _, host := range hosts {
-		mappers = append(mappers, &hcmv3.ResponseMapper{
-			Filter: &accesslogv3.AccessLogFilter{FilterSpecifier: &accesslogv3.AccessLogFilter_AndFilter{
-				AndFilter: &accesslogv3.AndFilter{Filters: []*accesslogv3.AccessLogFilter{
-					{FilterSpecifier: &accesslogv3.AccessLogFilter_StatusCodeFilter{StatusCodeFilter: &accesslogv3.StatusCodeFilter{
-						Comparison: &accesslogv3.ComparisonFilter{
-							Op:    accesslogv3.ComparisonFilter_EQ,
-							Value: &corev3.RuntimeUInt32{DefaultValue: 401, RuntimeKey: ssoChallengeRuntimeKey},
-						},
-					}}},
-					{FilterSpecifier: &accesslogv3.AccessLogFilter_HeaderFilter{HeaderFilter: &accesslogv3.HeaderFilter{
-						Header: &routev3.HeaderMatcher{
-							Name: ":authority",
-							HeaderMatchSpecifier: &routev3.HeaderMatcher_StringMatch{StringMatch: &matcherv3.StringMatcher{
-								MatchPattern: &matcherv3.StringMatcher_SafeRegex{SafeRegex: &matcherv3.RegexMatcher{
-									Regex: `(?i)^` + regexp.QuoteMeta(host) + `(:[0-9]+)?$`,
-								}},
-							}},
-						},
-					}}},
-				}},
+	return &hcmv3.LocalReplyConfig{Mappers: []*hcmv3.ResponseMapper{{
+		Filter: &accesslogv3.AccessLogFilter{FilterSpecifier: &accesslogv3.AccessLogFilter_AndFilter{
+			AndFilter: &accesslogv3.AndFilter{Filters: []*accesslogv3.AccessLogFilter{
+				{FilterSpecifier: &accesslogv3.AccessLogFilter_StatusCodeFilter{StatusCodeFilter: &accesslogv3.StatusCodeFilter{
+					Comparison: &accesslogv3.ComparisonFilter{
+						Op:    accesslogv3.ComparisonFilter_EQ,
+						Value: &corev3.RuntimeUInt32{DefaultValue: 401, RuntimeKey: ssoChallengeRuntimeKey},
+					},
+				}}},
+				{FilterSpecifier: &accesslogv3.AccessLogFilter_ExtensionFilter{ExtensionFilter: &accesslogv3.ExtensionFilter{
+					Name: "envoy.access_loggers.extension_filters.cel",
+					ConfigType: &accesslogv3.ExtensionFilter_TypedConfig{TypedConfig: mustAny(&celv3.ExpressionFilter{
+						Expression: `"` + ssoRouteMetadataNamespace + `" in xds.route_metadata.filter_metadata`,
+					})},
+				}}},
 			}},
-			HeadersToAdd: []*corev3.HeaderValueOption{{
-				Header: &corev3.HeaderValue{
-					Key:   "WWW-Authenticate",
-					Value: `Bearer resource_metadata="` + protectedResourceMetadataURL(host) + `"`,
-				},
-				AppendAction: corev3.HeaderValueOption_APPEND_IF_EXISTS_OR_ADD,
-			}},
-		})
-	}
-	return &hcmv3.LocalReplyConfig{Mappers: mappers}
+		}},
+		HeadersToAdd: []*corev3.HeaderValueOption{{
+			Header: &corev3.HeaderValue{
+				Key:   "WWW-Authenticate",
+				Value: `Bearer resource_metadata="%METADATA(ROUTE:` + ssoRouteMetadataNamespace + ":" + ssoResourceMetadataKey + `)%"`,
+			},
+			AppendAction: corev3.HeaderValueOption_APPEND_IF_EXISTS_OR_ADD,
+		}},
+	}}}
 }
 
 // ssoHTTPFilters returns the HSTS header_mutation filter, the oauth2
-// filters (one per profile, sorted) and the jwt_authn filter for a listener,
-// or nil when the listener has no opted-in router.
+// filters (one per browser profile, sorted), the jwt_authn filter and, when
+// a profile restricts client ids, the client-id RBAC filter for an HTTPS
+// listener, or nil when no SSO profile is configured. profiles are every
+// configured profile, so the chain does not depend on which routers opt in.
+//
+// Everything but HSTS is disabled and enabled per route by planSSO: a
+// route of an opted-in virtual host enables its profile's oauth2 filter
+// (matchDelegateRouteEnable: oauth2 has no per-route config, so it is
+// wrapped in match_delegate), selects its jwt_authn requirement and, for a
+// client-id-restricted profile, carries the RBAC policy.
 //
 // The oauth2 filter writes its login/signout redirects and callback errors
 // directly, bypassing the route configuration's response_headers_to_add, so
 // without the leading header_mutation filter (which sees every response
-// encoded by a later filter) the first response from an SSO host would lack
-// HSTS.
+// encoded by a later filter, and is always enabled) the first response from
+// an SSO host would lack HSTS.
 func ssoHTTPFilters(profiles []sso.Profile) []*hcmv3.HttpFilter {
 	if len(profiles) == 0 {
 		return nil
 	}
-	filters := make([]*hcmv3.HttpFilter, 0, len(profiles)+2)
+	filters := make([]*hcmv3.HttpFilter, 0, len(profiles)+3)
 	filters = append(filters, &hcmv3.HttpFilter{
 		Name: ssoHSTSFilterName,
 		ConfigType: &hcmv3.HttpFilter_TypedConfig{TypedConfig: mustAny(&headermutationv3.HeaderMutation{
@@ -538,10 +588,7 @@ func ssoHTTPFilters(profiles []sso.Profile) []*hcmv3.HttpFilter {
 	}
 	needClientsRBAC := false
 	for _, p := range browserProfiles(profiles) {
-		filters = append(filters, &hcmv3.HttpFilter{
-			Name:       oauth2FilterName(p.Name),
-			ConfigType: &hcmv3.HttpFilter_TypedConfig{TypedConfig: mustAny(oauth2Config(p))},
-		})
+		filters = append(filters, matchDelegateHTTPFilter(oauth2FilterName(p.Name), oauth2FilterBaseName, oauth2Config(p)))
 	}
 	for _, p := range profiles {
 		provider := &jwtauthnv3.JwtProvider{
@@ -564,17 +611,12 @@ func ssoHTTPFilters(profiles []sso.Profile) []*hcmv3.HttpFilter {
 			RequiresType: &jwtauthnv3.JwtRequirement_ProviderName{ProviderName: p.Name},
 		}
 	}
-	filters = append(filters, &hcmv3.HttpFilter{
-		Name:       jwtAuthnFilterName,
-		ConfigType: &hcmv3.HttpFilter_TypedConfig{TypedConfig: mustAny(jwt)},
-	})
+	filters = append(filters, disabledHTTPFilter(jwtAuthnFilterName, jwt))
 	if needClientsRBAC {
 		// Must follow jwt_authn: it reads the metadata jwt_authn writes.
-		// No rules listener-wide = allow; restricted routes override.
-		filters = append(filters, &hcmv3.HttpFilter{
-			Name:       ssoClientsRBACFilterName,
-			ConfigType: &hcmv3.HttpFilter_TypedConfig{TypedConfig: mustAny(&rbachttpv3.RBAC{})},
-		})
+		// No rules listener-wide = allow; restricted routes enable it with
+		// their policy.
+		filters = append(filters, disabledHTTPFilter(ssoClientsRBACFilterName, &rbachttpv3.RBAC{}))
 	}
 	return filters
 }

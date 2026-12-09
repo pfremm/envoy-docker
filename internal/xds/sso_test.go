@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"log/slog"
 	"reflect"
-	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -16,10 +15,13 @@ import (
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
 	rbacv3 "github.com/envoyproxy/go-control-plane/envoy/config/rbac/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
+	celv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/filters/cel/v3"
+	matchingv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/common/matching/v3"
 	headermutationv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/header_mutation/v3"
 	jwtauthnv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/jwt_authn/v3"
 	oauth2v3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/oauth2/v3"
 	rbachttpv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/rbac/v3"
+	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
 	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
@@ -118,18 +120,40 @@ func jwtPerRoute(t *testing.T, er *routev3.Route) *jwtauthnv3.PerRouteConfig {
 	return &pr
 }
 
+// oauth2Disabled reports whether the profile's oauth2 filter is off for a
+// route. The listener installs it disabled, so it is off unless the route
+// carries the match_delegate enable (ExtensionWithMatcherPerRoute); an
+// explicit FilterConfig{disabled: true} keeps it off too.
 func oauth2Disabled(t *testing.T, er *routev3.Route, profile string) bool {
 	t.Helper()
 	anyCfg, ok := er.TypedPerFilterConfig[oauth2FilterName(profile)]
 	if !ok {
-		return false
+		return true
 	}
 	var fc routev3.FilterConfig
-	unmarshalAny(t, anyCfg, &fc)
-	if !fc.Disabled {
-		t.Fatalf("route %q oauth2 override for %q is present but not disabled", er.Name, profile)
+	if anyCfg.UnmarshalTo(&fc) == nil {
+		if !fc.Disabled {
+			t.Fatalf("route %q oauth2 override for %q is a FilterConfig but not disabled", er.Name, profile)
+		}
+		return true
 	}
-	return true
+	var md matchingv3.ExtensionWithMatcherPerRoute
+	unmarshalAny(t, anyCfg, &md)
+	return false
+}
+
+// oauth2Config decodes a listener's oauth2 filter config from its
+// match_delegate wrapper.
+func oauth2FilterConfig(t *testing.T, f *hcmv3.HttpFilter) *oauth2v3.OAuth2 {
+	t.Helper()
+	var md matchingv3.ExtensionWithMatcher
+	unmarshalAny(t, f.GetTypedConfig(), &md)
+	if got := md.GetExtensionConfig().GetName(); got != oauth2FilterBaseName {
+		t.Fatalf("oauth2 wrapper delegates to %q", got)
+	}
+	var o oauth2v3.OAuth2
+	unmarshalAny(t, md.GetExtensionConfig().GetTypedConfig(), &o)
+	return &o
 }
 
 func TestSSOSnapshot_OptedAndPublicRouters(t *testing.T) {
@@ -161,8 +185,10 @@ func TestSSOSnapshot_OptedAndPublicRouters(t *testing.T) {
 		t.Errorf("unexpected sso_hsts config: %v", &hsts)
 	}
 
-	var oauth oauth2v3.OAuth2
-	unmarshalAny(t, hcm.HttpFilters[1].GetTypedConfig(), &oauth)
+	if hcm.HttpFilters[0].Disabled || !hcm.HttpFilters[1].Disabled || !hcm.HttpFilters[2].Disabled {
+		t.Errorf("want sso_hsts enabled and oauth2/jwt_authn installed disabled")
+	}
+	oauth := oauth2FilterConfig(t, hcm.HttpFilters[1])
 	if err := oauth.ValidateAll(); err != nil {
 		t.Fatalf("oauth2 config fails proto validation: %v", err)
 	}
@@ -196,7 +222,7 @@ func TestSSOSnapshot_OptedAndPublicRouters(t *testing.T) {
 
 	app := routes["app"]
 	if oauth2Disabled(t, app, "nas") {
-		t.Errorf("opted route must not disable its oauth2 filter")
+		t.Errorf("opted route must enable its oauth2 filter")
 	}
 	if got := jwtPerRoute(t, app).GetRequirementName(); got != "nas" {
 		t.Errorf("app jwt requirement = %q, want nas", got)
@@ -251,31 +277,42 @@ func sortedAnyKeys[V any](m map[string]V) []string {
 	return out
 }
 
-func TestSSOSnapshot_NoOptedRoutersLeavesListenerUnchanged(t *testing.T) {
+// TestSSOSnapshot_ListenerIndependentOfOptIn: with SSO configured, the
+// HTTPS listener is the same whether or not any router opts in; without an
+// opted-in router no route carries SSO overrides, yet the profile's IdP
+// cluster exists (Envoy requires the oauth2 token endpoint cluster).
+func TestSSOSnapshot_ListenerIndependentOfOptIn(t *testing.T) {
 	httpCfg := model.HTTPConfiguration{Routes: map[string]model.Route{"www": ssoRoute("www", "")}}
 	with, err := BuildSnapshotForConfig("1", httpCfg, ssoTestConfig(testSSOConfig(t, "nas")))
 	if err != nil {
 		t.Fatal(err)
 	}
+	opted, err := BuildSnapshotForConfig("1", model.HTTPConfiguration{Routes: map[string]model.Route{
+		"www": ssoRoute("www", ""), "app": ssoRoute("app", "nas"),
+	}}, ssoTestConfig(testSSOConfig(t, "nas")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(httpsListener(t, with), httpsListener(t, opted)) {
+		t.Fatal("an opted-in router changed the HTTPS listener")
+	}
+	for _, er := range routesByName(httpsRouteConfig(t, with)) {
+		if _, ok := er.TypedPerFilterConfig[jwtAuthnFilterName]; ok {
+			t.Fatalf("route %q has jwt override without an opted-in router", er.Name)
+		}
+	}
+	if _, ok := with.GetResources(resourcev3.ClusterType)["sso_idp"]; !ok {
+		t.Fatalf("configured profile must emit its IdP cluster")
+	}
+
 	without, err := BuildSnapshotForConfig("1", httpCfg, ssoTestConfig(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a, b := filterNames(httpsHCM(t, with)), filterNames(httpsHCM(t, without)); !reflect.DeepEqual(a, b) {
-		t.Fatalf("filters differ with unused SSO config: %v vs %v", a, b)
-	}
-	for _, n := range filterNames(httpsHCM(t, with)) {
+	for _, n := range filterNames(httpsHCM(t, without)) {
 		if strings.HasPrefix(n, oauth2FilterPrefix) || n == jwtAuthnFilterName || n == ssoHSTSFilterName {
-			t.Fatalf("unexpected SSO filter %q", n)
+			t.Fatalf("unexpected SSO filter %q without SSO config", n)
 		}
-	}
-	for _, er := range routesByName(httpsRouteConfig(t, with)) {
-		if _, ok := er.TypedPerFilterConfig[jwtAuthnFilterName]; ok {
-			t.Fatalf("route %q has jwt override without SSO", er.Name)
-		}
-	}
-	if _, ok := with.GetResources(resourcev3.ClusterType)["sso_idp"]; ok {
-		t.Fatalf("unused profile must not emit its IdP cluster")
 	}
 }
 
@@ -436,8 +473,10 @@ func TestSSOSnapshot_ProtectedResourceMetadataRoutes(t *testing.T) {
 }
 
 func TestSSOSnapshot_ChallengeHeaderOnSSOHosts(t *testing.T) {
-	// 401 local replies on an sso host carry the RFC 9728 challenge; the
-	// mapper is scoped to that host so other hosts' 401s are untouched.
+	// 401 local replies on an sso host carry the RFC 9728 challenge. The one
+	// mapper selects routes by the sso route metadata (CEL) and reads the
+	// URL from it, so other hosts' 401s are untouched and the listener does
+	// not list hosts.
 	snap, err := BuildSnapshotForConfig("1", model.HTTPConfiguration{Routes: map[string]model.Route{
 		"app": ssoRoute("app", "nas"),
 		"www": ssoRoute("www", ""),
@@ -451,7 +490,7 @@ func TestSSOSnapshot_ChallengeHeaderOnSSOHosts(t *testing.T) {
 	}
 	lrc := hcm.GetLocalReplyConfig()
 	if lrc == nil || len(lrc.GetMappers()) != 1 {
-		t.Fatalf("local_reply_config = %v, want exactly one mapper (one sso host)", lrc)
+		t.Fatalf("local_reply_config = %v, want exactly one mapper", lrc)
 	}
 	m := lrc.GetMappers()[0]
 	if m.GetStatusCode() != nil || m.GetBody() != nil {
@@ -459,52 +498,59 @@ func TestSSOSnapshot_ChallengeHeaderOnSSOHosts(t *testing.T) {
 	}
 	and := m.GetFilter().GetAndFilter()
 	if and == nil || len(and.GetFilters()) != 2 {
-		t.Fatalf("mapper filter = %v, want and(status, authority)", m.GetFilter())
+		t.Fatalf("mapper filter = %v, want and(status, cel)", m.GetFilter())
 	}
 	cmp := and.GetFilters()[0].GetStatusCodeFilter().GetComparison()
 	if cmp.GetOp() != accesslogv3.ComparisonFilter_EQ || cmp.GetValue().GetDefaultValue() != 401 {
 		t.Errorf("status filter = %v, want EQ 401", cmp)
 	}
-	hm := and.GetFilters()[1].GetHeaderFilter().GetHeader()
-	if hm.GetName() != ":authority" {
-		t.Fatalf("header filter name = %q, want :authority", hm.GetName())
-	}
-	re := regexp.MustCompile(hm.GetStringMatch().GetSafeRegex().GetRegex())
-	for authority, want := range map[string]bool{
-		"app.example.com":          true,
-		"APP.Example.com":          true,
-		"app.example.com:443":      true,
-		"www.example.com":          false,
-		"xapp.example.com":         false,
-		"app.example.com.evil.net": false,
-		"app.example.com:443x":     false,
-	} {
-		if got := re.MatchString(authority); got != want {
-			t.Errorf("authority %q matched=%v, want %v", authority, got, want)
-		}
+	ext := and.GetFilters()[1].GetExtensionFilter()
+	var cel celv3.ExpressionFilter
+	unmarshalAny(t, ext.GetTypedConfig(), &cel)
+	if ext.GetName() != "envoy.access_loggers.extension_filters.cel" || cel.GetExpression() != `"envoy-control-plane.sso" in xds.route_metadata.filter_metadata` {
+		t.Fatalf("selector = %s %q, want the CEL route-metadata check", ext.GetName(), cel.GetExpression())
 	}
 	hdrs := m.GetHeadersToAdd()
 	if len(hdrs) != 1 {
 		t.Fatalf("headers_to_add = %v, want one WWW-Authenticate", hdrs)
 	}
-	wantVal := `Bearer resource_metadata="https://app.example.com/.well-known/oauth-protected-resource"`
+	wantVal := `Bearer resource_metadata="%METADATA(ROUTE:envoy-control-plane.sso:resource_metadata)%"`
 	if hdrs[0].GetHeader().GetKey() != "WWW-Authenticate" || hdrs[0].GetHeader().GetValue() != wantVal {
 		t.Errorf("header = %v, want WWW-Authenticate: %s", hdrs[0].GetHeader(), wantVal)
 	}
 	if hdrs[0].GetAppendAction() != corev3.HeaderValueOption_APPEND_IF_EXISTS_OR_ADD {
 		t.Errorf("append_action = %v, want APPEND_IF_EXISTS_OR_ADD (keep jwt_authn's challenge)", hdrs[0].GetAppendAction())
 	}
+
+	// Every route of the sso host carries the URL; the public host's
+	// routes carry no sso metadata.
+	rc := httpsRouteConfig(t, snap)
+	for _, vh := range rc.VirtualHosts {
+		for _, er := range vh.Routes {
+			md := er.GetMetadata().GetFilterMetadata()[ssoRouteMetadataNamespace]
+			switch vh.Name {
+			case "app.example.com":
+				if got := md.GetFields()[ssoResourceMetadataKey].GetStringValue(); got != "https://app.example.com/.well-known/oauth-protected-resource" {
+					t.Errorf("route %q resource_metadata = %q", er.Name, got)
+				}
+			default:
+				if md != nil {
+					t.Errorf("route %q in %s carries sso metadata %v", er.Name, vh.Name, md)
+				}
+			}
+		}
+	}
 }
 
 func TestSSOSnapshot_NoChallengeWithoutSSO(t *testing.T) {
 	snap, err := BuildSnapshotForConfig("1", model.HTTPConfiguration{Routes: map[string]model.Route{
 		"www": ssoRoute("www", ""),
-	}}, ssoTestConfig(testSSOConfig(t, "nas")))
+	}}, ssoTestConfig(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if lrc := httpsHCM(t, snap).GetLocalReplyConfig(); lrc != nil {
-		t.Fatalf("local_reply_config = %v, want nil on a listener with no sso host", lrc)
+		t.Fatalf("local_reply_config = %v, want nil without SSO profiles", lrc)
 	}
 }
 
@@ -622,8 +668,7 @@ func TestSSOSnapshot_ClientSecretEmittedAsTokenSecret(t *testing.T) {
 				t.Fatalf("BuildSnapshotForConfig: %v", err)
 			}
 			hcm := httpsHCM(t, snap)
-			var oauth oauth2v3.OAuth2
-			unmarshalAny(t, hcm.HttpFilters[1].GetTypedConfig(), &oauth)
+			oauth := oauth2FilterConfig(t, hcm.HttpFilters[1])
 			if err := oauth.ValidateAll(); err != nil {
 				t.Fatalf("oauth2 config fails proto validation: %v", err)
 			}
@@ -832,13 +877,15 @@ func TestSSOSnapshot_BearerModeWithClientAllowlist(t *testing.T) {
 	if !found {
 		t.Error("bearer host has no protected resource metadata route")
 	}
-	// The bearer host gets the RFC 9728 challenge mapper.
-	var challengeHosts []string
-	for _, m := range hcm.GetLocalReplyConfig().GetMappers() {
-		challengeHosts = append(challengeHosts, m.GetHeadersToAdd()[0].GetHeader().GetValue())
+	// The bearer host's routes carry the RFC 9728 challenge URL.
+	for _, er := range appRoutes(t, rc, "mcp.example.com") {
+		md := er.GetMetadata().GetFilterMetadata()[ssoRouteMetadataNamespace]
+		if got := md.GetFields()[ssoResourceMetadataKey].GetStringValue(); got != "https://mcp.example.com/.well-known/oauth-protected-resource" {
+			t.Errorf("bearer route %s challenge URL = %q", er.Name, got)
+		}
 	}
-	if !strings.Contains(strings.Join(challengeHosts, " "), "https://mcp.example.com/.well-known/oauth-protected-resource") {
-		t.Errorf("no challenge mapper for the bearer host: %v", challengeHosts)
+	if hcm.GetLocalReplyConfig() == nil {
+		t.Error("no challenge mapper")
 	}
 }
 
@@ -854,12 +901,20 @@ func TestSSOSnapshot_BearerOnlyNoAllowlist(t *testing.T) {
 	if err := hcm.ValidateAll(); err != nil {
 		t.Fatalf("HCM fails proto validation: %v", err)
 	}
+	// Every configured profile is installed: the browser profile nas gets
+	// its (disabled) oauth2 filter, the bearer profile mcp none, and with no
+	// allowlist there is no clients RBAC filter.
 	for _, n := range filterNames(hcm) {
-		if strings.HasPrefix(n, oauth2FilterPrefix) || n == ssoClientsRBACFilterName {
-			t.Errorf("bearer-only listener without allowlist must have no %s filter", n)
+		if n == oauth2FilterName("mcp") || n == ssoClientsRBACFilterName {
+			t.Errorf("bearer profile without allowlist must have no %s filter", n)
 		}
 	}
 	rc := httpsRouteConfig(t, snap)
+	for _, er := range appRoutes(t, rc, "mcp.example.com") {
+		if !oauth2Disabled(t, er, "nas") {
+			t.Errorf("bearer route %s enables the browser profile's oauth2 filter", er.Name)
+		}
+	}
 	for _, vh := range rc.VirtualHosts {
 		if strings.HasPrefix(vh.Name, ssoCallbackVHPrefix) {
 			t.Errorf("bearer-only listener synthesized callback vhost %s", vh.Name)

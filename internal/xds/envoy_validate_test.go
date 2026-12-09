@@ -36,9 +36,11 @@ import (
 )
 
 // TestEnvoyValidatesSSOSnapshot renders a snapshot with two SSO profiles on
-// one listener, an opted-in router per profile, a public router, a buffered
-// router (listener buffer filter and Lua size guard disabled, enabled per
-// route via FilterConfig and LuaPerRoute) and the synthesized callback virtual host into a static bootstrap (RDS inlined,
+// one listener, an opted-in router per profile, a public router, one router
+// per middleware (so the fixed HTTPS filter chain's disabled filters,
+// including the match_delegate-wrapped oauth2/grpc_web ones and the
+// compress/basicauth variants, are validated with their per-route enables)
+// and the synthesized callback virtual host into a static bootstrap (RDS inlined,
 // EDS made static, the ACME SDS certificate and the SSO secrets read from
 // local files) and runs `envoy --mode validate` on it.
 //
@@ -108,15 +110,50 @@ func TestEnvoyValidatesSSOSnapshot(t *testing.T) {
 	}
 	wsoff := route("wsoff", "")
 	wsoff.WebSocketDisabled = true
-	bufMW := model.Middleware{Name: "buf", Buffering: &model.BufferingMiddleware{MaxRequestBytes: 1024}}
-	buf := route("buf", "")
-	buf.MiddlewareNames, buf.Middlewares = []string{"buf"}, []model.Middleware{bufMW}
-	snap, err := xds.BuildSnapshotForConfig("1", model.HTTPConfiguration{Routes: map[string]model.Route{
+	// One router per middleware, so every per-route enable of the fixed
+	// filter chain is validated against the listener's disabled filters.
+	const user = "alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g="
+	middlewares := map[string]model.Middleware{
+		"buf":      {Buffering: &model.BufferingMiddleware{MaxRequestBytes: 1024}},
+		"gz":       {Compress: &model.CompressMiddleware{}},
+		"gzsmall":  {Compress: &model.CompressMiddleware{MinResponseBytes: 64, ContentTypes: []string{"text/plain"}, DisableOnETagHeader: true}},
+		"gw":       {GRPCWeb: &model.GRPCWebMiddleware{Enabled: true}},
+		"errs":     {Errors: &model.ErrorsMiddleware{Status: []string{"404", "500-599"}, Service: "errpage", Query: "/error"}},
+		"fa":       {ForwardAuth: &model.ForwardAuthMiddleware{Address: "http://127.0.0.1:9/check", AuthResponseHeaders: []string{"X-User"}}},
+		"rl":       {RateLimit: &model.RateLimitMiddleware{Average: 5, Burst: 10, Period: "1s"}},
+		"allow":    {IPAllowList: &model.IPAllowListMiddleware{SourceRange: []string{"127.0.0.0/8"}}},
+		"deny":     {IPDenyList: &model.IPDenyListMiddleware{SourceRange: []string{"192.0.2.0/24"}}},
+		"hdrs":     {Headers: &model.HeadersMiddleware{Response: map[string]string{"X-Test": "1"}}},
+		"cors":     {CORS: &model.CORSMiddleware{AllowOrigins: []string{"https://www.example.com"}}},
+		"basic":    {BasicAuth: &model.BasicAuthMiddleware{Users: []string{user}, Realm: "private", RemoveHeader: true}},
+		"basichdr": {BasicAuth: &model.BasicAuthMiddleware{Users: []string{user}, HeaderField: "X-Auth-User"}},
+		"strip":    {StripPrefix: &model.StripPrefixMiddleware{Prefixes: []string{"/api"}}},
+	}
+	routes := map[string]model.Route{
 		"app":   route("app", "nas"),
 		"media": route("media", "media"),
 		"www":   route("www", ""),
 		"wsoff": wsoff,
-		"buf":   buf,
+	}
+	for name, m := range middlewares {
+		m.Name = name
+		middlewares[name] = m
+		r := route("mw-"+name, "")
+		r.MiddlewareNames = []string{name}
+		if m.GRPCWeb != nil {
+			r.ServiceName = "grpcsvc"
+		}
+		routes["mw-"+name] = r
+	}
+	// An SSO router that also uses a middleware.
+	ssoMW := route("ssomw", "nas")
+	ssoMW.MiddlewareNames = []string{"rl"}
+	routes["ssomw"] = ssoMW
+	services := map[string]model.HTTPService{
+		"grpcsvc": {Name: "grpcsvc", Endpoints: []model.Endpoint{{Address: "127.0.0.1", Port: upstreamPort}}, Protocol: model.ProtocolGRPC},
+		"errpage": {Name: "errpage", Endpoints: []model.Endpoint{{Address: "127.0.0.1", Port: upstreamPort}}},
+	}
+	for name, r := range map[string]model.Route{
 		// A public static route on the apex BASE_DOMAIN next to SSO.
 		model.ApexSubdomain: {
 			Subdomain: model.ApexSubdomain, Source: model.SourceStatic, Origin: "static.yaml",
@@ -129,7 +166,10 @@ func TestEnvoyValidatesSSOSnapshot(t *testing.T) {
 			UpstreamTLS: &model.UpstreamTLS{InsecureSkipVerify: true},
 			Endpoints:   []model.Endpoint{{Address: "127.0.0.1", Port: upstreamPort}},
 		},
-	}, Middlewares: map[string]model.Middleware{"buf": bufMW}}, xds.Config{
+	} {
+		routes[name] = r
+	}
+	snap, err := xds.BuildSnapshotForConfig("1", model.HTTPConfiguration{Routes: routes, Middlewares: middlewares, Services: services}, xds.Config{
 		BaseDomain: "example.com", HTTPPort: httpPort, HTTPSPort: httpsPort,
 		CertSecretName: "cert", ACMESDSClusterName: "acme", SSO: ssoCfg,
 	})

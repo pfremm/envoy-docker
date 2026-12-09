@@ -86,7 +86,7 @@ func bufferTestRoutes(t *testing.T, withBuffer bool) (map[string]model.Route, ma
 	return routes, mws
 }
 
-func TestBuffering_ListenerFilterOnlyWhenNeeded(t *testing.T) {
+func TestBuffering_ListenerFilterAlwaysInstalledDisabled(t *testing.T) {
 	cfg := Config{
 		BaseDomain: "example.com", HTTPPort: 80, HTTPSPort: 443,
 		CertSecretName: "cert", ACMESDSClusterName: "acme",
@@ -106,17 +106,11 @@ func TestBuffering_ListenerFilterOnlyWhenNeeded(t *testing.T) {
 			hcm := decodeHCM(t, snap.GetResources(resourcev3.ListenerType)[httpsListenerName].(*listenerv3.Listener))
 			f, idx := findHTTPFilter(hcm, bufferFilterName)
 			guard, guardIdx := findHTTPFilter(hcm, bufferLimitFilterName)
-			if !withBuffer {
-				if f != nil {
-					t.Errorf("%s: buffer filter present without any buffered route", path)
-				}
-				if guard != nil {
-					t.Errorf("%s: buffer-limit Lua filter present without any buffered route", path)
-				}
-				continue
-			}
+			// The fixed chain carries both filters (disabled) whether or not
+			// any route buffers, so a buffered route never changes the
+			// listener.
 			if f == nil {
-				t.Fatalf("%s: buffer filter missing although a route uses buffering", path)
+				t.Fatalf("%s (buffered routes: %v): buffer filter missing", path, withBuffer)
 			}
 			if !f.Disabled {
 				t.Errorf("%s: listener buffer filter disabled = false, want true (would hang WebSocket handshakes)", path)
@@ -130,7 +124,7 @@ func TestBuffering_ListenerFilterOnlyWhenNeeded(t *testing.T) {
 				t.Errorf("%s: buffer filter at %d, want after cors (%d) and directly before the buffer-limit guard and router", path, idx, corsIdx)
 			}
 			if guard == nil {
-				t.Fatalf("%s: buffer-limit Lua filter missing although a route uses buffering", path)
+				t.Fatalf("%s (buffered routes: %v): buffer-limit Lua filter missing", path, withBuffer)
 			}
 			if !guard.Disabled {
 				t.Errorf("%s: listener buffer-limit filter disabled = false, want true (would act on every route)", path)

@@ -39,23 +39,35 @@ func brotliSupported() bool {
 	return envBoolDefault("COMPRESSION_BROTLI_ENABLED", true)
 }
 
-// buildCompressorFilters returns the listener-level compressor HTTP filter(s)
-// for the given merged compress configuration: always gzip, plus brotli when
-// the linked Envoy build is expected to support it. Returns nil when cm is
-// nil (no route configured a compress middleware).
+// buildCompressorFilters returns the (disabled) compressor HTTP filter pair
+// for one compress setting: always gzip, plus brotli when the linked Envoy
+// build is expected to support it. cm == nil (or default settings) is the
+// default pair every HTTPS listener carries; non-default settings get a
+// pair named after their variant key (compressorFilterNames). Routes enable
+// the pair matching their middleware with compressorRouteEnable.
 func buildCompressorFilters(cm *model.CompressMiddleware) []*hcmv3.HttpFilter {
 	if cm == nil {
-		return nil
+		cm = &model.CompressMiddleware{}
 	}
 	common := compressorCommonDirectionConfig(cm)
+	gzipName, brotliName := compressorFilterNames(cm)
 
 	filters := []*hcmv3.HttpFilter{
-		compressorHTTPFilter(gzipCompressorFilterName, common, cm, "gzip", mustAny(&gzipcompressorv3.Gzip{})),
+		compressorHTTPFilter(gzipName, common, cm, "gzip", mustAny(&gzipcompressorv3.Gzip{})),
 	}
 	if brotliSupported() {
-		filters = append(filters, compressorHTTPFilter(brotliCompressorFilterName, common, cm, "brotli", mustAny(&brotlicompressorv3.Brotli{})))
+		filters = append(filters, compressorHTTPFilter(brotliName, common, cm, "brotli", mustAny(&brotlicompressorv3.Brotli{})))
 	}
 	return filters
+}
+
+// compressorRouteEnable is the per-route config enabling a compressor filter
+// with its listener-level settings unchanged (empty overrides). Envoy v1.37's
+// CompressorPerRoute can only disable the filter or override
+// remove_accept_encoding_header and the library, which is why settings
+// variants are separate filter instances instead.
+func compressorRouteEnable() *anypb.Any {
+	return mustAny(&compressorv3.CompressorPerRoute{Override: &compressorv3.CompressorPerRoute_Overrides{Overrides: &compressorv3.CompressorOverrides{}}})
 }
 
 func compressorCommonDirectionConfig(cm *model.CompressMiddleware) *compressorv3.Compressor_CommonDirectionConfig {
@@ -86,10 +98,7 @@ func compressorHTTPFilter(filterName string, common *compressorv3.Compressor_Com
 			DisableOnEtagHeader: cm.DisableOnETagHeader,
 		},
 	}
-	return &hcmv3.HttpFilter{
-		Name:       filterName,
-		ConfigType: &hcmv3.HttpFilter_TypedConfig{TypedConfig: mustAny(compressor)},
-	}
+	return disabledHTTPFilter(filterName, compressor)
 }
 
 func envBoolDefault(name string, def bool) bool {

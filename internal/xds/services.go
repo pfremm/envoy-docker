@@ -303,9 +303,8 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 			rc.VirtualHosts = append(rc.VirtualHosts, errorVHosts...)
 		}
 	}
-	// SSO runs after the error-service virtual hosts exist (so they get the
-	// disabled overrides too) and before the security defaults (so the
-	// synthesized callback routes get the ext_authz disabled override).
+	// SSO runs after the error-service virtual hosts exist, so they get the
+	// explicit disabled oauth2/jwt_authn overrides too.
 	ssoP := planSSO(routeConfigs, published, cfg, cfg.Logger)
 	for _, c := range ssoP.clusters {
 		if prior, exists := clusterNames[c.Name]; exists {
@@ -314,7 +313,6 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 		clusterNames[c.Name] = "SSO profile IdP cluster"
 		clusterResources = append(clusterResources, c)
 	}
-	applySecurityDefaultsToAll(routeConfigs, plan)
 	for _, rc := range routeConfigs {
 		applyHSTS(rc)
 	}
@@ -339,7 +337,7 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 	// its own RDS route config.
 	listeners := []cachetypes.Resource{
 		buildHTTPListener(cfg.HTTPPort, cfg.HTTPSPort),
-		buildHTTPSListener(httpsListenerName, cfg.HTTPSPort, httpsRouteConfigName, cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.byRouteConfig[httpsRouteConfigName], ssoP.hostsByRouteConfig[httpsRouteConfigName]),
+		buildHTTPSListener(httpsListenerName, cfg.HTTPSPort, httpsRouteConfigName, cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles),
 	}
 	for _, ep := range entrypointNames {
 		if ep == defaultEntrypointName {
@@ -351,7 +349,7 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 		}
 		listeners = append(listeners, buildHTTPSListener(
 			httpsListenerName+"__"+ep, port, httpsRouteConfigName+"__"+ep,
-			cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.byRouteConfig[httpsRouteConfigName+"__"+ep], ssoP.hostsByRouteConfig[httpsRouteConfigName+"__"+ep]))
+			cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles))
 	}
 	listeners = append(listeners, tcpListeners...)
 

@@ -43,15 +43,12 @@ func errorPageHost(serviceName string) string {
 	return errorPageHostPrefix + sanitizeClusterName(serviceName) + errorPageHostSuffix
 }
 
-// customResponseHTTPFilter is the listener-level filter registration. Its
-// own default config is a pass-through (no matcher); every actual behavior
-// is installed as a per-route override via TypedPerFilterConfig, exactly
-// like the mutation/CORS filters.
+// customResponseHTTPFilter is the listener-level filter registration,
+// disabled. Its own default config is a pass-through (no matcher); a route
+// with an errors middleware enables it with its per-route CustomResponse
+// (customResponsePerRoute), which carries every actual behavior.
 func customResponseHTTPFilter() *hcmv3.HttpFilter {
-	return &hcmv3.HttpFilter{
-		Name:       customResponseFilterName,
-		ConfigType: &hcmv3.HttpFilter_TypedConfig{TypedConfig: mustAny(&customresponsev3.CustomResponse{})},
-	}
+	return disabledHTTPFilter(customResponseFilterName, &customresponsev3.CustomResponse{})
 }
 
 // statusCodeRange is an inclusive [Start,End] HTTP status range parsed from
