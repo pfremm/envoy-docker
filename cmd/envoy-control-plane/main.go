@@ -165,7 +165,7 @@ func run(logger *slog.Logger) error {
 	select {
 	case <-ctx.Done():
 		logger.Info("shutting down")
-		adsServer.GracefulStop()
+		adsServer.GracefulStopTimeout(xds.DefaultGracefulStopTimeout)
 		if infoHTTPSrv != nil {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -176,12 +176,12 @@ func run(logger *slog.Logger) error {
 		<-applyErrCh
 		return nil
 	case err := <-watchErrCh:
-		adsServer.GracefulStop()
+		adsServer.GracefulStopTimeout(xds.DefaultGracefulStopTimeout)
 		return fmt.Errorf("docker watcher stopped: %w", err)
 	case err := <-serveErrCh:
 		return fmt.Errorf("ads server stopped: %w", err)
 	case err := <-infoErrCh:
-		adsServer.GracefulStop()
+		adsServer.GracefulStopTimeout(xds.DefaultGracefulStopTimeout)
 		return fmt.Errorf("info server stopped: %w", err)
 	}
 }
