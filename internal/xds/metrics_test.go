@@ -67,7 +67,7 @@ func waitForGauge(t *testing.T, reg *prometheus.Registry, name string, labels ma
 
 func TestCallbacksTrackADSStreams(t *testing.T) {
 	m := metrics.New()
-	s := NewServerWithCallbacks(slog.New(slog.NewTextHandler(io.Discard, nil)), NewCallbacks(m))
+	s := NewServerWithCallbacks(slog.New(slog.NewTextHandler(io.Discard, nil)), NewCallbacks(nil, m, m))
 	snap, err := cachev3.NewSnapshot("1", map[resourcev3.Type][]types.Resource{resourcev3.ClusterType: {}})
 	if err != nil {
 		t.Fatalf("new snapshot: %v", err)
@@ -111,7 +111,7 @@ func TestCallbacksTrackADSStreams(t *testing.T) {
 
 func TestCallbacksNilObserverIsNoOp(t *testing.T) {
 	var nilCallbacks *Callbacks
-	for _, c := range []*Callbacks{NewCallbacks(nil), nilCallbacks} {
+	for _, c := range []*Callbacks{NewCallbacks(nil, nil, nil), nilCallbacks} {
 		if err := c.OnStreamOpen(context.Background(), 1, ""); err != nil {
 			t.Fatal(err)
 		}

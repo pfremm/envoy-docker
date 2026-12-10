@@ -88,12 +88,15 @@ func run(logger *slog.Logger) error {
 		logger.Warn("xds transport", "mode", "plaintext",
 			"hint", "the xDS port is unauthenticated: keep it on a trusted network, or set XDS_TLS_CERT_FILE, XDS_TLS_KEY_FILE and XDS_TLS_CLIENT_CA_FILE for mTLS")
 	}
-	var adsServer *xds.Server
+	// The callbacks are always installed: they detect and log Envoy's
+	// NACKs and feed the info page, with or without metrics.
+	var streamObs xds.StreamObserver
+	var ackObs xds.AckObserver
 	if m != nil {
-		adsServer = xds.NewServerWithCallbacks(logger, xds.NewCallbacks(m), grpcOpts...)
-	} else {
-		adsServer = xds.NewServer(logger, grpcOpts...)
+		streamObs, ackObs = m, m
 	}
+	callbacks := xds.NewCallbacks(logger, streamObs, ackObs)
+	adsServer := xds.NewServerWithCallbacks(logger, callbacks, grpcOpts...)
 
 	// SSO profiles are re-read on every snapshot build (each docker event
 	// and every RESYNC_INTERVAL), so edits apply without a restart. A file
@@ -120,6 +123,7 @@ func run(logger *slog.Logger) error {
 	var infoSrv *infoserver.Server
 	if cfg.InfoEndpointEnabled {
 		infoSrv = infoserver.New()
+		infoSrv.SetXDSStatus(func() []infoserver.XDSStatus { return xdsStatusView(callbacks.AckStates()) })
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -323,4 +327,26 @@ func buildInfoView(cfg config.Config, routes map[string]model.Route, version str
 		Version:   version,
 		UpdatedAt: time.Now(),
 	}
+}
+
+// xdsStatusView converts the tracked ACK/NACK states into the info page's
+// Envoy config status rows (already sorted by node, then type).
+func xdsStatusView(states []xds.AckState) []infoserver.XDSStatus {
+	out := make([]infoserver.XDSStatus, 0, len(states))
+	for _, st := range states {
+		out = append(out, infoserver.XDSStatus{
+			Node:          st.Node,
+			Connected:     st.Connected,
+			Type:          metrics.ResourceType(st.TypeURL),
+			TypeURL:       st.TypeURL,
+			AckedVersion:  st.AckedVersion,
+			AckedAt:       st.AckedAt,
+			NackedVersion: st.NackedVersion,
+			NackNonce:     st.NackNonce,
+			NackError:     st.NackError,
+			NackedAt:      st.NackedAt,
+			Nacked:        st.Nacked,
+		})
+	}
+	return out
 }

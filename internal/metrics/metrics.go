@@ -1,10 +1,10 @@
 // Package metrics exposes the control plane's Prometheus metrics: snapshot
-// builds and publishes, accepted/rejected routers, connected xDS streams and
-// docker event/scan activity.
+// builds and publishes, accepted/rejected routers, connected xDS streams,
+// Envoy ACKs/NACKs and docker event/scan activity.
 //
 // Every label value comes from a small fixed set defined here (reason
 // classes, resource types, stream types, docker actions): never a router,
-// container, host name or error string, so the series count stays bounded
+// container, host name, Envoy node ID or error string, so the series count stays bounded
 // and nothing operator- or label-derived leaks through /metrics.
 //
 // Lower packages (xds, dockerwatch) declare tiny observer interfaces that
@@ -142,6 +142,18 @@ var resourceTypes = []struct{ url, name string }{
 	{resourcev3.RateLimitConfigType, "rate_limit_config"},
 }
 
+// ResourceType returns the bounded short type label (as in
+// snapshot_resources: "cluster", "listener", ...) for an xDS resource type
+// URL; an unrecognised type URL is "other".
+func ResourceType(typeURL string) string {
+	for _, rt := range resourceTypes {
+		if rt.url == typeURL {
+			return rt.name
+		}
+	}
+	return "other"
+}
+
 // streamTypes maps an xDS type URL to its short xds_streams label.
 var streamTypes = map[string]string{
 	resourcev3.AnyType:             "ads",
@@ -211,9 +223,9 @@ type Metrics struct {
 
 	xdsStreams *prometheus.GaugeVec
 
-	// xDS ACK/NACK counters (backlog item 8) are registered here, next to
-	// xdsStreams, and fed from the OnStreamRequest/OnStreamDeltaRequest
-	// hooks in internal/xds/callbacks.go.
+	xdsAcks    *prometheus.CounterVec
+	xdsNacks   *prometheus.CounterVec
+	xdsNacking *prometheus.GaugeVec
 
 	dockerLastScan prometheus.Gauge
 	dockerEvents   *prometheus.CounterVec
@@ -265,6 +277,18 @@ func New() *Metrics {
 			Namespace: namespace, Name: "xds_streams",
 			Help: "Currently open Envoy xDS streams, by stream type.",
 		}, []string{"type"}),
+		xdsAcks: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace, Name: "xds_ack_total",
+			Help: "Responses Envoy accepted (ACKed), by resource type.",
+		}, []string{"type"}),
+		xdsNacks: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace, Name: "xds_nack_total",
+			Help: "Responses Envoy rejected (NACKed), by resource type.",
+		}, []string{"type"}),
+		xdsNacking: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Namespace: namespace, Name: "xds_nacked",
+			Help: "Envoy nodes whose latest response of a resource type was NACKed and not yet superseded by an ACK, by resource type.",
+		}, []string{"type"}),
 		dockerLastScan: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: namespace, Name: "docker_last_successful_scan_timestamp_seconds",
 			Help: "Unix time of the last successful full docker container scan.",
@@ -280,7 +304,7 @@ func New() *Metrics {
 		m.builds, m.buildFailures, m.buildDuration, m.publishes,
 		m.snapshotInfo, m.lastPublish, m.resources,
 		m.routersAccepted, m.routersRejected,
-		m.xdsStreams,
+		m.xdsStreams, m.xdsAcks, m.xdsNacks, m.xdsNacking,
 		m.dockerLastScan, m.dockerEvents,
 	)
 	// Pre-create the fixed-label series so they are exported (as 0) before
@@ -290,6 +314,11 @@ func New() *Metrics {
 	}
 	for _, p := range []Protocol{ProtocolHTTP, ProtocolTCP} {
 		m.routersAccepted.WithLabelValues(string(p))
+	}
+	for _, t := range []string{"cluster", "endpoint", "listener", "route", "secret"} {
+		m.xdsAcks.WithLabelValues(t)
+		m.xdsNacks.WithLabelValues(t)
+		m.xdsNacking.WithLabelValues(t)
 	}
 	return m
 }
@@ -381,6 +410,36 @@ func (m *Metrics) XDSStreamClosed(typeURL string, delta bool) {
 		return
 	}
 	m.xdsStreams.WithLabelValues(StreamType(typeURL, delta)).Dec()
+}
+
+// XDSAck counts one response of typeURL Envoy ACKed (see ResourceType).
+func (m *Metrics) XDSAck(typeURL string) {
+	if m == nil {
+		return
+	}
+	m.xdsAcks.WithLabelValues(ResourceType(typeURL)).Inc()
+}
+
+// XDSNack counts one response of typeURL Envoy NACKed.
+func (m *Metrics) XDSNack(typeURL string) {
+	if m == nil {
+		return
+	}
+	m.xdsNacks.WithLabelValues(ResourceType(typeURL)).Inc()
+}
+
+// XDSNacking moves the xds_nacked gauge of typeURL by one node: up when a
+// node starts rejecting the type, down when it recovers (or is forgotten).
+func (m *Metrics) XDSNacking(typeURL string, nacking bool) {
+	if m == nil {
+		return
+	}
+	g := m.xdsNacking.WithLabelValues(ResourceType(typeURL))
+	if nacking {
+		g.Inc()
+	} else {
+		g.Dec()
+	}
 }
 
 // DockerEvent counts one docker event by its normalised action

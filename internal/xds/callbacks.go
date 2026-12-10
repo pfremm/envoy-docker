@@ -2,6 +2,7 @@ package xds
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -18,11 +19,14 @@ type StreamObserver interface {
 	XDSStreamClosed(typeURL string, delta bool)
 }
 
-// Callbacks implements the go-control-plane server callbacks, reporting
-// stream lifecycles to a StreamObserver. Install it with
-// NewServerWithCallbacks. A nil observer makes every callback a no-op.
+// Callbacks implements the go-control-plane server callbacks: it reports
+// stream lifecycles to an optional StreamObserver and feeds every request
+// and response to an AckTracker, which detects (and logs) Envoy's ACKs
+// and NACKs. Install it with NewServerWithCallbacks. A nil *Callbacks
+// ignores everything.
 type Callbacks struct {
 	observer StreamObserver
+	acks     *AckTracker
 
 	mu sync.Mutex
 	// sotw and delta map an open stream's ID to the type URL it was
@@ -35,9 +39,25 @@ type Callbacks struct {
 
 var _ serverv3.Callbacks = (*Callbacks)(nil)
 
-// NewCallbacks returns server callbacks reporting to observer.
-func NewCallbacks(observer StreamObserver) *Callbacks {
-	return &Callbacks{observer: observer, sotw: map[int64]string{}, delta: map[int64]string{}}
+// NewCallbacks returns server callbacks reporting stream lifecycles to
+// streams and ACKs/NACKs to acks (either may be nil), logging NACKs to
+// logger.
+func NewCallbacks(logger *slog.Logger, streams StreamObserver, acks AckObserver) *Callbacks {
+	return &Callbacks{
+		observer: streams,
+		acks:     NewAckTracker(logger, acks),
+		sotw:     map[int64]string{},
+		delta:    map[int64]string{},
+	}
+}
+
+// AckStates returns the per-node, per-type ACK/NACK state, sorted by node
+// and type (see AckTracker.States).
+func (c *Callbacks) AckStates() []AckState {
+	if c == nil {
+		return nil
+	}
+	return c.acks.States()
 }
 
 // streams returns the open-stream map for sotw or delta streams. Callers
@@ -50,7 +70,11 @@ func (c *Callbacks) streams(delta bool) map[int64]string {
 }
 
 func (c *Callbacks) opened(id int64, typeURL string, delta bool) {
-	if c == nil || c.observer == nil {
+	if c == nil {
+		return
+	}
+	c.acks.StreamOpened(id, delta, typeURL)
+	if c.observer == nil {
 		return
 	}
 	c.mu.Lock()
@@ -60,7 +84,11 @@ func (c *Callbacks) opened(id int64, typeURL string, delta bool) {
 }
 
 func (c *Callbacks) closed(id int64, delta bool) {
-	if c == nil || c.observer == nil {
+	if c == nil {
+		return
+	}
+	c.acks.StreamClosed(id, delta)
+	if c.observer == nil {
 		return
 	}
 	c.mu.Lock()
@@ -96,30 +124,57 @@ func (c *Callbacks) OnDeltaStreamClosed(id int64, _ *corev3.Node) {
 }
 
 // OnStreamRequest is called for every state-of-the-world DiscoveryRequest
-// Envoy sends. It currently does nothing.
-//
-// ACK/NACK accounting (backlog item 8) hooks in here: req.ErrorDetail != nil
-// is a NACK of req.TypeUrl at req.ResponseNonce; otherwise a request with a
-// non-empty ResponseNonce ACKs that response.
-func (c *Callbacks) OnStreamRequest(int64, *discoverygrpc.DiscoveryRequest) error {
+// Envoy sends: one with an error detail NACKs the response named by its
+// nonce, one with just a nonce ACKs it.
+func (c *Callbacks) OnStreamRequest(id int64, req *discoverygrpc.DiscoveryRequest) error {
+	if c == nil {
+		return nil
+	}
+	c.acks.Request(id, false, Request{
+		NodeID:        req.GetNode().GetId(),
+		HasNode:       req.GetNode() != nil,
+		TypeURL:       req.GetTypeUrl(),
+		VersionInfo:   req.GetVersionInfo(),
+		ResponseNonce: req.GetResponseNonce(),
+		ErrorDetail:   req.GetErrorDetail().GetMessage(),
+		Nack:          req.GetErrorDetail() != nil,
+	})
 	return nil
 }
 
-// OnStreamResponse is called for every state-of-the-world response sent.
-func (c *Callbacks) OnStreamResponse(context.Context, int64, *discoverygrpc.DiscoveryRequest, *discoverygrpc.DiscoveryResponse) {
+// OnStreamResponse is called for every state-of-the-world response, just
+// before it is sent.
+func (c *Callbacks) OnStreamResponse(_ context.Context, id int64, _ *discoverygrpc.DiscoveryRequest, resp *discoverygrpc.DiscoveryResponse) {
+	if c == nil {
+		return
+	}
+	c.acks.Sent(id, false, resp.GetTypeUrl(), resp.GetNonce(), resp.GetVersionInfo())
 }
 
 // OnStreamDeltaRequest is called for every DeltaDiscoveryRequest Envoy
-// sends. It currently does nothing.
-//
-// ACK/NACK accounting (backlog item 8) hooks in here: req.ErrorDetail != nil
-// is a NACK, exactly as in OnStreamRequest.
-func (c *Callbacks) OnStreamDeltaRequest(int64, *discoverygrpc.DeltaDiscoveryRequest) error {
+// sends, classified exactly as in OnStreamRequest.
+func (c *Callbacks) OnStreamDeltaRequest(id int64, req *discoverygrpc.DeltaDiscoveryRequest) error {
+	if c == nil {
+		return nil
+	}
+	c.acks.Request(id, true, Request{
+		NodeID:        req.GetNode().GetId(),
+		HasNode:       req.GetNode() != nil,
+		TypeURL:       req.GetTypeUrl(),
+		ResponseNonce: req.GetResponseNonce(),
+		ErrorDetail:   req.GetErrorDetail().GetMessage(),
+		Nack:          req.GetErrorDetail() != nil,
+	})
 	return nil
 }
 
-// OnStreamDeltaResponse is called for every delta response sent.
-func (c *Callbacks) OnStreamDeltaResponse(int64, *discoverygrpc.DeltaDiscoveryRequest, *discoverygrpc.DeltaDiscoveryResponse) {
+// OnStreamDeltaResponse is called for every delta response, just before it
+// is sent.
+func (c *Callbacks) OnStreamDeltaResponse(id int64, _ *discoverygrpc.DeltaDiscoveryRequest, resp *discoverygrpc.DeltaDiscoveryResponse) {
+	if c == nil {
+		return
+	}
+	c.acks.Sent(id, true, resp.GetTypeUrl(), resp.GetNonce(), resp.GetSystemVersionInfo())
 }
 
 // OnFetchRequest is called for every REST fetch request (not served here).

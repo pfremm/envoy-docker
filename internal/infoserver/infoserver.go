@@ -1,5 +1,6 @@
 // Package infoserver serves an optional, read-only HTML page showing the
-// control plane's current settings and discovered/configured routes.
+// control plane's current settings, discovered/configured routes and the
+// ACK/NACK state of every connected Envoy.
 package infoserver
 
 import (
@@ -39,11 +40,38 @@ type View struct {
 	UpdatedAt time.Time
 }
 
+// XDSStatus is one row of the Envoy config status table: whether one Envoy
+// node accepted the latest config of one xDS resource type.
+type XDSStatus struct {
+	Node string
+	// Connected reports whether the node has an open xDS stream.
+	Connected bool
+	// Type is the short type name (e.g. "cluster"); TypeURL the full one.
+	Type    string
+	TypeURL string
+
+	AckedVersion string
+	AckedAt      time.Time
+
+	// The last NACK (zero if none): the rejected version, its nonce,
+	// Envoy's error message and the time.
+	NackedVersion string
+	NackNonce     string
+	NackError     string
+	NackedAt      time.Time
+	// Nacked: the latest response was rejected and Envoy still runs an
+	// older config of this type.
+	Nacked bool
+}
+
 // Server holds the latest View and serves it as HTML. The zero value (via
 // New) is ready to use; Update and the HTTP handler are safe to call
 // concurrently.
 type Server struct {
 	view atomic.Pointer[View]
+
+	// xds returns the live Envoy config status rows; set with SetXDSStatus.
+	xds func() []XDSStatus
 
 	// extra holds additional handlers mounted with Mount, by pattern.
 	extra map[string]http.Handler
@@ -56,6 +84,20 @@ func New() *Server {
 // Update publishes a new View for subsequent requests to render.
 func (s *Server) Update(v View) {
 	s.view.Store(&v)
+}
+
+// SetXDSStatus installs the source of the Envoy config status table. It
+// is called on every page render (the status changes between snapshot
+// builds), so it must be safe for concurrent use. Call it before Handler.
+func (s *Server) SetXDSStatus(f func() []XDSStatus) {
+	s.xds = f
+}
+
+// page is the template data: the latest View plus the live xDS status.
+type page struct {
+	View
+	XDSEnabled bool
+	XDS        []XDSStatus
 }
 
 // Mount adds h at pattern (e.g. "/metrics") to the mux Handler returns, so
@@ -85,13 +127,17 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var view View
+	var p page
 	if v := s.view.Load(); v != nil {
-		view = *v
+		p.View = *v
+	}
+	if s.xds != nil {
+		p.XDSEnabled = true
+		p.XDS = s.xds()
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := pageTemplate.Execute(w, view); err != nil {
+	if err := pageTemplate.Execute(w, p); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 	}
 }
@@ -120,6 +166,10 @@ const pageHTML = `<!doctype html>
   .badge { display: inline-block; padding: 0.1rem 0.55rem; border-radius: 1rem; font-size: 0.75rem; font-weight: 600; }
   .badge-docker { background: rgba(37,99,235,0.15); color: #2563eb; }
   .badge-static { background: rgba(124,58,237,0.15); color: #7c3aed; }
+  .badge-ok { background: rgba(22,163,74,0.15); color: #16a34a; }
+  .badge-nack { background: rgba(220,38,38,0.15); color: #dc2626; }
+  tr.nacked td { background: rgba(220,38,38,0.08); }
+  .error { white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85em; }
   .empty { opacity: 0.6; font-style: italic; }
   a { color: inherit; }
 </style>
@@ -157,6 +207,25 @@ const pageHTML = `<!doctype html>
 </table>
 {{else}}
 <p class="empty">No routes discovered or configured yet.</p>
+{{end}}
+{{if .XDSEnabled}}
+<h2>Envoy config status ({{len .XDS}})</h2>
+{{if .XDS}}
+<table>
+  <tr><th>Node</th><th>Type</th><th>State</th><th>Last ACKed version</th><th>Last NACK</th></tr>
+  {{range .XDS}}
+  <tr{{if .Nacked}} class="nacked"{{end}}>
+    <td><code>{{if .Node}}{{.Node}}{{else}}(no node id){{end}}</code>{{if not .Connected}} <span class="empty">disconnected</span>{{end}}</td>
+    <td title="{{.TypeURL}}">{{.Type}}</td>
+    <td>{{if .Nacked}}<span class="badge badge-nack">NACKED</span>{{else}}<span class="badge badge-ok">ACKED</span>{{end}}</td>
+    <td>{{if .AckedVersion}}<code>{{.AckedVersion}}</code>{{else}}<span class="empty">none</span>{{end}}{{if not .AckedAt.IsZero}}<br><span class="empty">{{.AckedAt.Format "2006-01-02T15:04:05Z07:00"}}</span>{{end}}</td>
+    <td>{{if not .NackedAt.IsZero}}version <code>{{if .NackedVersion}}{{.NackedVersion}}{{else}}unknown{{end}}</code> (nonce <code>{{.NackNonce}}</code>) at {{.NackedAt.Format "2006-01-02T15:04:05Z07:00"}}<div class="error">{{.NackError}}</div>{{else}}<span class="empty">never</span>{{end}}</td>
+  </tr>
+  {{end}}
+</table>
+{{else}}
+<p class="empty">No Envoy has ACKed or NACKed a config yet.</p>
+{{end}}
 {{end}}
 </body>
 </html>

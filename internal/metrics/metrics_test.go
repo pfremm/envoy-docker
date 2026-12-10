@@ -250,3 +250,68 @@ func TestHandlerServesExposition(t *testing.T) {
 		}
 	}
 }
+
+func TestXDSAckNackCounters(t *testing.T) {
+	m := New()
+	// The common types are exported (as 0) before the first ACK.
+	if got := testutil.ToFloat64(m.xdsNacks.WithLabelValues("listener")); got != 0 {
+		t.Fatalf("pre-created nack series = %v", got)
+	}
+	m.XDSAck(resourcev3.ClusterType)
+	m.XDSAck(resourcev3.ClusterType)
+	m.XDSNack(resourcev3.ListenerType)
+	m.XDSNack("type.googleapis.com/some.Unknown")
+	m.XDSNacking(resourcev3.ListenerType, true)
+	m.XDSNacking(resourcev3.RouteType, true)
+	m.XDSNacking(resourcev3.RouteType, false)
+
+	for _, c := range []struct {
+		name string
+		got  float64
+		want float64
+	}{
+		{"ack cluster", testutil.ToFloat64(m.xdsAcks.WithLabelValues("cluster")), 2},
+		{"nack listener", testutil.ToFloat64(m.xdsNacks.WithLabelValues("listener")), 1},
+		{"nack other", testutil.ToFloat64(m.xdsNacks.WithLabelValues("other")), 1},
+		{"nacked listener", testutil.ToFloat64(m.xdsNacking.WithLabelValues("listener")), 1},
+		{"nacked route", testutil.ToFloat64(m.xdsNacking.WithLabelValues("route")), 0},
+	} {
+		if c.got != c.want {
+			t.Errorf("%s = %v, want %v", c.name, c.got, c.want)
+		}
+	}
+
+	expected := `
+# HELP envoy_cp_xds_nack_total Responses Envoy rejected (NACKed), by resource type.
+# TYPE envoy_cp_xds_nack_total counter
+envoy_cp_xds_nack_total{type="cluster"} 0
+envoy_cp_xds_nack_total{type="endpoint"} 0
+envoy_cp_xds_nack_total{type="listener"} 1
+envoy_cp_xds_nack_total{type="other"} 1
+envoy_cp_xds_nack_total{type="route"} 0
+envoy_cp_xds_nack_total{type="secret"} 0
+`
+	if err := testutil.GatherAndCompare(m.Registry(), strings.NewReader(expected), "envoy_cp_xds_nack_total"); err != nil {
+		t.Fatal(err)
+	}
+
+	var nilM *Metrics
+	nilM.XDSAck(resourcev3.ClusterType)
+	nilM.XDSNack(resourcev3.ClusterType)
+	nilM.XDSNacking(resourcev3.ClusterType, true)
+}
+
+func TestResourceType(t *testing.T) {
+	for url, want := range map[string]string{
+		resourcev3.ClusterType:  "cluster",
+		resourcev3.ListenerType: "listener",
+		resourcev3.SecretType:   "secret",
+		resourcev3.RuntimeType:  "runtime",
+		"":                      "other",
+		"node-id-ish":           "other",
+	} {
+		if got := ResourceType(url); got != want {
+			t.Errorf("ResourceType(%q) = %q, want %q", url, got, want)
+		}
+	}
+}
