@@ -1198,19 +1198,34 @@ Envoy's admin interface can dump the full configuration, change log levels,
 drain listeners and shut Envoy down, so both bootstrap templates bind it to
 `127.0.0.1:${ENVOY_ADMIN_PORT}` (hard-coded, so existing `sed` entrypoints
 keep working), and the example compose no longer publishes `9901`. A Docker
-port mapping cannot reach a loopback-bound port anyway; reach the admin
-interface from inside the container:
+port mapping cannot reach a loopback-bound port anyway; reach it from inside
+Envoy's network namespace.
+
+The stock `envoyproxy/envoy` image has no `curl` or `wget`, so
+`docker compose exec envoy curl ...` does not work with it. Instead, run a
+throwaway curl container in Envoy's network namespace (from the directory
+holding the compose file):
 
 ```sh
-docker compose exec envoy curl -s localhost:9901/ready
-docker compose exec envoy curl -s localhost:9901/stats/prometheus
-docker exec <envoy-container> curl -s localhost:9901/config_dump
+docker run --rm --network container:$(docker compose ps -q envoy) curlimages/curl -s localhost:9901/ready
+docker run --rm --network container:$(docker compose ps -q envoy) curlimages/curl -s localhost:9901/stats/prometheus
+docker run --rm --network container:<envoy-container> curlimages/curl -s localhost:9901/config_dump
 ```
 
-(If your Envoy image has no `curl`, borrow its network namespace instead:
-`docker run --rm --network container:<envoy-container> curlimages/curl -s
-localhost:9901/ready`.) To scrape `/stats/prometheus` from another container,
-either run the scraper as a sidecar sharing Envoy's network namespace
+The last form is for an Envoy container not managed by the compose project.
+
+Without pulling an extra image, the stock image's `bash` can talk to the
+admin port over `/dev/tcp`. The output includes the raw response headers
+(and chunked encoding for larger bodies), so this is best for quick checks.
+The request must be HTTP/1.1: Envoy answers HTTP/1.0 with
+`426 Upgrade Required`.
+
+```sh
+docker compose exec envoy bash -c 'exec 3<>/dev/tcp/127.0.0.1/9901; printf "GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3; cat <&3'
+```
+
+To scrape `/stats/prometheus` from another container, either run the
+scraper as a sidecar sharing Envoy's network namespace
 (`network_mode: service:envoy`), or change `address: 127.0.0.1` to
 `0.0.0.0` in the template consciously, put the scraper on a network only it
 and Envoy share, and never publish the admin port on the host.
