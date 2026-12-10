@@ -224,7 +224,7 @@ standard middleware stack. Unsupported orderings reject only that router.
 | `addprefix` | `prefix` (required path beginning with `/`) |
 | `replacepath` | `path` (required path beginning with `/`) |
 | `replacepathregex` | `regex`, `replacement` (required) |
-| `headers` | `request.<header>`, `response.<header>`, `removerequest`, `removeresponse` |
+| `headers` | `request.<header>`, `response.<header>`, `removerequest`, `removeresponse`, `stsseconds` (positive integer), `stsincludesubdomains`, `stspreload` (see [HSTS](#hsts)) |
 | `cors` | `alloworigins` (required list), `allowmethods`, `allowheaders`, `exposeheaders`, `maxage`, `allowcredentials` |
 | `basicauth` | `users` (required `user:htpasswd-hash` list), `realm`, `headerfield`, `removeheader` |
 | `forwardauth` | `address` (required HTTP(S) URL or host/port), `trustforwardheader`, `authrequestheaders`, `authresponseheaders`, `authresponseheaderregex`, `tls.insecure`, `tls.servername` |
@@ -472,30 +472,34 @@ Route configuration (RDS) updates, by contrast, apply in place. So every
 HTTPS listener (the default one and each named entrypoint) carries the same
 fixed, ordered HTTP filter chain no matter which middlewares routers use:
 
-1. `envoy.filters.http.header_mutation.sso_hsts`, one
-   `envoy.filters.http.oauth2.<profile>` per browser SSO profile (sorted),
-   `envoy.filters.http.jwt_authn`, and `envoy.filters.http.rbac.sso_clients`
-   when a profile sets `allowed_client_ids` — only when SSO profiles are
-   configured (see [SSO](#sso-oauth2--jwt))
-2. `envoy.filters.http.local_ratelimit`
-3. `envoy.filters.http.lua.basic_auth_realm`
-4. `envoy.filters.http.basic_auth`, then one
+1. `envoy.filters.http.header_mutation.hsts` (the global HSTS policy; only
+   when it is on, see [HSTS](#hsts)), then
+   `envoy.filters.http.header_mutation.hsts_route` (a router's own
+   `headers.stsseconds` policy)
+2. one `envoy.filters.http.oauth2.<profile>` per browser SSO profile
+   (sorted), `envoy.filters.http.jwt_authn`, and
+   `envoy.filters.http.rbac.sso_clients` when a profile sets
+   `allowed_client_ids` — only when SSO profiles are configured (see
+   [SSO](#sso-oauth2--jwt))
+3. `envoy.filters.http.local_ratelimit`
+4. `envoy.filters.http.lua.basic_auth_realm`
+5. `envoy.filters.http.basic_auth`, then one
    `envoy.filters.http.basic_auth.header.<name>` per `headerfield` in use
-5. `envoy.filters.http.rbac` (IP allow/deny)
-6. `envoy.filters.http.lua` (request/response mutations; always enabled, a
+6. `envoy.filters.http.rbac` (IP allow/deny)
+7. `envoy.filters.http.lua` (request/response mutations; always enabled, a
    no-op without a per-route program)
-7. `envoy.filters.http.ext_authz`
-8. `envoy.filters.http.lua.basic_auth_remove`
-9. `envoy.filters.http.grpc_web` (wrapped in `match_delegate`)
-10. `envoy.filters.http.compressor.gzip` and `.brotli`, then one pair per
+8. `envoy.filters.http.ext_authz`
+9. `envoy.filters.http.lua.basic_auth_remove`
+10. `envoy.filters.http.grpc_web` (wrapped in `match_delegate`)
+11. `envoy.filters.http.compressor.gzip` and `.brotli`, then one pair per
     non-default `compress` setting in use
-11. `envoy.filters.http.custom_response`
-12. `envoy.filters.http.cors` (always enabled; a no-op without a per-route
+12. `envoy.filters.http.custom_response`
+13. `envoy.filters.http.cors` (always enabled; a no-op without a per-route
     policy)
-13. `envoy.filters.http.buffer`, `envoy.filters.http.lua.buffer_limit`
-14. `envoy.filters.http.router`
+14. `envoy.filters.http.buffer`, `envoy.filters.http.lua.buffer_limit`
+15. `envoy.filters.http.router`
 
-Every filter except HSTS, mutation, CORS and the router is installed with
+Every filter except the global HSTS filter, mutation, CORS and the router is installed with
 `disabled: true`. A route enables exactly the filters its middleware chain
 (or SSO profile) needs by carrying their per-route config in
 `typed_per_filter_config`; Envoy runs a listener-disabled filter for a route
@@ -509,15 +513,18 @@ service that is never contacted, a pass-through custom_response).
 As a result, adding or removing a router (or a container) that uses
 `compress` (default settings), `grpcweb`, `buffering`, `errors`,
 `forwardauth`, `basicauth` (without a new `headerfield`), `ratelimit`,
-`ipallowlist`/`ipdenylist` (without `ipstrategy`), `headers`, path and
+`ipallowlist`/`ipdenylist` (without `ipstrategy`), `headers` (including
+`stsseconds`), path and
 redirect middlewares, `cors`, `retry`, `circuitbreaker`, or an SSO opt-in
 leaves every Listener resource byte-identical: only RDS, CDS and EDS change,
 and open connections, including WebSockets, are kept. The remaining
 listener-change triggers are:
 
 - **Operator configuration:** ports and entrypoints, the certificate secret
-  and SDS cluster names, `COMPRESSION_BROTLI_ENABLED`, and the SSO profile
-  file (adding, removing or editing a profile rebuilds the SSO filters).
+  and SDS cluster names, `COMPRESSION_BROTLI_ENABLED`, the
+  [front-door hardening](#front-door-hardening) variables, and the SSO
+  profile file (adding, removing or editing a profile rebuilds the SSO
+  filters).
 - **`ipstrategy`** (XFF trust depth or trusted CIDRs): original-IP detection
   (`xff_num_trusted_hops`, `use_remote_address`, the XFF original-IP
   extension) is an HTTP connection manager setting with no per-route
@@ -930,6 +937,138 @@ keeps serving `myapp.example.com` on the default `HTTP_PORT`/`HTTPS_PORT`
 pair exactly as it always did, and `admin` additionally gets its own TLS
 listener on `8444` serving only `admin.example.com`.
 
+## Front-door hardening
+
+Every generated HTTP connection manager (each HTTPS listener, default and
+named entrypoints alike, and the plain-HTTP redirect listener) and every
+HTTPS listener's TLS context share one set of hardening settings. They are
+**operator settings**, read from the control plane's own environment at
+startup (an invalid value is a startup error); container labels and the
+static YAML file cannot change them. Changing one changes the Listener
+resources, so Envoy drains open connections on the affected listeners.
+
+| Variable | Default | Values |
+| --- | --- | --- |
+| `PATH_ESCAPED_SLASHES_ACTION` | `unescape_and_redirect` | `unescape_and_redirect`, `reject_request`, `unescape_and_forward`, `keep_unchanged` (case-insensitive) |
+| `HEADERS_WITH_UNDERSCORES_ACTION` | `drop_header` | `drop_header`, `reject_request`, `allow` (case-insensitive) |
+| `REQUEST_HEADERS_TIMEOUT` | `10s` | Go duration; `0` disables; negative is an error |
+| `MAX_REQUEST_HEADERS_KB` | `60` | `1`-`8192` (Envoy's own default, now explicit) |
+| `MAX_REQUEST_HEADERS_COUNT` | `100` | `>= 1` |
+| `TLS_MIN_VERSION` | `1.2` | `1.2`, `1.3` (the maximum is always TLS 1.3) |
+| `TLS_CIPHER_SUITES` | Mozilla "intermediate" (below) | comma-separated BoringSSL TLS 1.2 names |
+| `HSTS_MAX_AGE` | `31536000` | seconds, `>= 0`; `0` turns the global policy off |
+| `HSTS_INCLUDE_SUBDOMAINS` | `true` | bool |
+| `HSTS_PRELOAD` | `false` | bool; requires `HSTS_MAX_AGE >= 31536000` and `HSTS_INCLUDE_SUBDOMAINS=true` |
+
+### Path normalization
+
+Envoy matches routes, and so applies per-route policies (`ipallowlist`,
+`ipdenylist`, `forwardauth`, `basicauth`, SSO), on the request path. Without
+normalization `//admin`, `/%61dmin`, `/./admin` or `/x/../admin` miss a
+`PathPrefix(/admin)` router, fall through to a catch-all router on the same
+host, and reach an upstream that resolves them to `/admin` — bypassing the
+policy. Every connection manager therefore sets:
+
+- `normalize_path: true`: RFC 3986 normalization (dot segments resolved,
+  percent-encoded unreserved characters decoded), so `/%61dmin` and
+  `/x/../admin` become `/admin`;
+- `merge_slashes: true`: `//admin` becomes `/admin`;
+- `path_with_escaped_slashes_action` (`PATH_ESCAPED_SLASHES_ACTION`):
+  escaped slashes (`%2F`, `%5C`, either case) are not touched by RFC 3986
+  normalization. The default, `unescape_and_redirect`, answers such a
+  request with a redirect (307) to the unescaped path instead of forwarding
+  the ambiguous one, so the request that is eventually routed and
+  policy-checked is exactly the path the upstream sees; browsers and most
+  clients follow it transparently. `reject_request` (400) closes the bypass
+  as well, but breaks every client that legitimately sends `%2F`.
+  `unescape_and_forward` forwards the unescaped path. **`keep_unchanged` is
+  an unsafe opt-out** for applications that need a literal `%2F` (e.g.
+  GitLab-style APIs with URL-encoded project paths): it re-opens the
+  encoded-slash bypass for path-scoped policies on every router of the
+  listener.
+
+The normalized path is also what the upstream receives.
+
+### Request header limits
+
+- `headers_with_underscores_action` (`HEADERS_WITH_UNDERSCORES_ACTION`):
+  header names containing `_` are dropped by default. CGI/WSGI-style
+  upstreams fold `X_Forwarded_For` and `X-Forwarded-For` into the same
+  variable, so an underscore variant can smuggle a value past a proxy that
+  only sanitized the dashed name. Dropping (nginx's default as well) closes
+  that without failing the request the way `reject_request` would; `allow`
+  restores the old pass-through.
+- `request_headers_timeout` (`REQUEST_HEADERS_TIMEOUT`): a client that has
+  not sent its complete request headers within this time gets a 408 and the
+  connection is closed (slowloris-style header trickling).
+- `max_request_headers_kb` (`MAX_REQUEST_HEADERS_KB`) and
+  `common_http_protocol_options.max_headers_count`
+  (`MAX_REQUEST_HEADERS_COUNT`) bound the request headers' size and count.
+
+WebSocket upgrades, the XFF/original-IP settings, the SSO local reply
+configuration and every other connection manager setting are unchanged.
+
+### TLS policy
+
+HTTPS listeners accept TLS 1.2 and 1.3 by default (`TLS_MIN_VERSION=1.3` for
+TLS 1.3 only). TLS 1.2 is limited to `TLS_CIPHER_SUITES`, by default
+Mozilla's "intermediate" ECDHE + AEAD list:
+`ECDHE-ECDSA-AES128-GCM-SHA256`, `ECDHE-RSA-AES128-GCM-SHA256`,
+`ECDHE-ECDSA-AES256-GCM-SHA384`, `ECDHE-RSA-AES256-GCM-SHA384`,
+`ECDHE-ECDSA-CHACHA20-POLY1305`, `ECDHE-RSA-CHACHA20-POLY1305`. Names are
+validated at startup against the TLS 1.2 suites Envoy 1.37's BoringSSL
+accepts: the six above plus `ECDHE-ECDSA-AES128-SHA`, `ECDHE-RSA-AES128-SHA`,
+`ECDHE-ECDSA-AES256-SHA`, `ECDHE-RSA-AES256-SHA`, `AES128-GCM-SHA256`,
+`AES256-GCM-SHA384`, `AES128-SHA` and `AES256-SHA` (3DES is deliberately
+not offered). TLS 1.3 suites are not configurable in Envoy/BoringSSL; naming
+one (e.g. `TLS_AES_128_GCM_SHA256`) is an error. Upstream (backend) TLS is
+not affected.
+
+### HSTS
+
+The global policy (`HSTS_MAX_AGE`, `HSTS_INCLUDE_SUBDOMAINS`,
+`HSTS_PRELOAD`) defaults to `max-age=31536000; includeSubDomains`, the header
+every HTTPS response has carried so far; `HSTS_MAX_AGE=0` turns it off
+(except that SSO profiles keep it on, see [SSO](#sso-oauth2--jwt)). A router
+can set its own policy with Traefik-compatible fields on a `headers`
+middleware:
+
+```yaml
+envoy.http.routers.app.middlewares: app-hsts
+envoy.http.middlewares.app-hsts.headers.stsseconds: "63072000"
+envoy.http.middlewares.app-hsts.headers.stsincludesubdomains: "true"
+envoy.http.middlewares.app-hsts.headers.stspreload: "true"
+```
+
+`stsseconds` must be a positive integer; `stsincludesubdomains` and
+`stspreload` need `stsseconds`, and `stspreload` also needs
+`stsseconds >= 31536000` and `stsincludesubdomains` (the preload list's
+requirements). An invalid value, or two middlewares in one chain that both
+set `stsseconds`, rejects only the routers using them. `forcestsheader` is
+not supported (the header is only ever sent over HTTPS).
+
+Precedence, highest first, and a response never carries two
+`Strict-Transport-Security` headers:
+
+1. the upstream's own `Strict-Transport-Security` header;
+2. the router's `headers.stsseconds` policy;
+3. the global policy.
+
+Both policies are added by `header_mutation` filters at the front of every
+HTTPS listener's filter chain with `ADD_IF_ABSENT` (route-level
+`response_headers_to_add` would miss Envoy's own local replies, and with
+override semantics would clobber the upstream's header).
+`envoy.filters.http.header_mutation.hsts` carries the global policy and is
+installed only when it is on; `envoy.filters.http.header_mutation.hsts_route`
+is always installed, disabled, and a router with `stsseconds` enables it with
+its policy (so adding such a router changes only RDS, never the listener).
+Response filters run in reverse chain order, so the per-router filter (second)
+adds its header before the global one (first) looks, and the global filter
+then finds the header present. Being first in the chain, both see every
+response, including the local replies of oauth2, RBAC (`ipallowlist`),
+`ext_authz` (`forwardauth`), `basicauth` and requests that match no route.
+The plain-HTTP redirect listener never sends HSTS.
+
 ## SSO (OAuth2 + JWT)
 
 Routers can opt in to single sign-on with
@@ -1024,13 +1163,12 @@ sso_profiles:
   edits apply without a restart. A build whose output is unchanged is not
   re-sent to Envoy.
 
-All generated HTTPS route configurations also add
-`Strict-Transport-Security: max-age=31536000; includeSubDomains` to responses
-that do not already carry the header (never on the plain-HTTP redirect
-listener). When SSO profiles are configured, the HTTPS listeners add it
-through a leading, always-enabled `header_mutation` filter as well, because
-the oauth2 filter's own redirects and errors bypass the route configuration's
-response headers.
+SSO hosts always get HSTS: the global [HSTS](#hsts) policy (by default
+`max-age=31536000; includeSubDomains`), or, when it is turned off with
+`HSTS_MAX_AGE=0`, that default policy anyway on every HTTPS listener as long
+as SSO profiles are configured. It is added by the leading HSTS filter, so
+the oauth2 filter's own login redirects and callback errors (which bypass
+the route configuration's response headers) carry it too.
 
 ### Profile field reference
 

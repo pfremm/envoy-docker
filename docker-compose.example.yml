@@ -30,6 +30,13 @@ services:
       # same never-bind-arbitrary-sockets rule as TCP_ENTRYPOINTS above. The
       # legacy HTTP_PORT/HTTPS_PORT pair always exists regardless of this.
       HTTP_ENTRYPOINTS: "admin=8444"
+      # Front-door hardening of every generated listener (docs/LABELS.md
+      # "Front-door hardening"); the defaults shown need not be set.
+      # PATH_ESCAPED_SLASHES_ACTION: unescape_and_redirect
+      # HEADERS_WITH_UNDERSCORES_ACTION: drop_header
+      # REQUEST_HEADERS_TIMEOUT: 10s
+      # TLS_MIN_VERSION: "1.2"
+      # HSTS_MAX_AGE: "31536000"
       # Optional read-only HTML page showing discovered/configured routes.
       INFO_ENDPOINT_ENABLED: "true"
       INFO_PORT: "9902"
