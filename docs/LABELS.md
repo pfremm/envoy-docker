@@ -522,7 +522,8 @@ listener-change triggers are:
 
 - **Operator configuration:** ports and entrypoints, the certificate secret
   and SDS cluster names, `COMPRESSION_BROTLI_ENABLED`, the
-  [front-door hardening](#front-door-hardening) variables, and the SSO
+  [front-door hardening](#front-door-hardening) variables, the
+  [access-log](#access-logging) variables, and the SSO
   profile file (adding, removing or editing a profile rebuilds the SSO
   filters).
 - **`ipstrategy`** (XFF trust depth or trusted CIDRs): original-IP detection
@@ -959,6 +960,11 @@ resources, so Envoy drains open connections on the affected listeners.
 | `HSTS_MAX_AGE` | `31536000` | seconds, `>= 0`; `0` turns the global policy off |
 | `HSTS_INCLUDE_SUBDOMAINS` | `true` | bool |
 | `HSTS_PRELOAD` | `false` | bool; requires `HSTS_MAX_AGE >= 31536000` and `HSTS_INCLUDE_SUBDOMAINS=true` |
+
+The same connection managers' access log is configured the same way, from
+`ACCESS_LOG_MODE` (default `opt-in`), `ACCESS_LOG_PATH` (default `stdout`)
+and `ACCESS_LOG_FORMAT` (default `text`); see
+[Access logging](#access-logging).
 
 ### Path normalization
 
@@ -1655,49 +1661,107 @@ that still change it).
 
 ## Observability hooks
 
-Three router labels give per-route control over Envoy's tracing and
-access-logging behavior, implemented with the route decorator/metadata and
-per-route tracing-override semantics the pinned Envoy API exposes:
+Three router labels give per-route control over Envoy's tracing and access
+logging:
 
 | Label | Meaning |
 | --- | --- |
 | `envoy.http.routers.<name>.tracing` | `true` forces 100% trace sampling for this route's traffic; `false` disables tracing for it (0% sampling), overriding whatever the listener/HCM default would otherwise select. Omitted leaves the route at the listener default. |
 | `envoy.http.routers.<name>.tracing.operationname` | Sets the route's per-route span name (`Route.Tracing.Operation`), which takes precedence over the HCM's default operation name. Can be set with or without `.tracing`; setting it alone does not change the sampling decision. |
-| `envoy.http.routers.<name>.accesslog` | `true`\|`false`. Recorded as route metadata (see below) under the `envoy-control-plane.observability` filter-metadata namespace, alongside the router's name and subdomain, so a log-processing or metrics pipeline consuming that metadata can distinguish routers that opted in from ones that didn't. |
+| `envoy.http.routers.<name>.accesslog` | `true`\|`false`. Turns access logging on (`true`) or off (`false`) for this router's requests; omitted follows the [access-log mode](#access-logging). Any other value rejects only that router. |
 
-`.tracing`/`.tracing.operationname` are true per-route Envoy semantics
+`.tracing`/`.tracing.operationname` are per-route Envoy semantics
 (`Route.Tracing.overall_sampling` and `Route.Tracing.operation`) and directly
-change whether/how a request is traced. `.accesslog` is different: **Envoy's
-pinned access-log configuration is listener-scoped, not per-route** — there
-is no field on `Route` that turns access logging on or off for just that
-route in the API version this control plane targets. Setting
-`.accesslog=true|false` therefore does not itself enable or suppress a log
-line; it is a declarative carrier of the operator's intent, recorded as route
-metadata that an access-log format string (or an external log-processing
-pipeline reading Envoy's metadata field) can key off. See
-[Limitations](#observability-limitations) for the precise implication.
+change whether/how a request is traced.
 
-None of these hooks ever place a secret or raw `Authorization`/credential
-header into generated metadata, tracing spans, or (by extension) whatever
-access-log format an operator layers on top: the emitted metadata carries
-only the boolean flag, the router name, and the subdomain — never request
-headers, path query strings, or middleware-scrubbed credentials. Combine this
-with the BasicAuth/ForwardAuth credential-redaction behavior described above
-if request headers themselves ever need to reach a log or trace pipeline.
+### Access logging
+
+Every generated HTTP connection manager — each HTTPS listener (default and
+named [HTTP entrypoints](#http-entrypoints)) and the plain-HTTP redirect
+listener — carries one access log. Like the
+[front-door hardening](#front-door-hardening) settings, it is **operator
+configuration** from the control plane's environment (an invalid value is a
+startup error):
+
+| Variable | Default | Values |
+| --- | --- | --- |
+| `ACCESS_LOG_MODE` | `opt-in` | `off`, `all`, `opt-in` (case-insensitive) |
+| `ACCESS_LOG_PATH` | `stdout` | `stdout` / `/dev/stdout` (Envoy's stdout), `stderr` / `/dev/stderr` (Envoy's stderr), or an absolute file path; a relative path is an error |
+| `ACCESS_LOG_FORMAT` | `text` | `text`, `json` (case-insensitive) |
+
+The modes, and what a router's `.accesslog` label does in each:
+
+| Mode | Logged | `.accesslog=true` | `.accesslog=false` | Requests matching no route |
+| --- | --- | --- | --- | --- |
+| `opt-in` (default) | only opted-in routers | logged | not logged | not logged |
+| `all` | everything except opted-out routers | logged | not logged | logged (404 `NR`, the HTTP→HTTPS redirect, requests rejected before routing) |
+| `off` | nothing; no access log is installed | — | — | — |
+
+The default `opt-in` keeps existing deployments' behavior apart from the
+routers that already set `.accesslog=true`, which now really log.
+
+The label is recorded as route metadata under the
+`envoy-control-plane.observability` filter-metadata namespace (`accesslog`,
+plus the router's name and subdomain), and the access log selects requests
+with a CEL access-log filter on that metadata (`xds.route_metadata`; the
+Envoy build must include `envoy.access_loggers.extension_filters.cel`, as
+the standard images do). The listener's access log therefore depends only on
+the three variables: **adding, removing or flipping `.accesslog` changes
+only the route configuration (RDS)**, never a listener, so no connection is
+drained (see [Fixed HTTPS filter chain](#fixed-https-filter-chain)).
+Changing an `ACCESS_LOG_*` variable does change every listener.
+
+Both formats carry the same fixed fields, in this order:
+
+| Key | Envoy command |
+| --- | --- |
+| `start_time` | `%START_TIME%` |
+| `method` | `%REQ(:METHOD)%` |
+| `path` | `%REQ_WITHOUT_QUERY(X-ENVOY-ORIGINAL-PATH?:PATH)%` |
+| `protocol` | `%PROTOCOL%` |
+| `response_code` | `%RESPONSE_CODE%` |
+| `response_flags` | `%RESPONSE_FLAGS%` |
+| `bytes_received` | `%BYTES_RECEIVED%` |
+| `bytes_sent` | `%BYTES_SENT%` |
+| `duration` | `%DURATION%` (ms) |
+| `upstream_service_time` | `%RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)%` |
+| `authority` | `%REQ(:AUTHORITY)%` |
+| `downstream_remote_address` | `%DOWNSTREAM_REMOTE_ADDRESS%` |
+| `user_agent` | `%REQ(USER-AGENT)%` |
+| `request_id` | `%REQ(X-REQUEST-ID)%` |
+| `route_name` | `%ROUTE_NAME%` |
+| `router` | `%METADATA(ROUTE:envoy-control-plane.observability:router)%` |
+| `upstream_host` | `%UPSTREAM_HOST%` |
+| `upstream_cluster` | `%UPSTREAM_CLUSTER%` |
+
+`text` writes one line per request, Envoy-default style:
+
+```text
+[2026-12-10T19:31:05.878Z] "GET /cb HTTP/2" 503 UF 0 167 0 - "app.example.com" 172.18.0.1:37512 "curl/8.14.1" "1180eb46-..." app app "172.18.0.5:8080" app
+```
+
+`json` writes one JSON object per line with the keys above (`-` / `null` for
+an absent value, e.g. `router` on a route without the label).
+
+**What is never logged:** `Authorization`, `Proxy-Authorization`, `Cookie`
+and `Set-Cookie` values, any other request header beyond the fixed fields,
+and the query string — the path is logged without it, because OAuth/SSO
+callbacks carry `code` and `state` there. The format is fixed: it cannot be
+changed by labels or the environment.
+
+`ACCESS_LOG_PATH` is opened by **Envoy**, not by the control plane: a file
+path is a path inside the Envoy container. Mount a volume there and make
+sure the directory exists and is writable by the Envoy process. Envoy opens
+(creates) the file when it loads the listener, so a missing directory makes
+Envoy reject the listener update. Envoy does not rotate the file; with
+stdout/stderr, the container runtime's log driver handles rotation.
 
 ### Observability limitations {#observability-limitations}
 
-- `.accesslog` does not, by itself, install or configure an access-log sink
-  (Envoy's `stdout`/`file`/gRPC access loggers) or filter which requests are
-  written to one — that remains an operator concern (the Envoy bootstrap
-  template's listener `access_log` stanza), independent of this control
-  plane's generated resources, because access logging is listener-scoped in
-  the pinned API and this milestone's per-route hook cannot select a
-  listener-level sink per route. `.accesslog=false` is therefore *not* a
-  guarantee that a route's requests are absent from whatever sink the
-  listener does have configured; it only stops that route from carrying the
-  observability metadata an access-log format or downstream consumer would
-  otherwise use to flag it as "opted in".
+- TCP routers (`envoy.tcp.*`, `tcp_proxy` filter chains) have no access log;
+  only the HTTP connection managers above do.
+- The log format and the set of fields are fixed (see [Access
+  logging](#access-logging)); per-router formats or sinks are not supported.
 - `.tracing`/`.tracing.operationname` require the listener to actually have
   tracing configured (an HCM `tracing` provider) to have any effect; on a
   listener with tracing disabled entirely, a per-route override has nothing

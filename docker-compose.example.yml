@@ -58,6 +58,14 @@ services:
       # REQUEST_HEADERS_TIMEOUT: 10s
       # TLS_MIN_VERSION: "1.2"
       # HSTS_MAX_AGE: "31536000"
+      # Access logging of every generated HTTP listener (docs/LABELS.md
+      # "Access logging"); the defaults shown need not be set. opt-in logs
+      # only routers labeled .accesslog=true, all logs everything except
+      # .accesslog=false, off logs nothing. A file path is written by Envoy
+      # inside the envoy container: mount a volume there.
+      # ACCESS_LOG_MODE: opt-in
+      # ACCESS_LOG_PATH: stdout
+      # ACCESS_LOG_FORMAT: text
       # Optional read-only HTML page showing discovered/configured routes.
       INFO_ENDPOINT_ENABLED: "true"
       INFO_PORT: "9902"
@@ -195,8 +203,8 @@ services:
       envoy.http.middlewares.secure-headers.headers.removeresponse: Server
 
       # Observability hooks: trace this router's traffic with a named span,
-      # and record accesslog=true as route metadata (see docs/LABELS.md;
-      # access logging itself is configured listener-wide in bootstrap.yaml.tmpl).
+      # and access-log its requests (logged in the default ACCESS_LOG_MODE
+      # opt-in; see docs/LABELS.md "Access logging").
       envoy.http.routers.web.tracing: "true"
       envoy.http.routers.web.tracing.operationname: myapp-ingress
       envoy.http.routers.web.accesslog: "true"
