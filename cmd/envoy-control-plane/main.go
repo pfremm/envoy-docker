@@ -97,6 +97,7 @@ func run(logger *slog.Logger) error {
 		DefaultHTTPEntrypoint:  cfg.DefaultHTTPEntrypoint,
 		DefaultHTTPEntrypoints: cfg.DefaultHTTPEntrypoints,
 		FrontDoor:              &cfg.FrontDoor,
+		AccessLog:              &cfg.AccessLog,
 		Logger:                 logger,
 	}
 

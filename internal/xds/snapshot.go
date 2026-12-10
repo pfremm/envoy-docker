@@ -32,6 +32,7 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	"github.com/bryanpfremm/envoy-control-plane/internal/accesslog"
 	"github.com/bryanpfremm/envoy-control-plane/internal/frontdoor"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 	"github.com/bryanpfremm/envoy-control-plane/internal/sso"
@@ -99,6 +100,11 @@ type Config struct {
 	// normalization, request header limits, downstream TLS policy, global
 	// HSTS). Nil means frontdoor.Defaults().
 	FrontDoor *frontdoor.Settings
+
+	// AccessLog is the operator's access logging of every generated HTTP
+	// connection manager (mode, destination, format). Nil means
+	// accesslog.Defaults().
+	AccessLog *accesslog.Settings
 }
 
 // Merge combines docker-derived and static routes into one map keyed by
@@ -143,6 +149,10 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 		return nil, err
 	}
 	fd, err := cfg.frontDoor()
+	if err != nil {
+		return nil, err
+	}
+	al, err := cfg.accessLog()
 	if err != nil {
 		return nil, err
 	}
@@ -295,8 +305,8 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 	// entrypoint gets its own TLS listener on its configured port, serving
 	// its own RDS route config.
 	listeners := []cachetypes.Resource{
-		buildHTTPListener(cfg.HTTPPort, cfg.HTTPSPort, fd),
-		buildHTTPSListener(httpsListenerName, cfg.HTTPSPort, httpsRouteConfigName, cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd),
+		buildHTTPListener(cfg.HTTPPort, cfg.HTTPSPort, fd, al),
+		buildHTTPSListener(httpsListenerName, cfg.HTTPSPort, httpsRouteConfigName, cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd, al),
 	}
 	for _, ep := range entrypointNames {
 		if ep == defaultEntrypointName {
@@ -308,7 +318,7 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 		}
 		listeners = append(listeners, buildHTTPSListener(
 			httpsListenerName+"__"+ep, port, httpsRouteConfigName+"__"+ep,
-			cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd))
+			cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd, al))
 	}
 
 	tcpListeners, tcpClusters, tcpEndpoints, err := buildTCPResources(tcpCfg, cfg, logger)
@@ -880,12 +890,15 @@ func routeResourceName(route model.Route) string {
 }
 
 // observabilityMetadataNamespace is the Envoy route-metadata namespace this
-// control plane uses to carry the .accesslog hook. It is a declarative carrier
-// of intent: Envoy access logging is listener-scoped (the pinned API has no
-// per-route access-log field), so this metadata records the operator's intent
-// without altering routing behavior. It never carries secrets or raw auth
-// headers (see LABELS.md limitations).
-const observabilityMetadataNamespace = "envoy-control-plane.observability"
+// control plane uses to carry the .accesslog hook. The access log of every
+// HTTP connection manager (accessLogs) selects requests with a CEL filter on
+// the observabilityAccessLogKey field of this namespace, so the hook turns
+// logging on or off per route without changing the listener. It never
+// carries secrets or raw auth headers.
+const (
+	observabilityMetadataNamespace = "envoy-control-plane.observability"
+	observabilityAccessLogKey      = "accesslog"
+)
 
 // applyRouteObservability applies a route's per-route observability hooks to a
 // generated Envoy route:
@@ -895,8 +908,9 @@ const observabilityMetadataNamespace = "envoy-control-plane.observability"
 //     the route decorator and the HCM tracing operation).
 //   - .tracing=true|false -> Route.Tracing sampling: true forces 100% sampling,
 //     false disables tracing for the route's traffic (0% sampling).
-//   - .accesslog=true|false -> route metadata under the observability namespace
-//     (a declarative carrier; access logging itself is listener-scoped).
+//   - .accesslog=true|false -> route metadata under the observability
+//     namespace, which the access log's CEL filter (accessLogs) reads: true
+//     opts the route in (mode opt-in), false opts it out (mode all).
 //
 // A nil route.Tracing leaves tracing at the listener/HCM default. Only the
 // fields the operator set are emitted, so an unset hook never overrides the
@@ -930,9 +944,9 @@ func applyRouteObservability(er *routev3.Route, route model.Route) {
 			md.FilterMetadata = map[string]*structpb.Struct{}
 		}
 		st, err := structpb.NewStruct(map[string]any{
-			"accesslog": enabled,
-			"subdomain": route.Subdomain,
-			"router":    routeResourceName(route),
+			observabilityAccessLogKey: enabled,
+			"subdomain":               route.Subdomain,
+			"router":                  routeResourceName(route),
 		})
 		if err != nil {
 			// The struct is built from fixed string/bool values; failure is a
@@ -1090,9 +1104,11 @@ func buildRouteMatchFromTerm(term model.DNFTerm) (*routev3.RouteMatch, error) {
 
 // buildHTTPListener returns the plain-HTTP listener that unconditionally
 // redirects every request to HTTPS on the same host. It gets the same HTTP
-// connection manager hardening as the HTTPS listeners (hardenHCM) but never
-// HSTS (ignored by browsers over plain HTTP, and misleading).
-func buildHTTPListener(port, httpsPort uint32, fd frontdoor.Settings) *listenerv3.Listener {
+// connection manager hardening (hardenHCM) and access logging (accessLogs)
+// as the HTTPS listeners but never HSTS (ignored by browsers over plain
+// HTTP, and misleading). Its redirect route carries no observability
+// metadata, so its requests are logged only in the "all" access-log mode.
+func buildHTTPListener(port, httpsPort uint32, fd frontdoor.Settings, al accesslog.Settings) *listenerv3.Listener {
 	// Redirect to HTTPS. When HTTPS runs on a different port than HTTP
 	// (e.g. 8080 -> 8443 behind host port mappings), a bare https://
 	// scheme rewrite would send clients back to the HTTP port; name the
@@ -1131,6 +1147,7 @@ func buildHTTPListener(port, httpsPort uint32, fd frontdoor.Settings) *listenerv
 		HttpFilters:    []*hcmv3.HttpFilter{routerHTTPFilter()},
 	}
 	hardenHCM(hcm, fd)
+	hcm.AccessLog = accessLogs(al)
 
 	return &listenerv3.Listener{
 		Name:    httpListenerName,
@@ -1161,8 +1178,10 @@ func buildHTTPListener(port, httpsPort uint32, fd frontdoor.Settings) *listenerv
 // the HTTP connection manager level (securityPlan: XFF trust, compress and
 // basicauth.headerfield variants). ssoProfiles are every valid configured SSO profile, sorted. fd
 // is the operator's front-door hardening (hardenHCM, downstreamTLSParams,
-// the global HSTS policy).
-func buildHTTPSListener(listenerName string, port uint32, routeConfigName, certSecretName, acmeSDSClusterName string, plan *securityPlan, ssoProfiles []sso.Profile, fd frontdoor.Settings) *listenerv3.Listener {
+// the global HSTS policy); al is the operator's access logging (accessLogs),
+// which selects routers per request from route metadata, so a router's
+// .accesslog label never changes the listener.
+func buildHTTPSListener(listenerName string, port uint32, routeConfigName, certSecretName, acmeSDSClusterName string, plan *securityPlan, ssoProfiles []sso.Profile, fd frontdoor.Settings, al accesslog.Settings) *listenerv3.Listener {
 	filters := buildHTTPSFilters(plan, ssoProfiles, listenerHSTS(fd, ssoProfiles))
 
 	hcm := &hcmv3.HttpConnectionManager{
@@ -1182,6 +1201,7 @@ func buildHTTPSListener(listenerName string, port uint32, routeConfigName, certS
 		LocalReplyConfig: ssoChallengeLocalReplyConfig(ssoProfiles),
 	}
 	hardenHCM(hcm, fd)
+	hcm.AccessLog = accessLogs(al)
 	if plan.xffNumTrustedHops > 0 {
 		// Honor the ipstrategy.depth of the IP allow/deny middleware: trust
 		// that many X-Forwarded-For hops so RemoteIp-based RBAC principals

@@ -82,10 +82,10 @@ type Route struct {
 	// follows the listener/HCM default.
 	Tracing *TracingConfig
 	// AccessLog, when non-nil, records the .accesslog hook (true|false). It is
-	// carried as route metadata: Envoy access logging is listener-scoped (there
-	// is no per-route access-log field in the pinned API), so this is a
-	// declarative carrier of intent, not a per-route log toggle (see LABELS.md
-	// limitations).
+	// carried as route metadata, which the access log's CEL filter reads per
+	// request: true logs the route in the opt-in mode, false keeps it out of
+	// the log in the all mode (see LABELS.md "Observability hooks"). Nil
+	// follows the mode (logged only in the all mode).
 	AccessLog *bool
 
 	// ClusterKey, when non-empty, overrides the derived Envoy cluster and

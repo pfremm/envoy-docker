@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bryanpfremm/envoy-control-plane/internal/accesslog"
 	"github.com/bryanpfremm/envoy-control-plane/internal/frontdoor"
 )
 
@@ -107,6 +108,13 @@ type Config struct {
 	// HSTS_PRELOAD. Operator configuration only: labels cannot change it.
 	FrontDoor frontdoor.Settings
 
+	// AccessLog is the access logging of every generated HTTP connection
+	// manager, from ACCESS_LOG_MODE (off|all|opt-in, default opt-in),
+	// ACCESS_LOG_PATH (stdout, stderr or an absolute file path inside the
+	// Envoy container, default stdout) and ACCESS_LOG_FORMAT (text|json,
+	// default text). Labels can only opt a router in or out (.accesslog).
+	AccessLog accesslog.Settings
+
 	// XDSTLSCertFile, XDSTLSKeyFile and XDSTLSClientCAFile are the PEM
 	// server certificate, its key, and the CA bundle client certificates
 	// must chain to, from XDS_TLS_CERT_FILE, XDS_TLS_KEY_FILE and
@@ -132,6 +140,7 @@ func Load() (Config, error) {
 		DockerEventDebounce: 300 * time.Millisecond,
 		InfoPort:            9902,
 		FrontDoor:           frontdoor.Defaults(),
+		AccessLog:           accesslog.Defaults(),
 	}
 
 	cfg.BaseDomain = os.Getenv("BASE_DOMAIN")
@@ -234,6 +243,10 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	if err := loadAccessLog(&cfg.AccessLog); err != nil {
+		return Config{}, err
+	}
+
 	if err := loadXDSTLS(&cfg); err != nil {
 		return Config{}, err
 	}
@@ -265,6 +278,30 @@ func loadXDSTLS(cfg *Config) error {
 	if len(set) != 0 && len(missing) != 0 {
 		return fmt.Errorf("xDS mTLS needs XDS_TLS_CERT_FILE, XDS_TLS_KEY_FILE and XDS_TLS_CLIENT_CA_FILE all set (or none, for plaintext): %s set but %s missing",
 			strings.Join(set, ", "), strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+// loadAccessLog overrides the access-log defaults in al from the
+// environment and validates the result.
+func loadAccessLog(al *accesslog.Settings) error {
+	if v := strings.TrimSpace(os.Getenv("ACCESS_LOG_MODE")); v != "" {
+		al.Mode = strings.ToLower(v)
+		if err := accesslog.ValidateMode(al.Mode); err != nil {
+			return fmt.Errorf("ACCESS_LOG_MODE: %w", err)
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("ACCESS_LOG_PATH")); v != "" {
+		al.Path = v
+		if err := accesslog.ValidatePath(al.Path); err != nil {
+			return fmt.Errorf("ACCESS_LOG_PATH: %w", err)
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("ACCESS_LOG_FORMAT")); v != "" {
+		al.Format = strings.ToLower(v)
+		if err := accesslog.ValidateFormat(al.Format); err != nil {
+			return fmt.Errorf("ACCESS_LOG_FORMAT: %w", err)
+		}
 	}
 	return nil
 }

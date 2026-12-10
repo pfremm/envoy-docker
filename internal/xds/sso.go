@@ -515,7 +515,7 @@ func ssoChallengeLocalReplyConfig(profiles []sso.Profile) *hcmv3.LocalReplyConfi
 					},
 				}}},
 				{FilterSpecifier: &accesslogv3.AccessLogFilter_ExtensionFilter{ExtensionFilter: &accesslogv3.ExtensionFilter{
-					Name: "envoy.access_loggers.extension_filters.cel",
+					Name: celAccessLogFilterName,
 					ConfigType: &accesslogv3.ExtensionFilter_TypedConfig{TypedConfig: mustAny(&celv3.ExpressionFilter{
 						Expression: `"` + ssoRouteMetadataNamespace + `" in xds.route_metadata.filter_metadata`,
 					})},

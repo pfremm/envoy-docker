@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bryanpfremm/envoy-control-plane/internal/accesslog"
 	"github.com/bryanpfremm/envoy-control-plane/internal/frontdoor"
 )
 
@@ -199,6 +200,58 @@ func TestLoadFrontDoorErrors(t *testing.T) {
 	// Preload with the defaults (a year, includeSubDomains) is fine.
 	if fd, err := loadFrontDoorEnv(t, map[string]string{"HSTS_PRELOAD": "true"}); err != nil || fd.HSTS.Value() != "max-age=31536000; includeSubDomains; preload" {
 		t.Errorf("HSTS_PRELOAD=true alone: %+v err=%v", fd.HSTS, err)
+	}
+}
+
+func loadAccessLogEnv(t *testing.T, set map[string]string) (accesslog.Settings, error) {
+	t.Helper()
+	env := map[string]string{"BASE_DOMAIN": "example.com", "ACCESS_LOG_MODE": "", "ACCESS_LOG_PATH": "", "ACCESS_LOG_FORMAT": ""}
+	for k, v := range set {
+		env[k] = v
+	}
+	var cfg Config
+	var err error
+	withEnv(t, env, func() { cfg, err = Load() })
+	return cfg.AccessLog, err
+}
+
+func TestLoadAccessLog(t *testing.T) {
+	for _, tc := range []struct {
+		env  map[string]string
+		want accesslog.Settings
+	}{
+		{nil, accesslog.Settings{Mode: "opt-in", Path: "stdout", Format: "text"}},
+		{map[string]string{"ACCESS_LOG_MODE": "off"}, accesslog.Settings{Mode: "off", Path: "stdout", Format: "text"}},
+		{map[string]string{"ACCESS_LOG_MODE": " ALL ", "ACCESS_LOG_FORMAT": "JSON"}, accesslog.Settings{Mode: "all", Path: "stdout", Format: "json"}},
+		{map[string]string{"ACCESS_LOG_MODE": "opt-in", "ACCESS_LOG_PATH": "stderr"}, accesslog.Settings{Mode: "opt-in", Path: "stderr", Format: "text"}},
+		{map[string]string{"ACCESS_LOG_PATH": "/dev/stdout"}, accesslog.Settings{Mode: "opt-in", Path: "/dev/stdout", Format: "text"}},
+		{map[string]string{"ACCESS_LOG_PATH": "/var/log/envoy/access.log", "ACCESS_LOG_FORMAT": "text"}, accesslog.Settings{Mode: "opt-in", Path: "/var/log/envoy/access.log", Format: "text"}},
+	} {
+		got, err := loadAccessLogEnv(t, tc.env)
+		if err != nil {
+			t.Errorf("%v: %v", tc.env, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("%v: got %+v, want %+v", tc.env, got, tc.want)
+		}
+	}
+}
+
+func TestLoadAccessLogErrors(t *testing.T) {
+	for _, tc := range []struct {
+		env     map[string]string
+		wantErr string
+	}{
+		{map[string]string{"ACCESS_LOG_MODE": "on"}, `ACCESS_LOG_MODE: access log mode "on"`},
+		{map[string]string{"ACCESS_LOG_MODE": "optin"}, "ACCESS_LOG_MODE"},
+		{map[string]string{"ACCESS_LOG_PATH": "access.log"}, `ACCESS_LOG_PATH: access log path "access.log"`},
+		{map[string]string{"ACCESS_LOG_PATH": "logs/access.log"}, "ACCESS_LOG_PATH"},
+		{map[string]string{"ACCESS_LOG_FORMAT": "yaml"}, `ACCESS_LOG_FORMAT: access log format "yaml"`},
+	} {
+		if _, err := loadAccessLogEnv(t, tc.env); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("%v: err=%v, want containing %q", tc.env, err, tc.wantErr)
+		}
 	}
 }
 

@@ -26,6 +26,7 @@ import (
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
 
+	"github.com/bryanpfremm/envoy-control-plane/internal/accesslog"
 	"github.com/bryanpfremm/envoy-control-plane/internal/frontdoor"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 	"github.com/bryanpfremm/envoy-control-plane/internal/rule"
@@ -375,7 +376,7 @@ func TestComposedAuthFilterOrderAuthorizesFinalRequestAndRemovesCredentials(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	hcm := decodeHCM(t, buildHTTPSListener(httpsListenerName, 443, httpsRouteConfigName, "cert", "sds", plan, nil, frontdoor.Defaults()))
+	hcm := decodeHCM(t, buildHTTPSListener(httpsListenerName, 443, httpsRouteConfigName, "cert", "sds", plan, nil, frontdoor.Defaults(), accesslog.Defaults()))
 	got := strings.Join(subsequence(filterNames(hcm), basicAuthFilterName, mutationFilterName, extAuthzFilterName, basicAuthRemoveFilterName, wellknown.CORS, wellknown.Router), ",")
 	want := strings.Join([]string{
 		basicAuthFilterName,
