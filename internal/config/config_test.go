@@ -201,3 +201,53 @@ func TestLoadFrontDoorErrors(t *testing.T) {
 		t.Errorf("HSTS_PRELOAD=true alone: %+v err=%v", fd.HSTS, err)
 	}
 }
+
+func TestLoadXDSTLS(t *testing.T) {
+	const cert, key, ca = "/tls/server.crt", "/tls/server.key", "/tls/ca.crt"
+	tests := []struct {
+		name          string
+		cert, key, ca string
+		wantMTLS      bool
+		wantMissing   []string
+	}{
+		{name: "all unset is plaintext"},
+		{name: "all set is mtls", cert: cert, key: key, ca: ca, wantMTLS: true},
+		{name: "cert only", cert: cert, wantMissing: []string{"XDS_TLS_KEY_FILE", "XDS_TLS_CLIENT_CA_FILE"}},
+		{name: "key only", key: key, wantMissing: []string{"XDS_TLS_CERT_FILE", "XDS_TLS_CLIENT_CA_FILE"}},
+		{name: "ca only", ca: ca, wantMissing: []string{"XDS_TLS_CERT_FILE", "XDS_TLS_KEY_FILE"}},
+		{name: "cert and key (no server-TLS-only mode)", cert: cert, key: key, wantMissing: []string{"XDS_TLS_CLIENT_CA_FILE"}},
+		{name: "cert and ca", cert: cert, ca: ca, wantMissing: []string{"XDS_TLS_KEY_FILE"}},
+		{name: "key and ca", key: key, ca: ca, wantMissing: []string{"XDS_TLS_CERT_FILE"}},
+		{name: "blank counts as unset", cert: cert, key: "  ", ca: ca, wantMissing: []string{"XDS_TLS_KEY_FILE"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := map[string]string{"BASE_DOMAIN": "example.com", "XDS_TLS_CERT_FILE": tt.cert, "XDS_TLS_KEY_FILE": tt.key, "XDS_TLS_CLIENT_CA_FILE": tt.ca}
+			withEnv(t, env, func() {
+				cfg, err := Load()
+				if len(tt.wantMissing) != 0 {
+					if err == nil {
+						t.Fatal("Load accepted a partial xDS mTLS configuration")
+					}
+					missing := err.Error()[strings.Index(err.Error(), " set but "):]
+					for _, name := range []string{"XDS_TLS_CERT_FILE", "XDS_TLS_KEY_FILE", "XDS_TLS_CLIENT_CA_FILE"} {
+						want := strings.Contains(strings.Join(tt.wantMissing, ","), name)
+						if strings.Contains(missing, name) != want {
+							t.Fatalf("err=%v: %s named as missing=%v, want %v", err, name, !want, want)
+						}
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if cfg.XDSMTLS() != tt.wantMTLS {
+					t.Fatalf("XDSMTLS()=%v, want %v", cfg.XDSMTLS(), tt.wantMTLS)
+				}
+				if tt.wantMTLS && (cfg.XDSTLSCertFile != cert || cfg.XDSTLSKeyFile != key || cfg.XDSTLSClientCAFile != ca) {
+					t.Fatalf("files=%q %q %q", cfg.XDSTLSCertFile, cfg.XDSTLSKeyFile, cfg.XDSTLSClientCAFile)
+				}
+			})
+		})
+	}
+}

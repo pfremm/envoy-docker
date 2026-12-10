@@ -106,7 +106,20 @@ type Config struct {
 	// TLS_CIPHER_SUITES, HSTS_MAX_AGE, HSTS_INCLUDE_SUBDOMAINS and
 	// HSTS_PRELOAD. Operator configuration only: labels cannot change it.
 	FrontDoor frontdoor.Settings
+
+	// XDSTLSCertFile, XDSTLSKeyFile and XDSTLSClientCAFile are the PEM
+	// server certificate, its key, and the CA bundle client certificates
+	// must chain to, from XDS_TLS_CERT_FILE, XDS_TLS_KEY_FILE and
+	// XDS_TLS_CLIENT_CA_FILE. All three set turns on mutual TLS for the
+	// xDS gRPC server; all three unset keeps it plaintext. Any other
+	// combination is a Load error.
+	XDSTLSCertFile     string
+	XDSTLSKeyFile      string
+	XDSTLSClientCAFile string
 }
+
+// XDSMTLS reports whether the xDS gRPC server requires mutual TLS.
+func (c Config) XDSMTLS() bool { return c.XDSTLSCertFile != "" }
 
 func Load() (Config, error) {
 	cfg := Config{
@@ -221,7 +234,39 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	if err := loadXDSTLS(&cfg); err != nil {
+		return Config{}, err
+	}
+
 	return cfg, nil
+}
+
+// loadXDSTLS reads the xDS mTLS file paths: all or none of them must be set.
+// There is deliberately no server-TLS-only mode, since the point is
+// authenticating the connecting Envoy.
+func loadXDSTLS(cfg *Config) error {
+	vars := []struct {
+		name string
+		dst  *string
+	}{
+		{"XDS_TLS_CERT_FILE", &cfg.XDSTLSCertFile},
+		{"XDS_TLS_KEY_FILE", &cfg.XDSTLSKeyFile},
+		{"XDS_TLS_CLIENT_CA_FILE", &cfg.XDSTLSClientCAFile},
+	}
+	var set, missing []string
+	for _, v := range vars {
+		*v.dst = strings.TrimSpace(os.Getenv(v.name))
+		if *v.dst != "" {
+			set = append(set, v.name)
+		} else {
+			missing = append(missing, v.name)
+		}
+	}
+	if len(set) != 0 && len(missing) != 0 {
+		return fmt.Errorf("xDS mTLS needs XDS_TLS_CERT_FILE, XDS_TLS_KEY_FILE and XDS_TLS_CLIENT_CA_FILE all set (or none, for plaintext): %s set but %s missing",
+			strings.Join(set, ", "), strings.Join(missing, ", "))
+	}
+	return nil
 }
 
 // loadFrontDoor overrides the front-door hardening defaults in fd from the

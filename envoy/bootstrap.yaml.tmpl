@@ -7,15 +7,28 @@
 # envoy-acme control plane via SDS (the ${ACME_SDS_CLUSTER_NAME} cluster
 # below) - envoy-control-plane's generated listener only references that
 # cluster + a secret name, it never talks to envoy-acme directly.
+#
+# Two variants exist: bootstrap.yaml.tmpl reaches the control plane over
+# plaintext gRPC; bootstrap-mtls.yaml.tmpl is identical except that
+# xds_cluster carries a mutual-TLS transport_socket (for a control plane
+# started with XDS_TLS_CERT_FILE/XDS_TLS_KEY_FILE/XDS_TLS_CLIENT_CA_FILE).
+# Keep them in sync: a test fails if they drift apart.
 
 node:
   cluster: envoy-docker-proxy
   id: ${ENVOY_NODE_ID}
 
+# The admin interface can reconfigure and shut down Envoy and dumps its
+# config, so it binds to loopback only: reach it from inside the container
+# (docker compose exec envoy ..., docker exec). A Docker port mapping cannot
+# reach a loopback-bound port. To scrape /stats/prometheus from another
+# container, consciously change the address to 0.0.0.0 and never publish
+# the port on the host, or scrape through a sidecar sharing this network
+# namespace.
 admin:
   address:
     socket_address:
-      address: 0.0.0.0
+      address: 127.0.0.1
       port_value: ${ENVOY_ADMIN_PORT}
 
 dynamic_resources:

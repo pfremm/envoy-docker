@@ -1,0 +1,114 @@
+# Envoy static bootstrap template. Placeholders (${VAR}) are substituted at
+# container start (see docker-compose.example.yml) before Envoy reads it.
+#
+# Listeners, routes, clusters and endpoints for actual traffic are NOT
+# defined here - they come dynamically from envoy-control-plane via ADS
+# (xds_cluster below). TLS certificates come dynamically from the separate
+# envoy-acme control plane via SDS (the ${ACME_SDS_CLUSTER_NAME} cluster
+# below) - envoy-control-plane's generated listener only references that
+# cluster + a secret name, it never talks to envoy-acme directly.
+#
+# Two variants exist: bootstrap.yaml.tmpl reaches the control plane over
+# plaintext gRPC; bootstrap-mtls.yaml.tmpl is identical except that
+# xds_cluster carries a mutual-TLS transport_socket (for a control plane
+# started with XDS_TLS_CERT_FILE/XDS_TLS_KEY_FILE/XDS_TLS_CLIENT_CA_FILE).
+# Keep them in sync: a test fails if they drift apart.
+
+node:
+  cluster: envoy-docker-proxy
+  id: ${ENVOY_NODE_ID}
+
+# The admin interface can reconfigure and shut down Envoy and dumps its
+# config, so it binds to loopback only: reach it from inside the container
+# (docker compose exec envoy ..., docker exec). A Docker port mapping cannot
+# reach a loopback-bound port. To scrape /stats/prometheus from another
+# container, consciously change the address to 0.0.0.0 and never publish
+# the port on the host, or scrape through a sidecar sharing this network
+# namespace.
+admin:
+  address:
+    socket_address:
+      address: 127.0.0.1
+      port_value: ${ENVOY_ADMIN_PORT}
+
+dynamic_resources:
+  ads_config:
+    api_type: GRPC
+    transport_api_version: V3
+    grpc_services:
+      - envoy_grpc:
+          cluster_name: xds_cluster
+  cds_config:
+    resource_api_version: V3
+    ads: {}
+  lds_config:
+    resource_api_version: V3
+    ads: {}
+
+static_resources:
+  clusters:
+    # envoy-control-plane: this repo's ADS server (LDS/RDS/CDS/EDS).
+    - name: xds_cluster
+      connect_timeout: 5s
+      type: STRICT_DNS
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          explicit_http_config:
+            http2_protocol_options: {}
+      # Mutual TLS to the control plane: Envoy presents its client
+      # certificate (issued by the CA in the control plane's
+      # XDS_TLS_CLIENT_CA_FILE) and only trusts a server certificate that
+      # chains to ${XDS_CA_FILE} and carries the DNS SAN ${XDS_SERVER_NAME}.
+      # The files are read from disk; mount them read-only.
+      transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+          sni: ${XDS_SERVER_NAME}
+          common_tls_context:
+            alpn_protocols: [h2]
+            tls_certificates:
+              - certificate_chain:
+                  filename: ${XDS_CLIENT_CERT_FILE}
+                private_key:
+                  filename: ${XDS_CLIENT_KEY_FILE}
+            validation_context:
+              trusted_ca:
+                filename: ${XDS_CA_FILE}
+              match_typed_subject_alt_names:
+                - san_type: DNS
+                  matcher:
+                    exact: "${XDS_SERVER_NAME}"
+      load_assignment:
+        cluster_name: xds_cluster
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: ${CONTROL_PLANE_HOST}
+                      port_value: ${XDS_PORT}
+
+    # envoy-acme: the separate control plane that serves TLS certs via SDS.
+    # Its cluster name here MUST match ACME_SDS_CLUSTER_NAME given to
+    # envoy-control-plane, since that's the only thing tying the two
+    # together (the generated HTTPS listener just references this cluster
+    # by name).
+    - name: ${ACME_SDS_CLUSTER_NAME}
+      connect_timeout: 5s
+      type: STRICT_DNS
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          explicit_http_config:
+            http2_protocol_options: {}
+      load_assignment:
+        cluster_name: ${ACME_SDS_CLUSTER_NAME}
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: ${ACME_SDS_HOST}
+                      port_value: ${ACME_SDS_PORT}

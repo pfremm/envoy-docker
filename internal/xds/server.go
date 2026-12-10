@@ -36,11 +36,13 @@ type Server struct {
 	grpc  *grpc.Server
 }
 
-func NewServer(logger *slog.Logger) *Server {
+// NewServer creates the ADS server. opts are passed to the gRPC server, e.g.
+// grpc.Creds for mutual TLS; without any the server is plaintext.
+func NewServer(logger *slog.Logger, opts ...grpc.ServerOption) *Server {
 	cache := cachev3.NewSnapshotCache(false, constantHash{}, nil)
 	adsServer := serverv3.NewServer(context.Background(), cache, nil)
 
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(opts...)
 	discoverygrpc.RegisterAggregatedDiscoveryServiceServer(grpcServer, adsServer)
 	clusterservice.RegisterClusterDiscoveryServiceServer(grpcServer, adsServer)
 	endpointservice.RegisterEndpointDiscoveryServiceServer(grpcServer, adsServer)

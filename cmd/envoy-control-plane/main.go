@@ -16,6 +16,9 @@ import (
 	"syscall"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+
 	"github.com/bryanpfremm/envoy-control-plane/internal/config"
 	"github.com/bryanpfremm/envoy-control-plane/internal/dockerwatch"
 	"github.com/bryanpfremm/envoy-control-plane/internal/infoserver"
@@ -23,6 +26,7 @@ import (
 	"github.com/bryanpfremm/envoy-control-plane/internal/sso"
 	"github.com/bryanpfremm/envoy-control-plane/internal/staticconfig"
 	"github.com/bryanpfremm/envoy-control-plane/internal/xds"
+	"github.com/bryanpfremm/envoy-control-plane/internal/xdstls"
 )
 
 func main() {
@@ -55,7 +59,25 @@ func run(logger *slog.Logger) error {
 	}
 	defer watcher.Close()
 
-	adsServer := xds.NewServer(logger)
+	var grpcOpts []grpc.ServerOption
+	if cfg.XDSMTLS() {
+		// The files are validated now (startup fails on a bad cert, key or
+		// CA) and re-read on later handshakes whenever they change.
+		reloader, err := xdstls.New(xdstls.Files{
+			CertFile:     cfg.XDSTLSCertFile,
+			KeyFile:      cfg.XDSTLSKeyFile,
+			ClientCAFile: cfg.XDSTLSClientCAFile,
+		}, logger)
+		if err != nil {
+			return fmt.Errorf("xds mtls: %w", err)
+		}
+		grpcOpts = append(grpcOpts, grpc.Creds(credentials.NewTLS(reloader.TLSConfig())))
+		logger.Info("xds transport", "mode", "mtls", "cert_file", cfg.XDSTLSCertFile, "client_ca_file", cfg.XDSTLSClientCAFile)
+	} else {
+		logger.Warn("xds transport", "mode", "plaintext",
+			"hint", "the xDS port is unauthenticated: keep it on a trusted network, or set XDS_TLS_CERT_FILE, XDS_TLS_KEY_FILE and XDS_TLS_CLIENT_CA_FILE for mTLS")
+	}
+	adsServer := xds.NewServer(logger, grpcOpts...)
 
 	// SSO profiles are re-read on every snapshot build (each docker event
 	// and every RESYNC_INTERVAL), so edits apply without a restart. A file
