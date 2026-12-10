@@ -34,6 +34,7 @@ import (
 
 	"github.com/bryanpfremm/envoy-control-plane/internal/accesslog"
 	"github.com/bryanpfremm/envoy-control-plane/internal/frontdoor"
+	"github.com/bryanpfremm/envoy-control-plane/internal/metrics"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 	"github.com/bryanpfremm/envoy-control-plane/internal/sso"
 )
@@ -105,6 +106,11 @@ type Config struct {
 	// connection manager (mode, destination, format). Nil means
 	// accesslog.Defaults().
 	AccessLog *accesslog.Settings
+
+	// Routers, when non-nil, receives the build's router accounting (routers
+	// served per protocol, routers dropped per source and reason class)
+	// once the build has succeeded. It never influences the snapshot.
+	Routers RouterObserver
 }
 
 // Merge combines docker-derived and static routes into one map keyed by
@@ -112,6 +118,13 @@ type Config struct {
 // deliberate configuration for non-docker backends rather than incidental
 // container labeling.
 func Merge(dockerRoutes, staticRoutes map[string]model.Route, logger *slog.Logger) map[string]model.Route {
+	return MergeObserved(dockerRoutes, staticRoutes, logger, nil)
+}
+
+// MergeObserved is Merge that also reports every docker route skipped for a
+// subdomain collision to obs (as a docker conflict rejection); a nil obs
+// skips the reporting.
+func MergeObserved(dockerRoutes, staticRoutes map[string]model.Route, logger *slog.Logger, obs RouterObserver) map[string]model.Route {
 	merged := make(map[string]model.Route, len(dockerRoutes)+len(staticRoutes))
 	for subdomain, route := range staticRoutes {
 		merged[subdomain] = route
@@ -121,6 +134,9 @@ func Merge(dockerRoutes, staticRoutes map[string]model.Route, logger *slog.Logge
 			logger.Warn("subdomain collision, keeping the static/first entry",
 				"subdomain", subdomain, "kept_source", existing.Source, "kept_origin", existing.Origin,
 				"skipped_source", route.Source, "skipped_origin", route.Origin)
+			if obs != nil {
+				obs.RoutersRejected(routeSource(route), metrics.ReasonConflict, 1)
+			}
 			continue
 		}
 		merged[subdomain] = route
@@ -169,9 +185,10 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 	if logger == nil {
 		logger = cfg.Logger
 	}
-	routes = dedupeRouteNames(routes, logger)
-	routes = filterSSORoutes(routes, cfg, logger)
-	routes = rejectConflictingRoutes(routes, false, logger)
+	report := newRouterReport()
+	routes = report.dropped(routes, dedupeRouteNames(routes, logger), metrics.ReasonConflict)
+	routes = report.dropped(routes, filterSSORoutes(routes, cfg, logger), metrics.ReasonSSO)
+	routes = report.dropped(routes, rejectConflictingRoutes(routes, false, logger), metrics.ReasonConflict)
 	byEntrypoint, entrypointNames := groupRoutesByEntrypoint(routes, cfg, logger)
 
 	// One RDS route configuration per entrypoint. The default entrypoint
@@ -198,6 +215,7 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 			published[subdomain] = route
 		}
 	}
+	report.unpublished(routes, byEntrypoint, published)
 
 	plan, err := planSecurity(published)
 	if err != nil {
@@ -321,7 +339,7 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 			cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd, al))
 	}
 
-	tcpListeners, tcpClusters, tcpEndpoints, err := buildTCPResources(tcpCfg, cfg, logger)
+	tcpListeners, tcpClusters, tcpEndpoints, err := buildTCPResources(tcpCfg, cfg, logger, report)
 	if err != nil {
 		return nil, fmt.Errorf("building tcp resources: %w", err)
 	}
@@ -352,6 +370,7 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 	if err != nil {
 		return nil, fmt.Errorf("building snapshot: %w", err)
 	}
+	report.flush(cfg.Routers)
 	return snap, nil
 }
 

@@ -12,6 +12,7 @@ import (
 
 	"github.com/docker/docker/api/types/container"
 
+	"github.com/bryanpfremm/envoy-control-plane/internal/metrics"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 	"github.com/bryanpfremm/envoy-control-plane/internal/rule"
 )
@@ -244,13 +245,34 @@ func (w *Watcher) scan(ctx context.Context) (model.Configuration, error) {
 	if err != nil {
 		return model.Configuration{}, fmt.Errorf("listing containers: %w", err)
 	}
+	rejected := rejectTally{}
 	return model.Configuration{
-		HTTP: discover(containers, w.defaultNetwork, w.logger),
-		TCP:  discoverTCP(containers, w.defaultNetwork, w.logger),
+		HTTP:     discoverCounted(containers, w.defaultNetwork, w.logger, rejected),
+		TCP:      discoverTCPCounted(containers, w.defaultNetwork, w.logger, rejected),
+		Rejected: rejected,
 	}, nil
 }
 
+// rejectTally counts the routers discovery drops by reason class, for the
+// routers_rejected metric (model.Configuration.Rejected). A nil tally
+// ignores everything.
+type rejectTally map[string]int
+
+func (t rejectTally) add(reason metrics.Reason, n int) {
+	if t == nil || n <= 0 {
+		return
+	}
+	t[string(reason)] += n
+}
+
 func discover(containers []container.Summary, defaultNetwork string, logger *slog.Logger) model.HTTPConfiguration {
+	return discoverCounted(containers, defaultNetwork, logger, nil)
+}
+
+// discoverCounted is discover, also counting every dropped router into
+// rejected. A container skipped as a whole counts as its parsed routers, or
+// as one router when its router labels themselves cannot be attributed.
+func discoverCounted(containers []container.Summary, defaultNetwork string, logger *slog.Logger, rejected rejectTally) model.HTTPConfiguration {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -276,14 +298,17 @@ func discover(containers []container.Summary, defaultNetwork string, logger *slo
 		routers, badRouters, err := parseRouters(c.Labels)
 		if err != nil {
 			logger.Warn("skipping container with invalid envoy labels", "container", name, "error", err)
+			rejected.add(metrics.ReasonInvalidLabel, 1)
 			continue
 		}
 		for rn, e := range badRouters {
 			logger.Warn("skipping router: invalid envoy labels", "container", name, "router", rn, "error", e)
 		}
+		rejected.add(metrics.ReasonInvalidLabel, len(badRouters))
 		defs, badDefs, err := parseMiddlewares(c.Labels)
 		if err != nil {
 			logger.Warn("skipping container with structurally invalid middleware labels", "container", name, "error", err)
+			rejected.add(metrics.ReasonInvalidLabel, len(routers))
 			continue
 		}
 		for mn, e := range badDefs {
@@ -306,6 +331,7 @@ func discover(containers []container.Summary, defaultNetwork string, logger *slo
 		drafts, badServices, err := parseServices(c.Labels)
 		if err != nil {
 			logger.Warn("skipping container with invalid service labels", "container", name, "error", err)
+			rejected.add(metrics.ReasonInvalidLabel, len(routers))
 			continue
 		}
 		for sn, e := range badServices {
@@ -432,6 +458,7 @@ func discover(containers []container.Summary, defaultNetwork string, logger *slo
 			if r.service != "" {
 				if _, ok := cfg.Services[r.service]; !ok {
 					logger.Warn("skipping router: referenced service is unknown or invalid", "container", name, "router", rn, "service", r.service, "error", invalidServices[r.service])
+					rejected.add(metrics.ReasonInvalidReference, 1)
 					continue
 				}
 			}
@@ -447,16 +474,19 @@ func discover(containers []container.Summary, defaultNetwork string, logger *slo
 				resolvedMiddlewares = append(resolvedMiddlewares, def)
 			}
 			if !validChain {
+				rejected.add(metrics.ReasonInvalidReference, 1)
 				continue
 			}
 			if err := model.ValidateMiddlewareChain(resolvedMiddlewares); err != nil {
 				logger.Warn("skipping router: invalid middleware chain", "container", name, "router", rn, "error", err)
+				rejected.add(metrics.ReasonInvalidLabel, 1)
 				continue
 			}
 			if r.ruleExpr != "" {
 				rr, e := rule.Parse(r.ruleExpr)
 				if e != nil {
 					logger.Warn("skipping router: invalid rule expression", "container", name, "router", rn, "rule", r.ruleExpr, "error", e)
+					rejected.add(metrics.ReasonInvalidRule, 1)
 					continue
 				}
 				r.rule = rr
@@ -482,6 +512,7 @@ func discover(containers []container.Summary, defaultNetwork string, logger *slo
 					addr, e := containerIP(pc.c, effectiveNetwork)
 					if e != nil {
 						logger.Warn("skipping router: could not resolve container IP", "container", name, "router", rn, "network", effectiveNetwork, "error", e)
+						rejected.add(metrics.ReasonOther, 1)
 						continue
 					}
 					route.Endpoints = []model.Endpoint{{Address: addr, Port: r.port}}
@@ -490,6 +521,7 @@ func discover(containers []container.Summary, defaultNetwork string, logger *slo
 			if claimed, dup := routerSubdomain[rn]; dup && claimed != r.subdomain {
 				logger.Warn("skipping router: duplicate router name across containers",
 					"container", name, "router", rn, "subdomain", r.subdomain, "claimed_by_subdomain", claimed)
+				rejected.add(metrics.ReasonConflict, 1)
 				continue
 			}
 			// Find an existing route for the SAME router name on this
@@ -525,6 +557,8 @@ func discover(containers []container.Summary, defaultNetwork string, logger *slo
 					} else {
 						logger.Warn("skipping lower-precedence router conflict", "subdomain", r.subdomain, "router", rn, "kept", old.Origin, "skipped", route.Origin)
 					}
+					// Either way one of the two definitions is dropped.
+					rejected.add(metrics.ReasonConflict, 1)
 					continue
 				}
 				old.Endpoints = append(old.Endpoints, route.Endpoints...)

@@ -39,8 +39,15 @@ type Server struct {
 // NewServer creates the ADS server. opts are passed to the gRPC server, e.g.
 // grpc.Creds for mutual TLS; without any the server is plaintext.
 func NewServer(logger *slog.Logger, opts ...grpc.ServerOption) *Server {
+	return NewServerWithCallbacks(logger, nil, opts...)
+}
+
+// NewServerWithCallbacks is NewServer with go-control-plane server
+// callbacks (e.g. NewCallbacks, for stream metrics) installed; nil installs
+// none.
+func NewServerWithCallbacks(logger *slog.Logger, callbacks serverv3.Callbacks, opts ...grpc.ServerOption) *Server {
 	cache := cachev3.NewSnapshotCache(false, constantHash{}, nil)
-	adsServer := serverv3.NewServer(context.Background(), cache, nil)
+	adsServer := serverv3.NewServer(context.Background(), cache, callbacks)
 
 	grpcServer := grpc.NewServer(opts...)
 	discoverygrpc.RegisterAggregatedDiscoveryServiceServer(grpcServer, adsServer)

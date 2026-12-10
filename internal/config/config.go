@@ -68,6 +68,14 @@ type Config struct {
 	// InfoPort is the port the info page listens on, when enabled.
 	InfoPort uint32
 
+	// MetricsEnabled turns on the Prometheus /metrics endpoint. Off by
+	// default, so no extra port is opened unless asked for.
+	MetricsEnabled bool
+	// MetricsPort is the port /metrics is served on, when enabled. When the
+	// info page is also enabled on the same port, /metrics is mounted on
+	// the info page's server instead of opening a second listener.
+	MetricsPort uint32
+
 	// TCPEntrypoints maps a statically configured TCP entrypoint name to
 	// the port its listener binds, from the TCP_ENTRYPOINTS environment
 	// variable (format "name=port,name2=port2"). Entrypoint addresses/
@@ -139,6 +147,7 @@ func Load() (Config, error) {
 		ResyncInterval:      30 * time.Second,
 		DockerEventDebounce: 300 * time.Millisecond,
 		InfoPort:            9902,
+		MetricsPort:         9903,
 		FrontDoor:           frontdoor.Defaults(),
 		AccessLog:           accesslog.Defaults(),
 	}
@@ -199,6 +208,17 @@ func Load() (Config, error) {
 		cfg.InfoEndpointEnabled = b
 	}
 	if cfg.InfoPort, err = envPort("INFO_PORT", cfg.InfoPort); err != nil {
+		return Config{}, err
+	}
+
+	if v := os.Getenv("METRICS_ENABLED"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("METRICS_ENABLED: invalid bool %q: %w", v, err)
+		}
+		cfg.MetricsEnabled = b
+	}
+	if cfg.MetricsPort, err = envPort("METRICS_PORT", cfg.MetricsPort); err != nil {
 		return Config{}, err
 	}
 

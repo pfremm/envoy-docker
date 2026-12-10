@@ -44,6 +44,9 @@ type View struct {
 // concurrently.
 type Server struct {
 	view atomic.Pointer[View]
+
+	// extra holds additional handlers mounted with Mount, by pattern.
+	extra map[string]http.Handler
 }
 
 func New() *Server {
@@ -55,10 +58,24 @@ func (s *Server) Update(v View) {
 	s.view.Store(&v)
 }
 
-// Handler returns the http.Handler serving the info page at "/".
+// Mount adds h at pattern (e.g. "/metrics") to the mux Handler returns, so
+// another endpoint can share the info page's listener. Call it before
+// Handler; it is not safe for concurrent use.
+func (s *Server) Mount(pattern string, h http.Handler) {
+	if s.extra == nil {
+		s.extra = map[string]http.Handler{}
+	}
+	s.extra[pattern] = h
+}
+
+// Handler returns the http.Handler serving the info page at "/", plus any
+// handlers added with Mount.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleIndex)
+	for pattern, h := range s.extra {
+		mux.Handle(pattern, h)
+	}
 	return mux
 }
 

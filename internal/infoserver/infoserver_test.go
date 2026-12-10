@@ -4,6 +4,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/bryanpfremm/envoy-control-plane/internal/metrics"
 	"time"
 )
 
@@ -96,5 +98,33 @@ func TestHandler_NotFoundForOtherPaths(t *testing.T) {
 
 	if rec.Code != 404 {
 		t.Errorf("status = %d, want 404", rec.Code)
+	}
+}
+
+func TestHandler_MountsMetricsOnSharedMux(t *testing.T) {
+	m := metrics.New()
+	m.ObserveBuild(0, true)
+	s := New()
+	s.Mount("/metrics", m.Handler())
+	h := s.Handler()
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "envoy_cp_snapshot_builds_total 1") {
+		t.Fatalf("/metrics: status %d, body:\n%s", rec.Code, rec.Body.String())
+	}
+
+	// The info page itself still answers on the same mux.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("/: status %d, content-type %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+
+	// Without Mount there is no /metrics.
+	rec = httptest.NewRecorder()
+	New().Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	if rec.Code != 404 {
+		t.Fatalf("unmounted /metrics status = %d, want 404", rec.Code)
 	}
 }

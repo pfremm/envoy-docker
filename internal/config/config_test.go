@@ -304,3 +304,41 @@ func TestLoadXDSTLS(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadMetrics(t *testing.T) {
+	tests := []struct {
+		name        string
+		enabled     string
+		port        string
+		wantEnabled bool
+		wantPort    uint32
+		wantErr     string
+	}{
+		{name: "defaults", wantEnabled: false, wantPort: 9903},
+		{name: "enabled", enabled: "true", wantEnabled: true, wantPort: 9903},
+		{name: "enabled custom port", enabled: "1", port: "9100", wantEnabled: true, wantPort: 9100},
+		{name: "explicitly disabled", enabled: "false", port: "9100", wantEnabled: false, wantPort: 9100},
+		{name: "invalid bool", enabled: "yes please", wantErr: "METRICS_ENABLED"},
+		{name: "invalid port", enabled: "true", port: "http", wantErr: "METRICS_PORT"},
+		{name: "port out of range", port: "70000", wantErr: "METRICS_PORT"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			withEnv(t, map[string]string{"BASE_DOMAIN": "example.com", "METRICS_ENABLED": tt.enabled, "METRICS_PORT": tt.port}, func() {
+				cfg, err := Load()
+				if tt.wantErr != "" {
+					if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+						t.Fatalf("err=%v, want containing %q", err, tt.wantErr)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if cfg.MetricsEnabled != tt.wantEnabled || cfg.MetricsPort != tt.wantPort {
+					t.Fatalf("MetricsEnabled=%v MetricsPort=%d, want %v %d", cfg.MetricsEnabled, cfg.MetricsPort, tt.wantEnabled, tt.wantPort)
+				}
+			})
+		})
+	}
+}

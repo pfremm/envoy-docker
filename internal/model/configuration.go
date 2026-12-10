@@ -7,4 +7,9 @@ package model
 type Configuration struct {
 	HTTP HTTPConfiguration
 	TCP  TCPConfiguration
+
+	// Rejected counts the routers discovery dropped, keyed by rejection
+	// reason class (the metrics.Reason values). It only feeds the
+	// routers_rejected metric and never influences the snapshot.
+	Rejected map[string]int
 }

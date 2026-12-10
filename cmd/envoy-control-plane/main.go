@@ -22,6 +22,7 @@ import (
 	"github.com/bryanpfremm/envoy-control-plane/internal/config"
 	"github.com/bryanpfremm/envoy-control-plane/internal/dockerwatch"
 	"github.com/bryanpfremm/envoy-control-plane/internal/infoserver"
+	"github.com/bryanpfremm/envoy-control-plane/internal/metrics"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 	"github.com/bryanpfremm/envoy-control-plane/internal/sso"
 	"github.com/bryanpfremm/envoy-control-plane/internal/staticconfig"
@@ -44,6 +45,13 @@ func run(logger *slog.Logger) error {
 		return fmt.Errorf("loading config: %w", err)
 	}
 
+	// m stays nil when metrics are disabled; every recording method on a
+	// nil *metrics.Metrics is a no-op.
+	var m *metrics.Metrics
+	if cfg.MetricsEnabled {
+		m = metrics.New()
+	}
+
 	staticRoutes, rejected, err := staticconfig.Load(cfg.StaticConfigPath)
 	if err != nil {
 		return fmt.Errorf("loading static config: %w", err)
@@ -58,6 +66,9 @@ func run(logger *slog.Logger) error {
 		return fmt.Errorf("creating docker watcher: %w", err)
 	}
 	defer watcher.Close()
+	if m != nil {
+		watcher.SetObserver(m)
+	}
 
 	var grpcOpts []grpc.ServerOption
 	if cfg.XDSMTLS() {
@@ -77,7 +88,12 @@ func run(logger *slog.Logger) error {
 		logger.Warn("xds transport", "mode", "plaintext",
 			"hint", "the xDS port is unauthenticated: keep it on a trusted network, or set XDS_TLS_CERT_FILE, XDS_TLS_KEY_FILE and XDS_TLS_CLIENT_CA_FILE for mTLS")
 	}
-	adsServer := xds.NewServer(logger, grpcOpts...)
+	var adsServer *xds.Server
+	if m != nil {
+		adsServer = xds.NewServerWithCallbacks(logger, xds.NewCallbacks(m), grpcOpts...)
+	} else {
+		adsServer = xds.NewServer(logger, grpcOpts...)
+	}
 
 	// SSO profiles are re-read on every snapshot build (each docker event
 	// and every RESYNC_INTERVAL), so edits apply without a restart. A file
@@ -117,18 +133,32 @@ func run(logger *slog.Logger) error {
 	publisher := xds.NewPublisher(adsServer)
 
 	applyUpdate := func(dockerConfig model.Configuration) error {
-		merged := xds.Merge(dockerConfig.HTTP.Routes, staticRoutes, logger)
+		start := time.Now()
+		// routers collects this build's accepted/rejected router counts:
+		// the static-config and docker-discovery rejections that never
+		// reach the build, plus what Merge and the build itself drop.
+		routers := &metrics.RouterCounts{}
+		routers.RoutersRejected(metrics.SourceStatic, metrics.ReasonStaticConfig, len(rejected))
+		for reason, n := range dockerConfig.Rejected {
+			routers.RoutersRejected(metrics.SourceDocker, metrics.Reason(reason), n)
+		}
+		merged := xds.MergeObserved(dockerConfig.HTTP.Routes, staticRoutes, logger, routers)
 		httpConfig := model.HTTPConfiguration{Routes: merged, Services: dockerConfig.HTTP.Services, Middlewares: dockerConfig.HTTP.Middlewares}
 		buildCfg := snapCfg
 		buildCfg.SSO = ssoLoader.Current()
+		buildCfg.Routers = routers
 		snap, err := xds.BuildSnapshotForConfigWithTCP("", httpConfig, dockerConfig.TCP, buildCfg)
 		if err != nil {
+			m.ObserveBuild(time.Since(start), false)
 			return fmt.Errorf("building snapshot: %w", err)
 		}
 		version, published, err := publisher.Publish(ctx, snap)
+		m.ObserveBuild(time.Since(start), err == nil)
 		if err != nil {
 			return fmt.Errorf("publishing snapshot: %w", err)
 		}
+		m.ObservePublish(version, published, xds.ResourceCounts(snap), time.Now())
+		m.ObserveRouters(routers)
 		if published {
 			logger.Info("published snapshot", "version", version, "routes", len(merged), "tcp_routers", len(dockerConfig.TCP.Routers))
 		} else {
@@ -177,6 +207,34 @@ func run(logger *slog.Logger) error {
 		serveErrCh <- adsServer.Serve(ln)
 	}()
 
+	// /metrics gets its own listener, unless the info page is enabled on
+	// the same port: then it is mounted on the info page's mux (mounted
+	// before infoSrv.Handler builds that mux) and only one listener opens.
+	var metricsHTTPSrv *http.Server
+	metricsErrCh := make(chan error, 1)
+	if m != nil {
+		if infoSrv != nil && cfg.MetricsPort == cfg.InfoPort {
+			infoSrv.Mount("/metrics", m.Handler())
+			logger.Info("metrics endpoint shares the info page listener", "port", cfg.MetricsPort, "path", "/metrics")
+		} else {
+			mux := http.NewServeMux()
+			mux.Handle("/metrics", m.Handler())
+			metricsHTTPSrv = &http.Server{
+				Addr:              fmt.Sprintf(":%d", cfg.MetricsPort),
+				Handler:           mux,
+				ReadHeaderTimeout: 10 * time.Second,
+			}
+			go func() {
+				logger.Info("metrics endpoint listening", "port", cfg.MetricsPort, "path", "/metrics")
+				if err := metricsHTTPSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+					metricsErrCh <- err
+					return
+				}
+				metricsErrCh <- nil
+			}()
+		}
+	}
+
 	var infoHTTPSrv *http.Server
 	infoErrCh := make(chan error, 1)
 	if infoSrv != nil {
@@ -198,11 +256,15 @@ func run(logger *slog.Logger) error {
 	case <-ctx.Done():
 		logger.Info("shutting down")
 		adsServer.GracefulStopTimeout(xds.DefaultGracefulStopTimeout)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
 		if infoHTTPSrv != nil {
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
 			_ = infoHTTPSrv.Shutdown(shutdownCtx)
 			<-infoErrCh
+		}
+		if metricsHTTPSrv != nil {
+			_ = metricsHTTPSrv.Shutdown(shutdownCtx)
+			<-metricsErrCh
 		}
 		<-watchErrCh
 		<-applyErrCh
@@ -215,6 +277,9 @@ func run(logger *slog.Logger) error {
 	case err := <-infoErrCh:
 		adsServer.GracefulStopTimeout(xds.DefaultGracefulStopTimeout)
 		return fmt.Errorf("info server stopped: %w", err)
+	case err := <-metricsErrCh:
+		adsServer.GracefulStopTimeout(xds.DefaultGracefulStopTimeout)
+		return fmt.Errorf("metrics server stopped: %w", err)
 	}
 }
 
