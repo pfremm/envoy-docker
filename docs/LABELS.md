@@ -1756,6 +1756,12 @@ sure the directory exists and is writable by the Envoy process. Envoy opens
 Envoy reject the listener update. Envoy does not rotate the file; with
 stdout/stderr, the container runtime's log driver handles rotation.
 
+Envoy buffers access-log writes (file and stdout/stderr alike) and flushes
+them every 10 seconds by default (or when its buffer fills), so a line can
+appear up to ~10 s after the request. If near-real-time logs matter, lower
+the interval with Envoy's `--file-flush-interval-msec` command-line flag
+(e.g. `--file-flush-interval-msec 1000`) in the Envoy container's command.
+
 ### Observability limitations {#observability-limitations}
 
 - TCP routers (`envoy.tcp.*`, `tcp_proxy` filter chains) have no access log;
