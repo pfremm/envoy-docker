@@ -128,6 +128,7 @@ func TestEnvoyValidatesSSOSnapshot(t *testing.T) {
 		"basic":    {BasicAuth: &model.BasicAuthMiddleware{Users: []string{user}, Realm: "private", RemoveHeader: true}},
 		"basichdr": {BasicAuth: &model.BasicAuthMiddleware{Users: []string{user}, HeaderField: "X-Auth-User"}},
 		"strip":    {StripPrefix: &model.StripPrefixMiddleware{Prefixes: []string{"/api"}}},
+		"sts":      {Headers: &model.HeadersMiddleware{STSSeconds: 600, STSIncludeSubdomains: true}},
 	}
 	routes := map[string]model.Route{
 		"app":   route("app", "nas"),
@@ -336,6 +337,15 @@ func TestEnvoyValidatesZeroEndpointClusters(t *testing.T) {
 // runs `envoy --mode validate` on it.
 func runEnvoyValidate(t *testing.T, envoyBin, dir string, snap cachev3.ResourceSnapshot) {
 	t.Helper()
+	if out, err := envoyValidate(t, envoyBin, dir, snap, nil); err != nil {
+		t.Fatalf("envoy rejected the generated config: %v\n%s", err, out)
+	}
+}
+
+// envoyValidate is runEnvoyValidate returning Envoy's verdict. A non-nil
+// mutate edits the bootstrap before it is written.
+func envoyValidate(t *testing.T, envoyBin, dir string, snap cachev3.ResourceSnapshot, mutate func(*bootstrapv3.Bootstrap)) ([]byte, error) {
+	t.Helper()
 	certPath, keyPath := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
 	if _, err := os.Stat(certPath); err != nil {
 		writeSelfSignedCert(t, certPath, keyPath)
@@ -347,6 +357,9 @@ func runEnvoyValidate(t *testing.T, envoyBin, dir string, snap cachev3.ResourceS
 	}}})
 
 	bootstrap := staticBootstrap(t, snap, certSDS)
+	if mutate != nil {
+		mutate(bootstrap)
+	}
 	out, err := protojson.MarshalOptions{Indent: "  "}.Marshal(bootstrap)
 	if err != nil {
 		t.Fatalf("marshal bootstrap: %v", err)
@@ -359,9 +372,7 @@ func runEnvoyValidate(t *testing.T, envoyBin, dir string, snap cachev3.ResourceS
 	cmd := exec.Command(envoyBin, "--mode", "validate", "-c", bootstrapPath, "--log-level", "warn")
 	res, err := cmd.CombinedOutput()
 	t.Logf("envoy --mode validate -c %s:\n%s", bootstrapPath, res)
-	if err != nil {
-		t.Fatalf("envoy rejected the generated config: %v", err)
-	}
+	return res, err
 }
 
 func envPort(t *testing.T, name string, def uint32) uint32 {

@@ -105,3 +105,35 @@ func TestSecurityMiddlewareValidationFailuresDoNotLeakHashes(t *testing.T) {
 		}
 	}
 }
+
+func TestHeadersMiddlewareSTSValidation(t *testing.T) {
+	valid := Middleware{Name: "sts", Headers: &HeadersMiddleware{STSSeconds: 31536000, STSIncludeSubdomains: true, STSPreload: true}}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("sts-only headers middleware: %v", err)
+	}
+	if got := valid.Headers.STS().Value(); got != "max-age=31536000; includeSubDomains; preload" {
+		t.Fatalf("STS value = %q", got)
+	}
+	for _, h := range []*HeadersMiddleware{
+		{STSSeconds: -1},
+		{STSIncludeSubdomains: true},
+		{STSSeconds: 600, STSPreload: true, STSIncludeSubdomains: true},
+		{STSSeconds: 31536000, STSPreload: true},
+	} {
+		if err := (Middleware{Name: "h", Headers: h}).Validate(); err == nil {
+			t.Errorf("expected invalid sts headers middleware: %+v", h)
+		}
+	}
+	// Two STS policies in one chain are ambiguous.
+	chain := []Middleware{
+		{Name: "a", Headers: &HeadersMiddleware{STSSeconds: 600}},
+		{Name: "b", Headers: &HeadersMiddleware{STSSeconds: 1200}},
+	}
+	if err := ValidateMiddlewareChain(chain); err == nil || !strings.Contains(err.Error(), "Strict-Transport-Security") {
+		t.Fatalf("two sts policies: err=%v", err)
+	}
+	chain[1].Headers = &HeadersMiddleware{Response: map[string]string{"x-a": "1"}}
+	if err := ValidateMiddlewareChain(chain); err != nil {
+		t.Fatalf("sts + plain headers middleware: %v", err)
+	}
+}

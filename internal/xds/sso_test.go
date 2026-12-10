@@ -169,8 +169,8 @@ func TestSSOSnapshot_OptedAndPublicRouters(t *testing.T) {
 	hcm := httpsHCM(t, snap)
 	names := filterNames(hcm)
 	t.Logf("https_listener http_filters: %v", names)
-	if len(names) < 4 || names[0] != ssoHSTSFilterName || names[1] != oauth2FilterName("nas") || names[2] != jwtAuthnFilterName || names[len(names)-1] != "envoy.filters.http.router" {
-		t.Fatalf("filter order = %v, want sso_hsts, oauth2.nas, jwt_authn first and router last", names)
+	if len(names) < 5 || names[0] != hstsFilterName || names[1] != hstsRouteFilterName || names[2] != oauth2FilterName("nas") || names[3] != jwtAuthnFilterName || names[len(names)-1] != "envoy.filters.http.router" {
+		t.Fatalf("filter order = %v, want hsts, hsts_route, oauth2.nas, jwt_authn first and router last", names)
 	}
 
 	// The oauth2 filter's own redirects bypass the route config's
@@ -182,13 +182,13 @@ func TestSSOSnapshot_OptedAndPublicRouters(t *testing.T) {
 	}
 	if rm := hsts.GetMutations().GetResponseMutations(); len(rm) != 1 || rm[0].GetAppend().GetHeader().GetKey() != "Strict-Transport-Security" ||
 		rm[0].GetAppend().GetAppendAction().String() != "ADD_IF_ABSENT" {
-		t.Errorf("unexpected sso_hsts config: %v", &hsts)
+		t.Errorf("unexpected hsts config: %v", &hsts)
 	}
 
-	if hcm.HttpFilters[0].Disabled || !hcm.HttpFilters[1].Disabled || !hcm.HttpFilters[2].Disabled {
-		t.Errorf("want sso_hsts enabled and oauth2/jwt_authn installed disabled")
+	if hcm.HttpFilters[0].Disabled || !hcm.HttpFilters[2].Disabled || !hcm.HttpFilters[3].Disabled {
+		t.Errorf("want hsts enabled and oauth2/jwt_authn installed disabled")
 	}
-	oauth := oauth2FilterConfig(t, hcm.HttpFilters[1])
+	oauth := oauth2FilterConfig(t, hcm.HttpFilters[2])
 	if err := oauth.ValidateAll(); err != nil {
 		t.Fatalf("oauth2 config fails proto validation: %v", err)
 	}
@@ -201,7 +201,7 @@ func TestSSOSnapshot_OptedAndPublicRouters(t *testing.T) {
 		t.Errorf("unexpected oauth2 config: %v", oc)
 	}
 	var jwt jwtauthnv3.JwtAuthentication
-	unmarshalAny(t, hcm.HttpFilters[2].GetTypedConfig(), &jwt)
+	unmarshalAny(t, hcm.HttpFilters[3].GetTypedConfig(), &jwt)
 	if err := jwt.ValidateAll(); err != nil {
 		t.Fatalf("jwt_authn config fails proto validation: %v", err)
 	}
@@ -310,7 +310,7 @@ func TestSSOSnapshot_ListenerIndependentOfOptIn(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, n := range filterNames(httpsHCM(t, without)) {
-		if strings.HasPrefix(n, oauth2FilterPrefix) || n == jwtAuthnFilterName || n == ssoHSTSFilterName {
+		if strings.HasPrefix(n, oauth2FilterPrefix) || n == jwtAuthnFilterName {
 			t.Fatalf("unexpected SSO filter %q without SSO config", n)
 		}
 	}
@@ -358,8 +358,8 @@ func TestSSOSnapshot_MultipleProfilesOnOneListener(t *testing.T) {
 		t.Fatal(err)
 	}
 	names := filterNames(httpsHCM(t, snap))
-	want := []string{ssoHSTSFilterName, oauth2FilterName("alpha"), oauth2FilterName("beta"), jwtAuthnFilterName}
-	if !reflect.DeepEqual(names[:4], want) {
+	want := []string{hstsFilterName, hstsRouteFilterName, oauth2FilterName("alpha"), oauth2FilterName("beta"), jwtAuthnFilterName}
+	if !reflect.DeepEqual(names[:5], want) {
 		t.Fatalf("filters = %v, want prefix %v", names, want)
 	}
 	routes := routesByName(httpsRouteConfig(t, snap))
@@ -561,7 +561,7 @@ func TestSSOSnapshot_LegacyBuildPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	names := filterNames(httpsHCM(t, snap))
-	if names[0] != ssoHSTSFilterName || names[1] != oauth2FilterName("nas") || names[2] != jwtAuthnFilterName {
+	if names[0] != hstsFilterName || names[2] != oauth2FilterName("nas") || names[3] != jwtAuthnFilterName {
 		t.Fatalf("filters = %v", names)
 	}
 	if _, ok := snap.GetResources(resourcev3.ClusterType)["sso_idp"]; !ok {
@@ -595,13 +595,8 @@ func TestHSTSOnHTTPSOnly(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			rc := httpsRouteConfig(t, snap)
-			if len(rc.ResponseHeadersToAdd) != 1 {
-				t.Fatalf("https response_headers_to_add = %v", rc.ResponseHeadersToAdd)
-			}
-			h := rc.ResponseHeadersToAdd[0]
-			if h.Header.Key != "Strict-Transport-Security" || h.Header.Value != "max-age=31536000; includeSubDomains" || h.AppendAction.String() != "ADD_IF_ABSENT" {
-				t.Errorf("HSTS header = %v", h)
+			if got := hstsFilterValue(t, httpsHCM(t, snap)); got != "max-age=31536000; includeSubDomains" {
+				t.Errorf("HSTS filter value = %q", got)
 			}
 			l := snap.GetResources(resourcev3.ListenerType)[httpListenerName].(*listenerv3.Listener)
 			httpRC := decodeHCM(t, l).GetRouteConfig()
@@ -668,7 +663,7 @@ func TestSSOSnapshot_ClientSecretEmittedAsTokenSecret(t *testing.T) {
 				t.Fatalf("BuildSnapshotForConfig: %v", err)
 			}
 			hcm := httpsHCM(t, snap)
-			oauth := oauth2FilterConfig(t, hcm.HttpFilters[1])
+			oauth := oauth2FilterConfig(t, hcm.HttpFilters[2])
 			if err := oauth.ValidateAll(); err != nil {
 				t.Fatalf("oauth2 config fails proto validation: %v", err)
 			}

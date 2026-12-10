@@ -2,9 +2,12 @@ package config
 
 import (
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bryanpfremm/envoy-control-plane/internal/frontdoor"
 )
 
 func withEnv(t *testing.T, values map[string]string, fn func()) {
@@ -77,5 +80,124 @@ func TestLoadDockerEventDebounce(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// frontDoorEnv are every front-door variable, unset by default so a test
+// only sees what it sets.
+var frontDoorEnv = []string{
+	"PATH_ESCAPED_SLASHES_ACTION", "HEADERS_WITH_UNDERSCORES_ACTION", "REQUEST_HEADERS_TIMEOUT",
+	"MAX_REQUEST_HEADERS_KB", "MAX_REQUEST_HEADERS_COUNT", "TLS_MIN_VERSION", "TLS_CIPHER_SUITES",
+	"HSTS_MAX_AGE", "HSTS_INCLUDE_SUBDOMAINS", "HSTS_PRELOAD",
+}
+
+func loadFrontDoorEnv(t *testing.T, set map[string]string) (frontdoor.Settings, error) {
+	t.Helper()
+	env := map[string]string{"BASE_DOMAIN": "example.com"}
+	for _, k := range frontDoorEnv {
+		env[k] = ""
+	}
+	for k, v := range set {
+		env[k] = v
+	}
+	var cfg Config
+	var err error
+	withEnv(t, env, func() { cfg, err = Load() })
+	return cfg.FrontDoor, err
+}
+
+func TestLoadFrontDoorDefaults(t *testing.T) {
+	fd, err := loadFrontDoorEnv(t, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := frontdoor.Settings{
+		PathWithEscapedSlashesAction: "unescape_and_redirect",
+		HeadersWithUnderscoresAction: "drop_header",
+		RequestHeadersTimeout:        10 * time.Second,
+		MaxRequestHeadersKB:          60,
+		MaxRequestHeadersCount:       100,
+		TLSMinVersion:                "1.2",
+		TLSCipherSuites: []string{
+			"ECDHE-ECDSA-AES128-GCM-SHA256", "ECDHE-RSA-AES128-GCM-SHA256",
+			"ECDHE-ECDSA-AES256-GCM-SHA384", "ECDHE-RSA-AES256-GCM-SHA384",
+			"ECDHE-ECDSA-CHACHA20-POLY1305", "ECDHE-RSA-CHACHA20-POLY1305",
+		},
+		HSTS: frontdoor.HSTS{MaxAge: 31536000, IncludeSubDomains: true},
+	}
+	if !reflect.DeepEqual(fd, want) {
+		t.Fatalf("defaults:\n got %+v\nwant %+v", fd, want)
+	}
+	if fd.HSTS.Value() != "max-age=31536000; includeSubDomains" {
+		t.Fatalf("default HSTS = %q", fd.HSTS.Value())
+	}
+}
+
+func TestLoadFrontDoorOverrides(t *testing.T) {
+	fd, err := loadFrontDoorEnv(t, map[string]string{
+		"PATH_ESCAPED_SLASHES_ACTION":     "Keep_Unchanged",
+		"HEADERS_WITH_UNDERSCORES_ACTION": "REJECT_REQUEST",
+		"REQUEST_HEADERS_TIMEOUT":         "0",
+		"MAX_REQUEST_HEADERS_KB":          "8192",
+		"MAX_REQUEST_HEADERS_COUNT":       "1",
+		"TLS_MIN_VERSION":                 "1.3",
+		"TLS_CIPHER_SUITES":               " ECDHE-RSA-AES128-GCM-SHA256 , ECDHE-RSA-AES128-SHA ",
+		"HSTS_MAX_AGE":                    "63072000",
+		"HSTS_INCLUDE_SUBDOMAINS":         "true",
+		"HSTS_PRELOAD":                    "true",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fd.PathWithEscapedSlashesAction != "keep_unchanged" || fd.HeadersWithUnderscoresAction != "reject_request" ||
+		fd.RequestHeadersTimeout != 0 || fd.MaxRequestHeadersKB != 8192 || fd.MaxRequestHeadersCount != 1 || fd.TLSMinVersion != "1.3" ||
+		!reflect.DeepEqual(fd.TLSCipherSuites, []string{"ECDHE-RSA-AES128-GCM-SHA256", "ECDHE-RSA-AES128-SHA"}) ||
+		fd.HSTS.Value() != "max-age=63072000; includeSubDomains; preload" {
+		t.Fatalf("overrides: %+v", fd)
+	}
+
+	// HSTS_MAX_AGE=0 turns HSTS off (the default includeSubDomains goes too).
+	fd, err = loadFrontDoorEnv(t, map[string]string{"HSTS_MAX_AGE": "0"})
+	if err != nil || fd.HSTS.Value() != "" || fd.HSTS.IncludeSubDomains {
+		t.Fatalf("HSTS_MAX_AGE=0: %+v err=%v", fd.HSTS, err)
+	}
+	fd, err = loadFrontDoorEnv(t, map[string]string{"HSTS_MAX_AGE": "600", "HSTS_INCLUDE_SUBDOMAINS": "false"})
+	if err != nil || fd.HSTS.Value() != "max-age=600" {
+		t.Fatalf("HSTS_MAX_AGE=600: %+v err=%v", fd.HSTS, err)
+	}
+}
+
+func TestLoadFrontDoorErrors(t *testing.T) {
+	for _, tc := range []struct {
+		env     map[string]string
+		wantErr string
+	}{
+		{map[string]string{"PATH_ESCAPED_SLASHES_ACTION": "redirect"}, "PATH_ESCAPED_SLASHES_ACTION"},
+		{map[string]string{"HEADERS_WITH_UNDERSCORES_ACTION": "drop"}, "HEADERS_WITH_UNDERSCORES_ACTION"},
+		{map[string]string{"REQUEST_HEADERS_TIMEOUT": "-1s"}, "must not be negative"},
+		{map[string]string{"REQUEST_HEADERS_TIMEOUT": "10"}, "REQUEST_HEADERS_TIMEOUT"},
+		{map[string]string{"MAX_REQUEST_HEADERS_KB": "0"}, "MAX_REQUEST_HEADERS_KB"},
+		{map[string]string{"MAX_REQUEST_HEADERS_KB": "8193"}, "MAX_REQUEST_HEADERS_KB"},
+		{map[string]string{"MAX_REQUEST_HEADERS_COUNT": "0"}, "MAX_REQUEST_HEADERS_COUNT"},
+		{map[string]string{"TLS_MIN_VERSION": "1.1"}, "TLS_MIN_VERSION"},
+		{map[string]string{"TLS_MIN_VERSION": "TLSv1_2"}, "TLS_MIN_VERSION"},
+		{map[string]string{"TLS_CIPHER_SUITES": "ECDHE-RSA-AES128-GCM-SHA256,DES-CBC3-SHA"}, `unknown TLS 1.2 cipher suite "DES-CBC3-SHA"`},
+		{map[string]string{"TLS_CIPHER_SUITES": "TLS_AES_128_GCM_SHA256"}, "TLS 1.3 suites are not configurable"},
+		{map[string]string{"TLS_CIPHER_SUITES": ","}, "no TLS cipher suites"},
+		{map[string]string{"TLS_CIPHER_SUITES": "AES128-SHA,AES128-SHA"}, "listed twice"},
+		{map[string]string{"HSTS_MAX_AGE": "-1"}, "HSTS_MAX_AGE"},
+		{map[string]string{"HSTS_MAX_AGE": "1y"}, "HSTS_MAX_AGE"},
+		{map[string]string{"HSTS_INCLUDE_SUBDOMAINS": "maybe"}, "HSTS_INCLUDE_SUBDOMAINS"},
+		{map[string]string{"HSTS_PRELOAD": "true", "HSTS_MAX_AGE": "600"}, "preload requires"},
+		{map[string]string{"HSTS_PRELOAD": "true", "HSTS_INCLUDE_SUBDOMAINS": "false"}, "preload requires"},
+		{map[string]string{"HSTS_PRELOAD": "true", "HSTS_MAX_AGE": "0"}, "positive max-age"},
+	} {
+		if _, err := loadFrontDoorEnv(t, tc.env); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("%v: err=%v, want containing %q", tc.env, err, tc.wantErr)
+		}
+	}
+	// Preload with the defaults (a year, includeSubDomains) is fine.
+	if fd, err := loadFrontDoorEnv(t, map[string]string{"HSTS_PRELOAD": "true"}); err != nil || fd.HSTS.Value() != "max-age=31536000; includeSubDomains; preload" {
+		t.Errorf("HSTS_PRELOAD=true alone: %+v err=%v", fd.HSTS, err)
 	}
 }

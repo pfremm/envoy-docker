@@ -274,7 +274,24 @@ func buildMiddleware(d middlewareDraft) (model.Middleware, error) {
 				h.RemoveResponse[i] = strings.ToLower(h.RemoveResponse[i])
 			}
 		}
+		if v, ok := d.fields["stsseconds"]; ok {
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil || n <= 0 {
+				return m, fmt.Errorf("label %s has invalid stsseconds %q (want a positive integer number of seconds)", middlewarePrefix+d.name+".headers.stsseconds", v)
+			}
+			h.STSSeconds = n
+		}
+		if h.STSIncludeSubdomains, err = boolField(d, "stsincludesubdomains"); err != nil {
+			return m, err
+		}
+		if h.STSPreload, err = boolField(d, "stspreload"); err != nil {
+			return m, err
+		}
 		for field := range d.fields {
+			switch field {
+			case "stsseconds", "stsincludesubdomains", "stspreload":
+				continue
+			}
 			if !strings.HasPrefix(field, "request.") && !strings.HasPrefix(field, "response.") && field != "removerequest" && field != "removeresponse" && !strings.HasPrefix(field, "removerequest.") && !strings.HasPrefix(field, "removeresponse.") {
 				return m, fmt.Errorf("middleware %q headers has unknown field %q", d.name, field)
 			}

@@ -38,6 +38,10 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 	if httpCfg.Middlewares == nil {
 		httpCfg.Middlewares = map[string]model.Middleware{}
 	}
+	fd, err := cfg.frontDoor()
+	if err != nil {
+		return nil, err
+	}
 	for name, middleware := range httpCfg.Middlewares {
 		if middleware.Name != name {
 			return nil, fmt.Errorf("HTTP middleware map key %q does not match middleware name %q", name, middleware.Name)
@@ -290,9 +294,6 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 		clusterNames[c.Name] = "SSO profile IdP cluster"
 		clusterResources = append(clusterResources, c)
 	}
-	for _, rc := range routeConfigs {
-		applyHSTS(rc)
-	}
 
 	tcpListeners, tcpClusters, tcpEndpoints, err := buildTCPResources(tcpCfg, cfg, cfg.Logger)
 	if err != nil {
@@ -313,8 +314,8 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 	// entrypoint gets its own TLS listener on its configured port, serving
 	// its own RDS route config.
 	listeners := []cachetypes.Resource{
-		buildHTTPListener(cfg.HTTPPort, cfg.HTTPSPort),
-		buildHTTPSListener(httpsListenerName, cfg.HTTPSPort, httpsRouteConfigName, cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles),
+		buildHTTPListener(cfg.HTTPPort, cfg.HTTPSPort, fd),
+		buildHTTPSListener(httpsListenerName, cfg.HTTPSPort, httpsRouteConfigName, cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd),
 	}
 	for _, ep := range entrypointNames {
 		if ep == defaultEntrypointName {
@@ -326,7 +327,7 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 		}
 		listeners = append(listeners, buildHTTPSListener(
 			httpsListenerName+"__"+ep, port, httpsRouteConfigName+"__"+ep,
-			cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles))
+			cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd))
 	}
 	listeners = append(listeners, tcpListeners...)
 

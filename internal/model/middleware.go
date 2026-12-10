@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/bryanpfremm/envoy-control-plane/internal/frontdoor"
 )
 
 type RedirectSchemeMiddleware struct {
@@ -27,7 +29,26 @@ type ReplacePathRegexMiddleware struct{ Regex, Replacement string }
 type HeadersMiddleware struct {
 	Request, Response             map[string]string
 	RemoveRequest, RemoveResponse []string
+	// STSSeconds, STSIncludeSubdomains and STSPreload are the router's own
+	// Strict-Transport-Security policy (Traefik's stsSeconds,
+	// stsIncludeSubdomains, stsPreload). STSSeconds 0 means none: the
+	// listener's global HSTS policy applies.
+	STSSeconds           int64
+	STSIncludeSubdomains bool
+	STSPreload           bool
 }
+
+// HasMutations reports whether h rewrites request or response headers (as
+// opposed to only carrying an STS policy).
+func (h *HeadersMiddleware) HasMutations() bool {
+	return len(h.Request)+len(h.Response)+len(h.RemoveRequest)+len(h.RemoveResponse) > 0
+}
+
+// STS returns the router's HSTS policy (MaxAge 0 when it sets none).
+func (h *HeadersMiddleware) STS() frontdoor.HSTS {
+	return frontdoor.HSTS{MaxAge: h.STSSeconds, IncludeSubDomains: h.STSIncludeSubdomains, Preload: h.STSPreload}
+}
+
 type CORSMiddleware struct {
 	AllowOrigins, AllowMethods, AllowHeaders, ExposeHeaders []string
 	MaxAge                                                  string
@@ -276,6 +297,7 @@ func ValidateMiddlewareChain(chain []Middleware) error {
 	hasRegexPath := false
 	redirectSeen := false
 	corsSeen := false
+	stsSeen := ""
 	securityFilters := map[string]string{}
 	for _, m := range chain {
 		if err := m.Validate(); err != nil {
@@ -300,6 +322,12 @@ func ValidateMiddlewareChain(chain []Middleware) error {
 		}
 		if m.CORS != nil {
 			corsSeen = true
+		}
+		if m.Headers != nil && m.Headers.STSSeconds > 0 {
+			if stsSeen != "" {
+				return fmt.Errorf("middleware %q and %q both set a Strict-Transport-Security policy (headers.stsseconds); a router can have only one", stsSeen, m.Name)
+			}
+			stsSeen = m.Name
 		}
 		filter := ""
 		switch {
@@ -395,8 +423,14 @@ func (m Middleware) Validate() error {
 			return fmt.Errorf("middleware %q replacepathregex requires regex and replacement", m.Name)
 		}
 	case "headers":
-		if len(m.Headers.Request)+len(m.Headers.Response)+len(m.Headers.RemoveRequest)+len(m.Headers.RemoveResponse) == 0 {
+		if !m.Headers.HasMutations() && m.Headers.STSSeconds == 0 && !m.Headers.STSIncludeSubdomains && !m.Headers.STSPreload {
 			return fmt.Errorf("middleware %q headers has no operations", m.Name)
+		}
+		if m.Headers.STSSeconds < 0 {
+			return fmt.Errorf("middleware %q headers.stsseconds must be a positive integer", m.Name)
+		}
+		if err := m.Headers.STS().Validate(); err != nil {
+			return fmt.Errorf("middleware %q headers sts: %w", m.Name, err)
 		}
 		for n := range m.Headers.Request {
 			if err := validateHeaderName(n); err != nil {

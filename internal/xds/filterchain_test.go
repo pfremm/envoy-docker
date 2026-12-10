@@ -79,9 +79,22 @@ func listenerBytes(t *testing.T, snap cachev3.ResourceSnapshot) map[string][]byt
 	return out
 }
 
-// fixedHTTPSFilterNames is the HTTPS filter chain with no SSO profiles and
-// no listener-level variants.
+// fixedHTTPSFilterNames is the HTTPS filter chain with the default
+// front-door settings (global HSTS on), no SSO profiles and no
+// listener-level variants.
 func fixedHTTPSFilterNames() []string {
+	return withSSOFilters()
+}
+
+// withSSOFilters is the default HTTPS filter chain with the given SSO
+// filters between the leading HSTS filters and the rest.
+func withSSOFilters(ssoFilters ...string) []string {
+	return append(append([]string{hstsFilterName, hstsRouteFilterName}, ssoFilters...), fixedHTTPSFilterTail()...)
+}
+
+// fixedHTTPSFilterTail is the HTTPS filter chain after the HSTS and SSO
+// filters.
+func fixedHTTPSFilterTail() []string {
 	names := []string{
 		localRLFilterName,
 		basicAuthRealmFilterName,
@@ -102,7 +115,7 @@ func fixedHTTPSFilterNames() []string {
 // alwaysEnabledHTTPSFilters are the filters of the fixed chain that are not
 // installed disabled: they are no-ops without a per-route config.
 var alwaysEnabledHTTPSFilters = map[string]bool{
-	ssoHSTSFilterName:  true,
+	hstsFilterName:     true,
 	mutationFilterName: true,
 	corsFilterName:     true,
 	wellknown.Router:   true,
@@ -132,7 +145,7 @@ func TestFixedHTTPSFilterChain_OrderAndDisabled(t *testing.T) {
 		t.Fatal(err)
 	}
 	hcm = httpsHCM(t, ssoSnap)
-	want := append([]string{ssoHSTSFilterName, oauth2FilterName("alpha"), oauth2FilterName("beta"), jwtAuthnFilterName}, fixedHTTPSFilterNames()...)
+	want := withSSOFilters(oauth2FilterName("alpha"), oauth2FilterName("beta"), jwtAuthnFilterName)
 	if got := filterNames(hcm); !reflect.DeepEqual(got, want) {
 		t.Fatalf("fixed HTTPS chain with SSO profiles:\n got %v\nwant %v", got, want)
 	}

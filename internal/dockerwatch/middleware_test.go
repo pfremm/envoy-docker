@@ -154,3 +154,79 @@ func TestParseSecurityMiddlewareFailuresAreIsolated(t *testing.T) {
 		}
 	}
 }
+
+func TestParseHeadersMiddlewareSTS(t *testing.T) {
+	got, bad, err := parseMiddlewares(map[string]string{
+		"envoy.http.middlewares.sts.headers.stsseconds":           "63072000",
+		"envoy.http.middlewares.sts.headers.stsincludesubdomains": "true",
+		"envoy.http.middlewares.sts.headers.stspreload":           "true",
+		"envoy.http.middlewares.mix.headers.stsseconds":           "600",
+		"envoy.http.middlewares.mix.headers.response.X-Frame":     "DENY",
+	})
+	if err != nil || len(bad) != 0 {
+		t.Fatalf("bad=%v err=%v", bad, err)
+	}
+	if h := got["sts"].Headers; h == nil || h.STSSeconds != 63072000 || !h.STSIncludeSubdomains || !h.STSPreload || h.HasMutations() {
+		t.Fatalf("sts=%+v", got["sts"].Headers)
+	}
+	if h := got["mix"].Headers; h == nil || h.STSSeconds != 600 || h.STSIncludeSubdomains || h.Response["x-frame"] != "DENY" {
+		t.Fatalf("mix=%+v", got["mix"].Headers)
+	}
+}
+
+func TestParseHeadersMiddlewareSTSInvalid(t *testing.T) {
+	for name, labels := range map[string]map[string]string{
+		"zero":                 {"stsseconds": "0"},
+		"negative":             {"stsseconds": "-5"},
+		"not a number":         {"stsseconds": "1y"},
+		"bad bool":             {"stsseconds": "600", "stsincludesubdomains": "yes please"},
+		"subdomains no maxage": {"stsincludesubdomains": "true"},
+		"preload short maxage": {"stsseconds": "600", "stsincludesubdomains": "true", "stspreload": "true"},
+		"preload no subdomain": {"stsseconds": "31536000", "stspreload": "true"},
+		"unknown sts field":    {"stsseconds": "600", "forcestsheader": "true"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := map[string]string{}
+			for k, v := range labels {
+				l["envoy.http.middlewares.h.headers."+k] = v
+			}
+			got, bad, err := parseMiddlewares(l)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := bad["h"]; !ok {
+				t.Fatalf("want middleware h rejected, got %+v", got["h"].Headers)
+			}
+		})
+	}
+}
+
+// TestDiscoverInvalidSTSRejectsOnlyItsRouters: an invalid headers.sts*
+// value rejects the routers using that middleware; a router using a valid
+// sts middleware and a plain router on the same container survive.
+func TestDiscoverInvalidSTSRejectsOnlyItsRouters(t *testing.T) {
+	labels := map[string]string{
+		"envoy.enable":                    "true",
+		"envoy.http.routers.ok.subdomain": "ok", "envoy.http.routers.ok.port": "8080", "envoy.http.routers.ok.middlewares": "goodsts",
+		"envoy.http.routers.bad.subdomain": "bad", "envoy.http.routers.bad.port": "8080", "envoy.http.routers.bad.middlewares": "badsts",
+		"envoy.http.routers.plain.subdomain": "plain", "envoy.http.routers.plain.port": "8080",
+		"envoy.http.middlewares.goodsts.headers.stsseconds": "600",
+		"envoy.http.middlewares.badsts.headers.stsseconds":  "600",
+		"envoy.http.middlewares.badsts.headers.stspreload":  "true",
+	}
+	c := container.Summary{ID: "a", Labels: labels, NetworkSettings: &container.NetworkSettingsSummary{Networks: map[string]*network.EndpointSettings{"proxy": {IPAddress: "10.0.0.1"}}}}
+	var logs strings.Builder
+	cfg := discover([]container.Summary{c}, "proxy", slog.New(slog.NewTextHandler(&logs, nil)))
+	if _, ok := cfg.Routes["bad"]; ok {
+		t.Fatal("router using the invalid sts middleware was retained")
+	}
+	if r, ok := cfg.Routes["ok"]; !ok || len(r.Middlewares) != 1 || r.Middlewares[0].Headers.STSSeconds != 600 {
+		t.Fatalf("ok router = %+v (present %v)", r, ok)
+	}
+	if _, ok := cfg.Routes["plain"]; !ok {
+		t.Fatal("unrelated router was rejected")
+	}
+	if !strings.Contains(logs.String(), "preload") {
+		t.Fatalf("missing actionable log: %s", logs.String())
+	}
+}

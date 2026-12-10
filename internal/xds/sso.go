@@ -7,12 +7,10 @@ import (
 
 	accesslogv3 "github.com/envoyproxy/go-control-plane/envoy/config/accesslog/v3"
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
-	mutationrulesv3 "github.com/envoyproxy/go-control-plane/envoy/config/common/mutation_rules/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	rbacv3 "github.com/envoyproxy/go-control-plane/envoy/config/rbac/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	celv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/filters/cel/v3"
-	headermutationv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/header_mutation/v3"
 	jwtauthnv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/jwt_authn/v3"
 	oauth2v3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/oauth2/v3"
 	rbachttpv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/rbac/v3"
@@ -37,7 +35,6 @@ const (
 	// per-profile match_delegate wrapper delegates to.
 	oauth2FilterBaseName = "envoy.filters.http.oauth2"
 	jwtAuthnFilterName   = "envoy.filters.http.jwt_authn"
-	ssoHSTSFilterName    = "envoy.filters.http.header_mutation.sso_hsts"
 
 	// ssoClientsRBACFilterName enforces profiles' allowed_client_ids. It is
 	// distinct from the IP allow/deny RBAC filter (rbacFilterName) so the
@@ -77,23 +74,6 @@ func browserProfiles(profiles []sso.Profile) []sso.Profile {
 		}
 	}
 	return out
-}
-
-// applyHSTS enables HSTS on an HTTPS route configuration. It is only ever
-// applied to the TLS listeners' RDS configs; the plain-HTTP redirect
-// listener's inline route config never gets it (HSTS over plain HTTP is
-// ignored by browsers and would be misleading).
-func applyHSTS(rc *routev3.RouteConfiguration) {
-	rc.ResponseHeadersToAdd = append(rc.ResponseHeadersToAdd, hstsHeader())
-}
-
-// hstsHeader is the HSTS response header. ADD_IF_ABSENT: an upstream that
-// sets its own policy keeps it.
-func hstsHeader() *corev3.HeaderValueOption {
-	return &corev3.HeaderValueOption{
-		Header:       &corev3.HeaderValue{Key: "Strict-Transport-Security", Value: "max-age=31536000; includeSubDomains"},
-		AppendAction: corev3.HeaderValueOption_ADD_IF_ABSENT,
-	}
 }
 
 // filterSSORoutes rejects (only) the routers whose .sso label (or static
@@ -552,36 +532,27 @@ func ssoChallengeLocalReplyConfig(profiles []sso.Profile) *hcmv3.LocalReplyConfi
 	}}}
 }
 
-// ssoHTTPFilters returns the HSTS header_mutation filter, the oauth2
-// filters (one per browser profile, sorted), the jwt_authn filter and, when
-// a profile restricts client ids, the client-id RBAC filter for an HTTPS
-// listener, or nil when no SSO profile is configured. profiles are every
-// configured profile, so the chain does not depend on which routers opt in.
+// ssoHTTPFilters returns the oauth2 filters (one per browser profile,
+// sorted), the jwt_authn filter and, when a profile restricts client ids,
+// the client-id RBAC filter for an HTTPS listener, or nil when no SSO profile
+// is configured. profiles are every configured profile, so the chain does
+// not depend on which routers opt in.
 //
-// Everything but HSTS is disabled and enabled per route by planSSO: a
-// route of an opted-in virtual host enables its profile's oauth2 filter
+// They are disabled and enabled per route by planSSO: a route of an
+// opted-in virtual host enables its profile's oauth2 filter
 // (matchDelegateRouteEnable: oauth2 has no per-route config, so it is
 // wrapped in match_delegate), selects its jwt_authn requirement and, for a
 // client-id-restricted profile, carries the RBAC policy.
 //
 // The oauth2 filter writes its login/signout redirects and callback errors
-// directly, bypassing the route configuration's response_headers_to_add, so
-// without the leading header_mutation filter (which sees every response
-// encoded by a later filter, and is always enabled) the first response from
-// an SSO host would lack HSTS.
+// directly, bypassing the route configuration's response_headers_to_add;
+// HSTS reaches them through the leading HSTS filters (hstsHTTPFilters),
+// which with SSO profiles configured are always on (listenerHSTS).
 func ssoHTTPFilters(profiles []sso.Profile) []*hcmv3.HttpFilter {
 	if len(profiles) == 0 {
 		return nil
 	}
-	filters := make([]*hcmv3.HttpFilter, 0, len(profiles)+3)
-	filters = append(filters, &hcmv3.HttpFilter{
-		Name: ssoHSTSFilterName,
-		ConfigType: &hcmv3.HttpFilter_TypedConfig{TypedConfig: mustAny(&headermutationv3.HeaderMutation{
-			Mutations: &headermutationv3.Mutations{ResponseMutations: []*mutationrulesv3.HeaderMutation{{
-				Action: &mutationrulesv3.HeaderMutation_Append{Append: hstsHeader()},
-			}}},
-		})},
-	})
+	filters := make([]*hcmv3.HttpFilter, 0, len(profiles)+2)
 	jwt := &jwtauthnv3.JwtAuthentication{
 		Providers:      map[string]*jwtauthnv3.JwtProvider{},
 		RequirementMap: map[string]*jwtauthnv3.JwtRequirement{},

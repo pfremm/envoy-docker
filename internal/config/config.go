@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/bryanpfremm/envoy-control-plane/internal/frontdoor"
 )
 
 type Config struct {
@@ -95,6 +97,15 @@ type Config struct {
 	// DefaultHTTPEntrypoints is the ordered list used when a router omits
 	// .entrypoints. The singular field remains for compatibility.
 	DefaultHTTPEntrypoints []string
+
+	// FrontDoor is the listener-level hardening of every generated HTTP
+	// connection manager and HTTPS listener (path normalization, request
+	// header limits, TLS policy, global HSTS), from PATH_ESCAPED_SLASHES_ACTION,
+	// HEADERS_WITH_UNDERSCORES_ACTION, REQUEST_HEADERS_TIMEOUT,
+	// MAX_REQUEST_HEADERS_KB, MAX_REQUEST_HEADERS_COUNT, TLS_MIN_VERSION,
+	// TLS_CIPHER_SUITES, HSTS_MAX_AGE, HSTS_INCLUDE_SUBDOMAINS and
+	// HSTS_PRELOAD. Operator configuration only: labels cannot change it.
+	FrontDoor frontdoor.Settings
 }
 
 func Load() (Config, error) {
@@ -107,6 +118,7 @@ func Load() (Config, error) {
 		ResyncInterval:      30 * time.Second,
 		DockerEventDebounce: 300 * time.Millisecond,
 		InfoPort:            9902,
+		FrontDoor:           frontdoor.Defaults(),
 	}
 
 	cfg.BaseDomain = os.Getenv("BASE_DOMAIN")
@@ -205,7 +217,100 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	if err := loadFrontDoor(&cfg.FrontDoor); err != nil {
+		return Config{}, err
+	}
+
 	return cfg, nil
+}
+
+// loadFrontDoor overrides the front-door hardening defaults in fd from the
+// environment and validates the result.
+func loadFrontDoor(fd *frontdoor.Settings) error {
+	if v := os.Getenv("PATH_ESCAPED_SLASHES_ACTION"); v != "" {
+		fd.PathWithEscapedSlashesAction = strings.ToLower(strings.TrimSpace(v))
+		if err := frontdoor.ValidateEscapedSlashesAction(fd.PathWithEscapedSlashesAction); err != nil {
+			return fmt.Errorf("PATH_ESCAPED_SLASHES_ACTION: %w", err)
+		}
+	}
+	if v := os.Getenv("HEADERS_WITH_UNDERSCORES_ACTION"); v != "" {
+		fd.HeadersWithUnderscoresAction = strings.ToLower(strings.TrimSpace(v))
+		if err := frontdoor.ValidateUnderscoresAction(fd.HeadersWithUnderscoresAction); err != nil {
+			return fmt.Errorf("HEADERS_WITH_UNDERSCORES_ACTION: %w", err)
+		}
+	}
+	if v := os.Getenv("REQUEST_HEADERS_TIMEOUT"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("REQUEST_HEADERS_TIMEOUT: %w", err)
+		}
+		if d < 0 {
+			return fmt.Errorf("REQUEST_HEADERS_TIMEOUT: must not be negative, got %q (use 0 to disable)", v)
+		}
+		fd.RequestHeadersTimeout = d
+	}
+	if v := os.Getenv("MAX_REQUEST_HEADERS_KB"); v != "" {
+		n, err := strconv.ParseUint(v, 10, 32)
+		if err != nil || n < 1 || n > 8192 {
+			return fmt.Errorf("MAX_REQUEST_HEADERS_KB: must be an integer 1-8192, got %q", v)
+		}
+		fd.MaxRequestHeadersKB = uint32(n)
+	}
+	if v := os.Getenv("MAX_REQUEST_HEADERS_COUNT"); v != "" {
+		n, err := strconv.ParseUint(v, 10, 32)
+		if err != nil || n < 1 {
+			return fmt.Errorf("MAX_REQUEST_HEADERS_COUNT: must be a positive integer, got %q", v)
+		}
+		fd.MaxRequestHeadersCount = uint32(n)
+	}
+	if v := os.Getenv("TLS_MIN_VERSION"); v != "" {
+		v = strings.TrimSpace(v)
+		if v != frontdoor.TLS12 && v != frontdoor.TLS13 {
+			return fmt.Errorf("TLS_MIN_VERSION: must be %s or %s, got %q", frontdoor.TLS12, frontdoor.TLS13, v)
+		}
+		fd.TLSMinVersion = v
+	}
+	if v := os.Getenv("TLS_CIPHER_SUITES"); v != "" {
+		var suites []string
+		for _, s := range strings.Split(v, ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				suites = append(suites, s)
+			}
+		}
+		if err := frontdoor.ValidateCipherSuites(suites); err != nil {
+			return fmt.Errorf("TLS_CIPHER_SUITES: %w", err)
+		}
+		fd.TLSCipherSuites = suites
+	}
+	if v := os.Getenv("HSTS_MAX_AGE"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 0 {
+			return fmt.Errorf("HSTS_MAX_AGE: must be a non-negative integer number of seconds, got %q (use 0 to disable)", v)
+		}
+		fd.HSTS.MaxAge = n
+	}
+	for _, b := range []struct {
+		name string
+		dst  *bool
+	}{{"HSTS_INCLUDE_SUBDOMAINS", &fd.HSTS.IncludeSubDomains}, {"HSTS_PRELOAD", &fd.HSTS.Preload}} {
+		if v := os.Getenv(b.name); v != "" {
+			parsed, err := strconv.ParseBool(v)
+			if err != nil {
+				return fmt.Errorf("%s: invalid bool %q: %w", b.name, v, err)
+			}
+			*b.dst = parsed
+		}
+	}
+	if fd.HSTS.MaxAge == 0 {
+		// HSTS_MAX_AGE=0 turns HSTS off; the (default-on) includeSubDomains
+		// flag then has nothing to qualify. An explicit HSTS_PRELOAD=true
+		// is still rejected below.
+		fd.HSTS.IncludeSubDomains = false
+	}
+	if err := fd.HSTS.Validate(); err != nil {
+		return fmt.Errorf("HSTS_MAX_AGE/HSTS_INCLUDE_SUBDOMAINS/HSTS_PRELOAD: %w", err)
+	}
+	return fd.Validate()
 }
 
 func validateSharedEntrypointPorts(httpPort, httpsPort uint32, http, tcp map[string]uint32) error {

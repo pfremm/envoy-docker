@@ -32,6 +32,7 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	"github.com/bryanpfremm/envoy-control-plane/internal/frontdoor"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 	"github.com/bryanpfremm/envoy-control-plane/internal/sso"
 )
@@ -93,6 +94,11 @@ type Config struct {
 	// SSO is the operator's SSO profile config (SSO_CONFIG_PATH). Nil means
 	// SSO is not configured: routers with an .sso label are rejected.
 	SSO *sso.Config
+
+	// FrontDoor is the operator's listener-level hardening (path
+	// normalization, request header limits, downstream TLS policy, global
+	// HSTS). Nil means frontdoor.Defaults().
+	FrontDoor *frontdoor.Settings
 }
 
 // Merge combines docker-derived and static routes into one map keyed by
@@ -134,6 +140,10 @@ func BuildSnapshotWithLogger(version string, routes map[string]model.Route, cfg 
 // alongside the legacy HTTP-route-map path.
 func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route, tcpCfg model.TCPConfiguration, cfg Config, logger *slog.Logger) (cachev3.ResourceSnapshot, error) {
 	if err := validateEntrypointPorts(cfg); err != nil {
+		return nil, err
+	}
+	fd, err := cfg.frontDoor()
+	if err != nil {
 		return nil, err
 	}
 
@@ -280,17 +290,13 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 		clusterOwners[c.Name] = "SSO profile IdP cluster"
 		clusters = append(clusters, c)
 	}
-	for _, rc := range routeConfigs {
-		applyHSTS(rc)
-	}
-
 	// The default entrypoint's listeners are the legacy http_listener (plain
 	// HTTP -> HTTPS redirect) and https_listener (TLS, RDS). Each extra
 	// entrypoint gets its own TLS listener on its configured port, serving
 	// its own RDS route config.
 	listeners := []cachetypes.Resource{
-		buildHTTPListener(cfg.HTTPPort, cfg.HTTPSPort),
-		buildHTTPSListener(httpsListenerName, cfg.HTTPSPort, httpsRouteConfigName, cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles),
+		buildHTTPListener(cfg.HTTPPort, cfg.HTTPSPort, fd),
+		buildHTTPSListener(httpsListenerName, cfg.HTTPSPort, httpsRouteConfigName, cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd),
 	}
 	for _, ep := range entrypointNames {
 		if ep == defaultEntrypointName {
@@ -302,7 +308,7 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 		}
 		listeners = append(listeners, buildHTTPSListener(
 			httpsListenerName+"__"+ep, port, httpsRouteConfigName+"__"+ep,
-			cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles))
+			cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd))
 	}
 
 	tcpListeners, tcpClusters, tcpEndpoints, err := buildTCPResources(tcpCfg, cfg, logger)
@@ -1083,8 +1089,10 @@ func buildRouteMatchFromTerm(term model.DNFTerm) (*routev3.RouteMatch, error) {
 }
 
 // buildHTTPListener returns the plain-HTTP listener that unconditionally
-// redirects every request to HTTPS on the same host.
-func buildHTTPListener(port, httpsPort uint32) *listenerv3.Listener {
+// redirects every request to HTTPS on the same host. It gets the same HTTP
+// connection manager hardening as the HTTPS listeners (hardenHCM) but never
+// HSTS (ignored by browsers over plain HTTP, and misleading).
+func buildHTTPListener(port, httpsPort uint32, fd frontdoor.Settings) *listenerv3.Listener {
 	// Redirect to HTTPS. When HTTPS runs on a different port than HTTP
 	// (e.g. 8080 -> 8443 behind host port mappings), a bare https://
 	// scheme rewrite would send clients back to the HTTP port; name the
@@ -1122,6 +1130,7 @@ func buildHTTPListener(port, httpsPort uint32) *listenerv3.Listener {
 		RouteSpecifier: &hcmv3.HttpConnectionManager_RouteConfig{RouteConfig: routeConfig},
 		HttpFilters:    []*hcmv3.HttpFilter{routerHTTPFilter()},
 	}
+	hardenHCM(hcm, fd)
 
 	return &listenerv3.Listener{
 		Name:    httpListenerName,
@@ -1147,12 +1156,14 @@ func buildHTTPListener(port, httpsPort uint32) *listenerv3.Listener {
 // extra entrypoints use "https_listener__<entrypoint>").
 //
 // Its HTTP filter chain is fixed (buildHTTPSFilters), so the listener only
-// changes with operator configuration (ports, certificate, SSO profiles) and
-// the few label-derived settings that only exist at the HTTP connection
-// manager level (securityPlan: XFF trust, compress and basicauth.headerfield
-// variants). ssoProfiles are every valid configured SSO profile, sorted.
-func buildHTTPSListener(listenerName string, port uint32, routeConfigName, certSecretName, acmeSDSClusterName string, plan *securityPlan, ssoProfiles []sso.Profile) *listenerv3.Listener {
-	filters := buildHTTPSFilters(plan, ssoProfiles)
+// changes with operator configuration (ports, certificate, SSO profiles,
+// front-door settings) and the few label-derived settings that only exist at
+// the HTTP connection manager level (securityPlan: XFF trust, compress and
+// basicauth.headerfield variants). ssoProfiles are every valid configured SSO profile, sorted. fd
+// is the operator's front-door hardening (hardenHCM, downstreamTLSParams,
+// the global HSTS policy).
+func buildHTTPSListener(listenerName string, port uint32, routeConfigName, certSecretName, acmeSDSClusterName string, plan *securityPlan, ssoProfiles []sso.Profile, fd frontdoor.Settings) *listenerv3.Listener {
+	filters := buildHTTPSFilters(plan, ssoProfiles, listenerHSTS(fd, ssoProfiles))
 
 	hcm := &hcmv3.HttpConnectionManager{
 		StatPrefix: "https",
@@ -1170,6 +1181,7 @@ func buildHTTPSListener(listenerName string, port uint32, routeConfigName, certS
 		// RFC 9728 challenge on sso hosts' 401s (nil without SSO profiles).
 		LocalReplyConfig: ssoChallengeLocalReplyConfig(ssoProfiles),
 	}
+	hardenHCM(hcm, fd)
 	if plan.xffNumTrustedHops > 0 {
 		// Honor the ipstrategy.depth of the IP allow/deny middleware: trust
 		// that many X-Forwarded-For hops so RemoteIp-based RBAC principals
@@ -1194,6 +1206,7 @@ func buildHTTPSListener(listenerName string, port uint32, routeConfigName, certS
 			// certificate still reaches that host's virtual host.
 			// WebSocket clients negotiate http/1.1 and upgrade there.
 			AlpnProtocols: []string{"h2", "http/1.1"},
+			TlsParams:     downstreamTLSParams(fd),
 			TlsCertificateSdsSecretConfigs: []*tlsv3.SdsSecretConfig{
 				{
 					Name:      certSecretName,
@@ -1226,15 +1239,19 @@ func buildHTTPSListener(listenerName string, port uint32, routeConfigName, certS
 // buildHTTPSFilters returns the fixed HTTPS filter chain. Every optional
 // filter is installed whether or not any route uses it, disabled unless noted;
 // routes enable what their middleware chain needs via typed_per_filter_config
-// (applyRouteMiddlewares, applyRouteSecurity, planSSO).
-func buildHTTPSFilters(plan *securityPlan, ssoProfiles []sso.Profile) []*hcmv3.HttpFilter {
-	// SSO (HSTS, oauth2 per browser profile, then jwt_authn and the
-	// client-id RBAC) runs first: an unauthenticated request is redirected
-	// to the IdP or rejected before any other filter acts on it. These are
-	// installed for every configured profile (operator config, not labels)
-	// and enabled only on routes of opted-in virtual hosts. Without SSO
-	// profiles there are no SSO filters at all.
-	filters := ssoHTTPFilters(ssoProfiles)
+// (applyRouteMiddlewares, applyRouteSecurity, planSSO). hstsValue is the
+// listener's HSTS policy ("" for none, see listenerHSTS).
+func buildHTTPSFilters(plan *securityPlan, ssoProfiles []sso.Profile, hstsValue string) []*hcmv3.HttpFilter {
+	// HSTS comes first so it sees every response on the encode path, the
+	// local replies of every later filter included (hstsHTTPFilters).
+	filters := hstsHTTPFilters(hstsValue)
+	// SSO (oauth2 per browser profile, then jwt_authn and the client-id
+	// RBAC) runs next: an unauthenticated request is redirected to the IdP
+	// or rejected before any other filter acts on it. These are installed
+	// for every configured profile (operator config, not labels) and
+	// enabled only on routes of opted-in virtual hosts. Without SSO profiles
+	// there are no SSO filters at all.
+	filters = append(filters, ssoHTTPFilters(ssoProfiles)...)
 
 	// Cheap local checks next: rate limit, the BasicAuth realm response hook
 	// (before basic_auth so it sees basic_auth's 401 on the encode path),

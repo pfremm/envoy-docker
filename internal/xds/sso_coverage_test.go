@@ -39,23 +39,22 @@ func TestSSOSnapshot_ExactFilterOrderWithSecurityMiddleware(t *testing.T) {
 		t.Fatalf("BuildSnapshotForConfig: %v", err)
 	}
 	got := filterNames(httpsHCM(t, snap))
-	want := append([]string{
-		ssoHSTSFilterName,
+	want := withSSOFilters(
 		oauth2FilterName("alpha"),
 		oauth2FilterName("zeta"),
 		jwtAuthnFilterName,
-	}, fixedHTTPSFilterNames()...)
+	)
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("HTTPS filter order:\n got %v\nwant %v", got, want)
 	}
 
-	// The same chain without SSO is exactly the tail after the SSO prefix.
+	// The same chain without SSO is the chain minus the SSO filters.
 	noSSO, err := BuildSnapshotForConfig("1", model.HTTPConfiguration{Routes: map[string]model.Route{"secured": secured}}, ssoTestConfig(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := filterNames(httpsHCM(t, noSSO)); !reflect.DeepEqual(got, want[4:]) {
-		t.Fatalf("filter order without SSO = %v, want %v", got, want[4:])
+	if got := filterNames(httpsHCM(t, noSSO)); !reflect.DeepEqual(got, fixedHTTPSFilterNames()) {
+		t.Fatalf("filter order without SSO = %v, want %v", got, fixedHTTPSFilterNames())
 	}
 	// BasicAuth is per route: the public router next to the secured ones
 	// does not enable it.
@@ -161,7 +160,7 @@ func TestSSOSnapshot_FiltersOnEveryListenerOverridesOnlyWhereOpted(t *testing.T)
 		t.Fatalf("admin listener missing")
 	}
 	got := filterNames(decodeHCM(t, l))
-	if len(got) < 4 || !reflect.DeepEqual(got[:3], []string{ssoHSTSFilterName, oauth2FilterName("nas"), jwtAuthnFilterName}) || got[len(got)-1] != wellknown.Router {
+	if len(got) < 5 || !reflect.DeepEqual(got[:4], []string{hstsFilterName, hstsRouteFilterName, oauth2FilterName("nas"), jwtAuthnFilterName}) || got[len(got)-1] != wellknown.Router {
 		t.Fatalf("admin listener filters = %v, want SSO prefix and router last", got)
 	}
 	if !reflect.DeepEqual(filterNames(def), got) {
@@ -174,9 +173,10 @@ func TestSSOSnapshot_FiltersOnEveryListenerOverridesOnlyWhereOpted(t *testing.T)
 	}
 }
 
-// TestHSTSWithSSOEnabled: HSTS is on every HTTPS route config exactly once
-// (default and extra entrypoints) and never on the plain-HTTP redirect
-// listener, also when SSO filters are active.
+// TestHSTSWithSSOEnabled: HSTS is added by every HTTPS listener's leading
+// filter (default and extra entrypoints), never through the route configs
+// (which would add it before a router's own policy could) and never on the
+// plain-HTTP redirect listener, also when SSO filters are active.
 func TestHSTSWithSSOEnabled(t *testing.T) {
 	admin := ssoRoute("admin", "nas")
 	admin.Entrypoints = []string{"admin"}
@@ -191,7 +191,7 @@ func TestHSTSWithSSOEnabled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if names := filterNames(httpsHCM(t, snap)); names[0] != ssoHSTSFilterName {
+	if names := filterNames(httpsHCM(t, snap)); names[0] != hstsFilterName || names[2] != oauth2FilterName("nas") {
 		t.Fatalf("SSO not installed on default listener: %v", names)
 	}
 
@@ -201,18 +201,14 @@ func TestHSTSWithSSOEnabled(t *testing.T) {
 		if !ok {
 			t.Fatalf("route config %q missing", name)
 		}
-		var hsts int
-		for _, h := range rc.ResponseHeadersToAdd {
-			if h.GetHeader().GetKey() != "Strict-Transport-Security" {
-				continue
-			}
-			hsts++
-			if h.GetHeader().GetValue() != "max-age=31536000; includeSubDomains" || h.GetAppendAction().String() != "ADD_IF_ABSENT" {
-				t.Errorf("%s HSTS header = %v", name, h)
-			}
+		if len(rc.ResponseHeadersToAdd) != 0 {
+			t.Errorf("%s response_headers_to_add = %v, want none (HSTS comes from the listener filter)", name, rc.ResponseHeadersToAdd)
 		}
-		if hsts != 1 {
-			t.Errorf("%s has %d HSTS headers, want exactly 1 (%v)", name, hsts, rc.ResponseHeadersToAdd)
+	}
+	for _, name := range []string{httpsListenerName, httpsListenerName + "__admin"} {
+		l := snap.GetResources(resourcev3.ListenerType)[name].(*listenerv3.Listener)
+		if got := hstsFilterValue(t, decodeHCM(t, l)); got != "max-age=31536000; includeSubDomains" {
+			t.Errorf("%s HSTS filter value = %q", name, got)
 		}
 	}
 
