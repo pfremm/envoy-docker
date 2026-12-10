@@ -11,6 +11,7 @@ A container is only considered for routing when it opts in:
 | Label | Required | Meaning |
 | --- | --- | --- |
 | `envoy.enable` | yes | Set to `"true"` to include the container. Any other value (or absence) means the container is ignored entirely. |
+| `envoy.docker.ignorehealth` | no | Set to `"true"` to publish this container's endpoints even while its Docker HEALTHCHECK is `starting` or `unhealthy`. See [Docker HEALTHCHECK status](#docker-healthcheck-status). |
 
 Each router is a group of labels sharing the prefix
 `envoy.http.routers.<name>.`, where `<name>` is an arbitrary router
@@ -115,6 +116,10 @@ Durations use Go syntax such as `250ms`, `10s`, or `2m`. Unknown policy
 fields and malformed values invalidate only that named service. A service
 cannot contain both direct servers and weighted children.
 
+These are Envoy's own checks. Independently, a container's Docker
+HEALTHCHECK decides whether it contributes endpoints at all; see
+[Docker HEALTHCHECK status](#docker-healthcheck-status).
+
 #### Sticky cookie
 
 `loadbalancer.sticky.cookie.name` enables ring-hash affinity. Optional fields
@@ -140,6 +145,53 @@ combined. Weighted services cannot define leaf-only protocol, health, outlier,
 or sticky policy, and cannot include a sticky child. Unknown children,
 overflow, and direct or indirect cycles invalidate the referencing weighted
 service and only its routers.
+
+### Docker HEALTHCHECK status
+
+A container whose Docker health status is `starting` or `unhealthy`
+contributes **no endpoints**: not to named HTTP services, not to legacy
+port-only routers (router `.port` without `.service`), and not to
+[TCP named services](#tcp-named-services). Containers without a
+HEALTHCHECK and `healthy` containers are unaffected. This matches
+Traefik's Docker provider, which also skips containers that are not
+healthy.
+
+The status is read from the container list Docker already returns on each
+rescan (the `Status` column, e.g. `Up 3 seconds (health: starting)`); no
+extra inspect call is made per container. Health changes take effect on
+the next rescan, which a `health_status` event triggers (see
+[Docker events and config reload](#docker-events-and-config-reload)).
+
+Only the endpoints are dropped. The container's labels still define its
+routers, services and middlewares, and still take part in replica conflict
+detection exactly as before. When every replica behind a service is
+starting or unhealthy, the router and its cluster are **kept** with an empty
+endpoint set:
+
+- HTTP requests get `503` (`no healthy upstream`) from Envoy;
+- TCP connections are accepted and then closed.
+
+As soon as a replica turns healthy its endpoint is published again. Only
+the endpoint (EDS) resources change when health flips; clusters, routes and
+listeners stay identical, so open connections are not drained.
+
+To publish a container regardless of its health (for example a HEALTHCHECK
+that only gates an unrelated sidecar function), opt out per container:
+
+```yaml
+labels:
+  envoy.enable: "true"
+  envoy.docker.ignorehealth: "true"
+```
+
+The label is container-scoped because health is a container property and
+legacy and TCP routers have no service to attach it to. It accepts the same
+boolean values as other boolean labels (`true`/`false`, `1`/`0`, ...). An
+invalid value logs a warning and is treated as not set: the container's
+endpoints are still filtered by health, and no router is rejected.
+
+Skipped endpoints are logged at debug level with the container name and
+its Docker status.
 
 ### HTTP middleware
 
@@ -606,8 +658,10 @@ loaded at startup, plus the SSO profiles, which are re-read on each build):
   `die`, `stop`, `kill`, `destroy`, `rename`, `update`, `pause`, `unpause`
   and `health_status` (e.g. `health_status: unhealthy`) trigger a rescan.
   They are requested as a server-side filter on the event stream and
-  checked again client-side. Other events, notably the
-  `exec_create`/`exec_start`/`exec_die` events every healthcheck emits, are
+  checked again client-side. `health_status` events are what add or remove
+  a container's endpoints when its HEALTHCHECK result changes (see
+  [Docker HEALTHCHECK status](#docker-healthcheck-status)). Other events,
+  notably the `exec_create`/`exec_start`/`exec_die` events every healthcheck emits, are
   ignored (logged at debug level only);
 - **every `RESYNC_INTERVAL`** (default `30s`), as a fallback for missed
   events.
@@ -1448,6 +1502,13 @@ A service cannot combine direct servers and weighted children in the same
 definition; unknown, invalid, or cyclic services invalidate only the
 routers that reference them.
 
+Replicas whose Docker HEALTHCHECK is `starting` or `unhealthy` contribute no
+endpoints, exactly as for HTTP services (opt out with
+`envoy.docker.ignorehealth: "true"`). A TCP router whose service has no
+healthy replica stays on its listener; Envoy accepts the connection and
+closes it because there is no upstream. See
+[Docker HEALTHCHECK status](#docker-healthcheck-status).
+
 ### TCP precedence and conflicts
 
 Within one entrypoint, TCP routers use the identical three-tier precedence
@@ -1573,6 +1634,7 @@ features documented elsewhere in this file) are supported.
 | `traefik.http.middlewares.<m>.forwardauth.address=...` | `envoy.http.middlewares.<m>.forwardauth.address=...` | Same idea (fail-closed external auth check); field names differ slightly (`trustforwardheader`, `authresponseheaders`, etc.) — see [Security middleware](#security-middleware) for the full set. |
 | `traefik.http.middlewares.<m>.ratelimit.average=10` | `envoy.http.middlewares.<m>.ratelimit.average=10` | Same `average`/`burst`/`period` shape, but this is a **local, per-Envoy-process** token bucket, not Traefik's (also local-by-default) limiter — see the rate-limiting note under [Security middleware](#security-middleware) for the N-replica caveat. There is no global/distributed rate limiter in this milestone. |
 | `traefik.http.services.<s>.loadbalancer.server.port=8080` | `envoy.http.services.<s>.loadbalancer.servers.0.port=8080` | Named services here always use the indexed `servers.<n>.port` form (supporting multiple backends/replicas per service), where Traefik's Docker provider infers one port automatically per container. |
+| *(provider default: skip starting/unhealthy containers)* | *(same default)*; `envoy.docker.ignorehealth=true` opts a container out | Both skip containers whose Docker HEALTHCHECK is `starting` or `unhealthy`. When no healthy server is left, Traefik by default (`allowEmptyServices=false`) drops the router, so requests fall through to other routers or 404; this control plane always keeps the router and answers `503`, like Traefik with `allowEmptyServices=true`. Traefik has no per-container opt-out label. See [Docker HEALTHCHECK status](#docker-healthcheck-status). |
 | `traefik.tcp.routers.<r>.rule=HostSNI(\`db.example.com\`)` | `envoy.tcp.routers.<r>.rule=HostSNI(db.example.com)` | Same idea, no backticks. See [TCP routers](#tcp-routers-raw-tcp-and-tls-passthrough). |
 | `traefik.tcp.routers.<r>.tls.passthrough=true` | `envoy.tcp.routers.<r>.tls.passthrough=true` | Same semantics. |
 
