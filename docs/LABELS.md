@@ -1816,6 +1816,9 @@ plane's log line for it.
 | `envoy_cp_routers_accepted` | gauge | `protocol`: `http`, `tcp` | Routers served by the latest successful build. |
 | `envoy_cp_routers_rejected` | gauge | `source`: `docker`, `static`; `reason`: see below | Routers dropped by the latest successful build. A series exists only for the (source, reason) pairs that build saw, so an absent series means 0. |
 | `envoy_cp_xds_streams` | gauge | `type`: `ads`, `cds`, `eds`, `lds`, `rds`, `srds`, `vhds`, `sds`, `rtds`, `ecds`, `other`, and `delta_`-prefixed variants for incremental xDS | Currently open Envoy xDS streams (Envoy with the example bootstrap opens one `ads` stream). |
+| `envoy_cp_xds_ack_total` | counter | `type`: `cluster`, `endpoint`, `listener`, `route`, `scoped_route`, `virtual_host`, `secret`, `runtime`, `extension_config`, `rate_limit_config`, `other` | Responses Envoy accepted (ACKed). See [Envoy NACK detection](#nacks). |
+| `envoy_cp_xds_nack_total` | counter | `type`: as above | Responses Envoy rejected (NACKed): the config of that type was **not** applied. |
+| `envoy_cp_xds_nacked` | gauge | `type`: as above | Envoy nodes whose latest response of that type was NACKed and not yet superseded by an ACK, i.e. nodes still running an older config. |
 | `envoy_cp_docker_last_successful_scan_timestamp_seconds` | gauge | — | Unix time of the last successful full container list. Alert when it falls far behind `RESYNC_INTERVAL`. |
 | `envoy_cp_docker_events_total` | counter | `action` | Docker events received, by action: `start`, `stop`, `die`, `kill`, `restart`, `pause`, `unpause`, `create`, `destroy`, `rename`, `update`, `health_status`, `attach`, `detach`, `commit`, `copy`, `export`, `oom`, `resize`, `top`, `connect`, `disconnect`, `exec_create`, `exec_start`, `exec_die`, `exec_detach`; the `: <detail>` suffix is dropped (`health_status: unhealthy` counts as `health_status`) and anything else is `other`. |
 
@@ -1848,12 +1851,64 @@ scrape_configs:
       - targets: ["envoy-control-plane:9903"]
 ```
 
-Two example alerts: `increase(envoy_cp_snapshot_build_failures_total[15m]) > 0`
-and `sum(envoy_cp_routers_rejected) > 0` (a label typo is silently skipped
-otherwise, by design: one bad label never wedges everyone else's routes).
+Three example alerts: `increase(envoy_cp_snapshot_build_failures_total[15m]) > 0`,
+`sum(envoy_cp_routers_rejected) > 0` (a label typo is silently skipped
+otherwise, by design: one bad label never wedges everyone else's routes) and
+`sum(envoy_cp_xds_nacked) > 0` (Envoy rejected a pushed snapshot and keeps
+serving the previous one).
 
-xDS ACK/NACK counters (Envoy accepting or rejecting a pushed snapshot) are
-not exported yet; they come in a later release.
+### Envoy NACK detection {#nacks}
+
+"published snapshot" in the control plane's log only means the snapshot was
+handed to the xDS server. Envoy then validates every response and answers it
+with an **ACK** (applied) or a **NACK** (rejected: Envoy keeps running the
+previous config of that resource type). The control plane classifies every
+discovery request Envoy sends, with or without metrics enabled:
+
+- a request carrying an `error_detail` NACKs the response named by its
+  `response_nonce`;
+- a request with a `response_nonce` and no error ACKs that response;
+- a stream's initial request (no nonce) is neither.
+
+The control plane remembers the nonce and version of the last few responses
+sent per stream and type, so a NACK reports the **rejected** version (a
+state-of-the-world NACK's `version_info` is the last *accepted* one). The
+node is the `node.id` from the stream's first request.
+
+**Logs.** Every NACK is logged at `ERROR`:
+
+```
+level=ERROR msg="envoy rejected xds config (NACK)" node=envoy type=type.googleapis.com/envoy.config.listener.v3.Listener rejected_version=6c1f… nonce=12 accepted_version=a83d… error="…Envoy's validation message…"
+```
+
+The xDS server answers a NACK by re-sending the current snapshot, so until
+a fixed snapshot is published Envoy may NACK the same version repeatedly:
+a NACK identical to the previous one for that node and type (same rejected
+version and error) logs at `DEBUG` (it is still counted). The first ACK of
+that node and type after a NACK logs `INFO` `envoy accepted xds config after
+NACK`; other ACKs log only at `DEBUG`. Envoy's
+error message is the place to look for the offending field. A NACK's cause
+is usually config the control plane generated from labels that pass its own
+validation but not Envoy's: fix the label, and the next snapshot (a new
+version) is ACKed.
+
+**Metrics.** `envoy_cp_xds_ack_total`, `envoy_cp_xds_nack_total` and
+`envoy_cp_xds_nacked` (see [the metrics table](#metrics)). The `type` label
+is the short resource type, never the node ID or error text.
+
+**Info page.** With `INFO_ENDPOINT_ENABLED`, the info page has an "Envoy
+config status" table with one row per node and resource type: the node
+(and whether it is connected), the last ACKed version and time, and the last
+NACK (rejected version, nonce, time and Envoy's error message). Rows whose
+latest response was NACKed are highlighted and marked `NACKED`. All values
+are HTML-escaped. The table is read live on every page load.
+
+State survives Envoy reconnects (rows of a disconnected node stay, marked
+disconnected). It is kept for at most 64 nodes (the least recently seen node
+without an open stream is forgotten first) and 32 types per node, and
+error messages are truncated to 2 KiB. Nothing is persisted: a control-plane
+restart starts empty, and Envoy reconnecting re-ACKs (or re-NACKs) the
+current snapshot.
 
 ### Observability limitations {#observability-limitations}
 
