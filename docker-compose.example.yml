@@ -6,9 +6,30 @@
 # CERT_SECRET_NAME covering *.${BASE_DOMAIN}.
 
 services:
+  # Docker API access goes through a filtering proxy that only allows the
+  # read-only calls the control plane makes (GET /_ping, /version,
+  # /containers/json, /events; see docs/LABELS.md "Docker API access").
+  # It is the only container with the socket, and it sits on the internal
+  # docker-api network only - never on proxy, where routed apps live.
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy
+    environment:
+      CONTAINERS: "1"
+      EVENTS: "1"
+      PING: "1"
+      VERSION: "1"
+      POST: "0"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - docker-api
+
   envoy-control-plane:
     build: .
+    depends_on:
+      - docker-socket-proxy
     environment:
+      DOCKER_HOST: tcp://docker-socket-proxy:2375
       BASE_DOMAIN: nas.pfrem.me
       HTTP_PORT: "80"
       HTTPS_PORT: "443"
@@ -40,17 +61,38 @@ services:
       # Optional read-only HTML page showing discovered/configured routes.
       INFO_ENDPOINT_ENABLED: "true"
       INFO_PORT: "9902"
+      # Optional mutual TLS for the xDS gRPC port (docs/LABELS.md "xDS
+      # mTLS"): set all three or none. Envoy must then use
+      # bootstrap-mtls.yaml.tmpl (see the envoy service below).
+      # XDS_TLS_CERT_FILE: /etc/envoy-control-plane/xds/server.crt
+      # XDS_TLS_KEY_FILE: /etc/envoy-control-plane/xds/server.key
+      # XDS_TLS_CLIENT_CA_FILE: /etc/envoy-control-plane/xds/ca.crt
     volumes:
-      # Read-only is enough - the control plane only lists/inspects/watches.
-      - /var/run/docker.sock:/var/run/docker.sock:ro
       - ./config/static-routes.example.yaml:/etc/envoy-control-plane/static-routes.yaml:ro
       - ./config/sso.example.yaml:/etc/envoy-control-plane/sso.yaml:ro
+      # xDS mTLS server certificate, key and client CA (readable by uid
+      # 65532; ./secrets/ is git-ignored).
+      # - ./secrets/xds/control-plane:/etc/envoy-control-plane/xds:ro
     ports:
       - "9902:9902" # info page - http://localhost:9902/, drop if you don't want it exposed
     networks:
       - proxy
-    # Runs as root in the image so it can read /var/run/docker.sock, which
-    # is normally owned by root/the docker group on the host.
+      - docker-api
+    # No Docker socket here, so the control plane runs as the distroless
+    # "nonroot" user with no capabilities and a read-only filesystem.
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    # Alternative without the socket proxy: drop DOCKER_HOST and the
+    # docker-api network, mount the socket directly and either remove
+    # `user:` (the image's default user is root) or keep it and add the
+    # host's docker group id (`stat -c %g /var/run/docker.sock`):
+    #   volumes:
+    #     - /var/run/docker.sock:/var/run/docker.sock:ro
+    #   group_add: ["<docker gid>"]
+    # The socket grants full control of the Docker host even read-only
+    # mounted, which is why the proxy is the default.
 
   envoy:
     image: envoyproxy/envoy:v1.37-latest
@@ -64,6 +106,15 @@ services:
       ACME_SDS_CLUSTER_NAME: acme_sds_cluster
       ENVOY_ADMIN_PORT: "9901"
       ENVOY_NODE_ID: envoy-1
+      # xDS mTLS client side, used by bootstrap-mtls.yaml.tmpl only (the
+      # plaintext template has no such placeholders, so the sed below is
+      # harmless without them). XDS_SERVER_NAME must be a DNS SAN of the
+      # control plane's server certificate.
+      # BOOTSTRAP_TEMPLATE: bootstrap-mtls.yaml.tmpl
+      # XDS_SERVER_NAME: envoy-control-plane
+      # XDS_CLIENT_CERT_FILE: /etc/envoy/xds/client.crt
+      # XDS_CLIENT_KEY_FILE: /etc/envoy/xds/client.key
+      # XDS_CA_FILE: /etc/envoy/xds/ca.crt
     entrypoint:
       - sh
       - -c
@@ -77,10 +128,18 @@ services:
           -e "s|\$${ACME_SDS_CLUSTER_NAME}|$$ACME_SDS_CLUSTER_NAME|g" \
           -e "s|\$${ENVOY_ADMIN_PORT}|$$ENVOY_ADMIN_PORT|g" \
           -e "s|\$${ENVOY_NODE_ID}|$$ENVOY_NODE_ID|g" \
-          /etc/envoy/bootstrap.yaml.tmpl > /etc/envoy/bootstrap.yaml
+          -e "s|\$${XDS_SERVER_NAME}|$${XDS_SERVER_NAME:-}|g" \
+          -e "s|\$${XDS_CLIENT_CERT_FILE}|$${XDS_CLIENT_CERT_FILE:-}|g" \
+          -e "s|\$${XDS_CLIENT_KEY_FILE}|$${XDS_CLIENT_KEY_FILE:-}|g" \
+          -e "s|\$${XDS_CA_FILE}|$${XDS_CA_FILE:-}|g" \
+          "/etc/envoy/$${BOOTSTRAP_TEMPLATE:-bootstrap.yaml.tmpl}" > /etc/envoy/bootstrap.yaml
         exec envoy -c /etc/envoy/bootstrap.yaml
     volumes:
       - ./envoy/bootstrap.yaml.tmpl:/etc/envoy/bootstrap.yaml.tmpl:ro
+      - ./envoy/bootstrap-mtls.yaml.tmpl:/etc/envoy/bootstrap-mtls.yaml.tmpl:ro
+      # xDS mTLS client certificate, key and the CA that signed the control
+      # plane's server certificate.
+      # - ./secrets/xds/envoy:/etc/envoy/xds:ro
       # File-based SDS secrets referenced by the SSO profiles' sds_path
       # (sso-nas-hmac.yaml plus sso-nas-client.yaml for a confidential
       # client or sso-nas-token.yaml for a public one; format in
@@ -92,7 +151,9 @@ services:
     ports:
       - "80:80"
       - "443:443"
-      - "9901:9901" # admin interface - drop this in production
+      # The admin interface (ENVOY_ADMIN_PORT) binds to 127.0.0.1 inside the
+      # container and is deliberately not published; a port mapping could
+      # not reach it anyway. Use `docker compose exec envoy ...` instead.
       # TCP entrypoints declared above (TCP_ENTRYPOINTS) bind on the Envoy
       # container; expose the ones you want reachable from the host.
       - "8443:8443" # websecure TCP entrypoint (TLS passthrough demo below)
@@ -196,3 +257,6 @@ services:
 networks:
   proxy:
     name: proxy
+  # Control plane <-> socket proxy only; internal: no route off the host.
+  docker-api:
+    internal: true

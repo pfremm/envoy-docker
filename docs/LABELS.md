@@ -1069,6 +1069,179 @@ response, including the local replies of oauth2, RBAC (`ipallowlist`),
 `ext_authz` (`forwardauth`), `basicauth` and requests that match no route.
 The plain-HTTP redirect listener never sends HSTS.
 
+## Deployment lockdown
+
+Three operator-side surfaces sit next to the routed traffic: the xDS gRPC
+port Envoy fetches its configuration from, Envoy's admin interface, and the
+control plane's access to the Docker API. `docker-compose.example.yml`
+locks the last two down by default and carries commented-out wiring for
+the first.
+
+### xDS mTLS
+
+By default the xDS port (`XDS_PORT`, 18000) is plaintext and
+unauthenticated: anything on the `proxy` network can connect and read the
+whole configuration (routes, upstream addresses, SSO profile wiring). The
+startup log says so (`xds transport mode=plaintext`, warn level). Keep the
+port on a trusted network, or turn on mutual TLS, so that only an Envoy
+holding a client certificate from your CA is served:
+
+| Variable (control plane) | Meaning |
+| --- | --- |
+| `XDS_TLS_CERT_FILE` | PEM server certificate (chain) presented to Envoy |
+| `XDS_TLS_KEY_FILE` | PEM private key of that certificate |
+| `XDS_TLS_CLIENT_CA_FILE` | PEM bundle (at least one certificate) client certificates must chain to |
+
+Set all three for mTLS (`xds transport mode=mtls` in the log), or none for
+plaintext. Any other combination is a startup error naming the missing
+variables: there is deliberately no server-TLS-only mode, since the point
+is authenticating Envoy. The server requires TLS 1.2 or later, ALPN `h2`
+and a client certificate that verifies against the CA bundle (and is valid
+for client authentication); plaintext clients and clients without, or with
+a foreign, certificate are rejected during the handshake.
+
+Envoy needs the matching bootstrap. `envoy/bootstrap.yaml.tmpl` stays the
+plaintext template; `envoy/bootstrap-mtls.yaml.tmpl` is identical except
+for a TLS `transport_socket` on `xds_cluster` (a test fails if the two
+drift apart). It adds four placeholders, named for the Envoy side:
+
+| Placeholder (Envoy) | Meaning |
+| --- | --- |
+| `${XDS_SERVER_NAME}` | SNI sent to the control plane, and the DNS SAN its server certificate must carry (exact match), e.g. `envoy-control-plane` |
+| `${XDS_CLIENT_CERT_FILE}` | Envoy's PEM client certificate |
+| `${XDS_CLIENT_KEY_FILE}` | Envoy's PEM client key |
+| `${XDS_CA_FILE}` | PEM CA bundle the control plane's server certificate must chain to |
+
+The example compose entrypoint substitutes these four too (harmless for the
+plaintext template, which has none of them) and picks the template from
+`BOOTSTRAP_TEMPLATE`; uncomment the `XDS_*` lines and mounts on both
+services to switch.
+
+Creating a dedicated CA, a server certificate for the `envoy-control-plane`
+service name and a client certificate for Envoy:
+
+```sh
+mkdir -p secrets/xds/control-plane secrets/xds/envoy && cd secrets/xds
+
+# CA (keep ca.key offline; only ca.crt is distributed)
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -keyout ca.key -out ca.crt -days 3650 -subj "/CN=envoy-docker xDS CA"
+
+# Control-plane server certificate, SAN DNS:envoy-control-plane
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -keyout control-plane/server.key -out server.csr -subj "/CN=envoy-control-plane"
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -days 825 -out control-plane/server.crt \
+  -extfile <(printf "subjectAltName=DNS:envoy-control-plane\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature")
+
+# Envoy client certificate
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -keyout envoy/client.key -out client.csr -subj "/CN=envoy-1"
+openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -days 825 -out envoy/client.crt \
+  -extfile <(printf "extendedKeyUsage=clientAuth\nkeyUsage=digitalSignature")
+
+cp ca.crt control-plane/ca.crt   # XDS_TLS_CLIENT_CA_FILE
+cp ca.crt envoy/ca.crt           # XDS_CA_FILE
+rm server.csr client.csr
+# The control plane runs as uid 65532 in the example: make its files readable.
+chown -R 65532:65532 control-plane && chmod 0400 control-plane/* envoy/client.key
+```
+
+(`<(...)` needs bash; with another shell write the extension lines to a
+file.) The two sides may use separate CAs: `XDS_TLS_CLIENT_CA_FILE` holds
+the CA that signs Envoy's certificate and `XDS_CA_FILE` the CA that signs
+the control plane's.
+
+**Any certificate the client CA has issued is accepted**: the control plane
+does not check the client's subject or SAN. Use a CA dedicated to xDS, not
+a corporate or public CA that also signs unrelated certificates.
+
+Rotation: the control plane checks the three files' modification time and
+size on every new TLS handshake and re-reads them when one changed, so a
+new server certificate or CA bundle applies to new connections without a
+restart (an established Envoy stream keeps its session; restart Envoy or
+wait for it to reconnect). Replace the certificate and key together. If the
+new files do not load (unparsable PEM, certificate and key that do not
+match, a CA file without certificates, a file missing mid-rename), the last
+good certificate and CA stay in service and the error is logged once per
+change of the files; fixing the files takes effect on the next handshake.
+When rotating the client CA, put old and new CA into the bundle until every
+Envoy has a new client certificate. Envoy reads its own client certificate
+and CA files from the static bootstrap at startup: restart Envoy to rotate
+them.
+
+Failure modes:
+
+- partial `XDS_TLS_*` configuration, or unreadable/invalid files at
+  startup: the control plane exits with an error;
+- Envoy on the plaintext template against an mTLS control plane (or vice
+  versa), Envoy without a client certificate, with one from another CA or
+  an expired one: the handshake fails, Envoy logs `gRPC config stream to
+  xds_cluster closed` and keeps retrying. A freshly started Envoy then has
+  no listeners at all; a running one keeps serving its last configuration;
+- `${XDS_SERVER_NAME}` not a DNS SAN of the server certificate, or the
+  server certificate not chaining to `${XDS_CA_FILE}`: Envoy rejects the
+  server, with the same symptoms;
+- a missing or invalid file referenced by the mTLS template: Envoy refuses
+  to start (`envoy --mode validate` catches it).
+
+### Envoy admin
+
+Envoy's admin interface can dump the full configuration, change log levels,
+drain listeners and shut Envoy down, so both bootstrap templates bind it to
+`127.0.0.1:${ENVOY_ADMIN_PORT}` (hard-coded, so existing `sed` entrypoints
+keep working), and the example compose no longer publishes `9901`. A Docker
+port mapping cannot reach a loopback-bound port anyway; reach the admin
+interface from inside the container:
+
+```sh
+docker compose exec envoy curl -s localhost:9901/ready
+docker compose exec envoy curl -s localhost:9901/stats/prometheus
+docker exec <envoy-container> curl -s localhost:9901/config_dump
+```
+
+(If your Envoy image has no `curl`, borrow its network namespace instead:
+`docker run --rm --network container:<envoy-container> curlimages/curl -s
+localhost:9901/ready`.) To scrape `/stats/prometheus` from another container,
+either run the scraper as a sidecar sharing Envoy's network namespace
+(`network_mode: service:envoy`), or change `address: 127.0.0.1` to
+`0.0.0.0` in the template consciously, put the scraper on a network only it
+and Envoy share, and never publish the admin port on the host.
+
+### Docker API access
+
+The control plane makes only these Docker API calls, all read-only (see
+`internal/dockerwatch`): `GET /_ping` (API version negotiation; the client
+may send `HEAD` first), `GET /containers/json` (discovery, resync) and
+`GET /events` (the lifecycle event stream). Nothing inspects, creates or
+modifies containers. `GET /version` is allowed in the example for
+negotiation compatibility but not called today.
+
+Mounting `/var/run/docker.sock`, even `:ro`, grants full control of the
+Docker host (the socket's permissions do not restrict API calls), and
+requires root or the docker group. The example compose therefore puts a
+filtering proxy in between:
+
+- `docker-socket-proxy` (`tecnativa/docker-socket-proxy`) with
+  `CONTAINERS=1`, `EVENTS=1`, `PING=1`, `VERSION=1`, `POST=0` is the only
+  container mounting the socket. It joins only the `docker-api` network,
+  declared `internal: true`, never `proxy`, so routed applications cannot
+  reach it;
+- the control plane joins `proxy` and `docker-api`, points at the proxy
+  with `DOCKER_HOST: tcp://docker-socket-proxy:2375`, and has no socket
+  mount, so it runs as the distroless `nonroot` user (`user:
+  "65532:65532"`) with `read_only: true`, `cap_drop: [ALL]` and
+  `security_opt: [no-new-privileges:true]`.
+
+The Docker client is built with `client.FromEnv` plus API version
+negotiation, so besides `DOCKER_HOST` it honors `DOCKER_TLS_VERIFY` and
+`DOCKER_CERT_PATH` (for a TLS-protected Docker endpoint) and
+`DOCKER_API_VERSION`. The image's default user stays root so deployments
+mounting the socket directly keep working; to do that without root, keep
+`user: "65532:65532"` and add the host's docker group with `group_add:
+["<gid of /var/run/docker.sock>"]` (commented out in the example).
+
 ## SSO (OAuth2 + JWT)
 
 Routers can opt in to single sign-on with
