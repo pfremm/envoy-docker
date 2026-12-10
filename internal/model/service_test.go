@@ -55,3 +55,21 @@ func TestHTTPServiceValidation(t *testing.T) {
 		t.Fatal("expected grpc + sticky to be rejected")
 	}
 }
+
+func TestHTTPServiceValidationZeroEndpoints(t *testing.T) {
+	if err := (HTTPService{Name: "api"}).Validate(); err == nil {
+		t.Fatal("expected a service with no servers or weighted targets to be rejected")
+	}
+	emptied := HTTPService{Name: "api", HasServers: true}
+	if err := emptied.Validate(); err != nil {
+		t.Fatalf("port-backed service whose endpoints were all health-filtered: %v", err)
+	}
+	cfg := HTTPConfiguration{Services: map[string]HTTPService{"api": emptied}}
+	if got, err := cfg.ResolveService("api"); err != nil || len(got) != 1 || got[0].Name != "api" {
+		t.Fatalf("ResolveService() = %+v, %v", got, err)
+	}
+	mixed := HTTPService{Name: "api", HasServers: true, Weighted: []WeightedService{{Name: "b", Weight: 1}}}
+	if err := mixed.Validate(); err == nil {
+		t.Fatal("expected servers + weighted to be rejected even with zero endpoints")
+	}
+}

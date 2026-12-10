@@ -258,6 +258,10 @@ func discover(containers []container.Summary, defaultNetwork string, logger *slo
 	type parsedContainer struct {
 		c       container.Summary
 		routers map[string]parsedRouter
+		// unhealthy is set when the container's Docker health status
+		// excludes its endpoints (see healthExcluded).
+		unhealthy bool
+		health    container.HealthStatus
 	}
 	parsed := make([]parsedContainer, 0, len(containers))
 	services := map[string]model.HTTPService{}
@@ -308,13 +312,14 @@ func discover(containers []container.Summary, defaultNetwork string, logger *slo
 			invalidServices[sn] = e
 			logger.Warn("skipping service: invalid envoy labels", "container", name, "service", sn, "error", e)
 		}
-		parsed = append(parsed, parsedContainer{c, routers})
+		unhealthy, health := healthExcluded(c, logger, true)
+		parsed = append(parsed, parsedContainer{c, routers, unhealthy, health})
 		for sn, d := range drafts {
 			protocol := d.protocol
 			if len(d.ports) > 0 && protocol == "" {
 				protocol = model.ProtocolHTTP1
 			}
-			s := model.HTTPService{Name: sn, Protocol: protocol, HealthCheck: d.health, Outlier: d.outlier, Sticky: d.sticky, Origin: name}
+			s := model.HTTPService{Name: sn, Protocol: protocol, HealthCheck: d.health, Outlier: d.outlier, Sticky: d.sticky, Origin: name, HasServers: len(d.ports) > 0}
 			idxs := make([]int, 0, len(d.weighted))
 			for i := range d.weighted {
 				idxs = append(idxs, i)
@@ -340,8 +345,9 @@ func discover(containers []container.Summary, defaultNetwork string, logger *slo
 					}
 				}
 				s.DiscoveryNetwork = network
-				addr, e := containerIP(c, network)
-				if e != nil {
+				if unhealthy {
+					logger.Debug("omitting service endpoints: container is not healthy", "container", name, "service", sn, "health", health, "status", c.Status)
+				} else if addr, e := containerIP(c, network); e != nil {
 					invalidServices[sn] = fmt.Errorf("service %q cannot resolve endpoint on network %q: %w", sn, network, e)
 				} else {
 					pidx := make([]int, 0, len(d.ports))
@@ -397,6 +403,11 @@ func discover(containers []container.Summary, defaultNetwork string, logger *slo
 	// and legacy cluster name; the others get a derived key and their own
 	// ClusterKey).
 	bySubdomain := map[string][]model.Route{}
+	// legacyPorts records the port of each accepted legacy (service-less)
+	// router, keyed by derivedRouteKey. routesCompatible compares legacy
+	// ports through the routes' endpoints, which are empty for a container
+	// excluded by its health, so replica conflicts are also checked here.
+	legacyPorts := map[string]uint32{}
 	for sn, s := range services {
 		if err := s.Validate(); err != nil {
 			invalidServices[sn] = err
@@ -463,12 +474,18 @@ func discover(containers []container.Summary, defaultNetwork string, logger *slo
 				route.AccessLog = &v
 			}
 			if r.service == "" {
-				addr, e := containerIP(pc.c, effectiveNetwork)
-				if e != nil {
-					logger.Warn("skipping router: could not resolve container IP", "container", name, "router", rn, "network", effectiveNetwork, "error", e)
-					continue
+				if pc.unhealthy {
+					// Keep the route with no endpoints from this
+					// container: Envoy answers 503 until it is healthy.
+					logger.Debug("omitting router endpoint: container is not healthy", "container", name, "router", rn, "health", pc.health, "status", pc.c.Status)
+				} else {
+					addr, e := containerIP(pc.c, effectiveNetwork)
+					if e != nil {
+						logger.Warn("skipping router: could not resolve container IP", "container", name, "router", rn, "network", effectiveNetwork, "error", e)
+						continue
+					}
+					route.Endpoints = []model.Endpoint{{Address: addr, Port: r.port}}
 				}
-				route.Endpoints = []model.Endpoint{{Address: addr, Port: r.port}}
 			}
 			if claimed, dup := routerSubdomain[rn]; dup && claimed != r.subdomain {
 				logger.Warn("skipping router: duplicate router name across containers",
@@ -488,9 +505,14 @@ func discover(containers []container.Summary, defaultNetwork string, logger *slo
 					break
 				}
 			}
+			portKey := derivedRouteKey(r.subdomain, rn)
 			if replica >= 0 {
 				old := existing[replica]
-				if !routesCompatible(old, route) {
+				compatible := routesCompatible(old, route)
+				if r.service == "" && legacyPorts[portKey] != r.port {
+					compatible = false
+				}
+				if !compatible {
 					// Same router name, same subdomain, incompatible
 					// definition: the two containers disagree about what
 					// this one router is. There is no second router to
@@ -499,6 +521,7 @@ func discover(containers []container.Summary, defaultNetwork string, logger *slo
 					if model.Precedence(route, old) {
 						logger.Warn("replacing lower-precedence router conflict", "subdomain", r.subdomain, "router", rn, "kept", route.Origin, "skipped", old.Origin)
 						existing[replica] = route
+						legacyPorts[portKey] = r.port
 					} else {
 						logger.Warn("skipping lower-precedence router conflict", "subdomain", r.subdomain, "router", rn, "kept", old.Origin, "skipped", route.Origin)
 					}
@@ -510,6 +533,7 @@ func discover(containers []container.Summary, defaultNetwork string, logger *slo
 				continue
 			}
 			routerSubdomain[rn] = r.subdomain
+			legacyPorts[portKey] = r.port
 			bySubdomain[r.subdomain] = append(existing, route)
 		}
 	}

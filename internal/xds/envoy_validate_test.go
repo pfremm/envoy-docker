@@ -275,6 +275,62 @@ func TestEnvoyValidatesForwardAuthHeaders(t *testing.T) {
 	runEnvoyValidate(t, envoyBin, dir, snap)
 }
 
+// TestEnvoyValidatesZeroEndpointClusters renders a named HTTP service, a
+// legacy router and a TCP service whose endpoints were all removed because
+// their containers are starting/unhealthy (empty ClusterLoadAssignments with
+// the routes and TCP listener kept) and runs `envoy --mode validate` on it.
+// Same environment as TestEnvoyValidatesHTTPSStaticRoutes.
+func TestEnvoyValidatesZeroEndpointClusters(t *testing.T) {
+	envoyBin := os.Getenv("ENVOY_BIN")
+	if envoyBin == "" {
+		t.Skip("ENVOY_BIN not set")
+	}
+	dir := os.Getenv("ENVOY_VALIDATE_DIR")
+	if dir == "" {
+		dir = t.TempDir()
+	} else if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	httpsPort := envPort(t, "ENVOY_VALIDATE_HTTPS_PORT", 18443)
+	httpPort := envPort(t, "ENVOY_VALIDATE_HTTP_PORT", 18080)
+
+	httpCfg := model.HTTPConfiguration{
+		Routes: map[string]model.Route{
+			"app":    {Subdomain: "app", RouterName: "web", ServiceName: "api", Source: model.SourceDocker},
+			"legacy": {Subdomain: "legacy", RouterName: "legacy", Source: model.SourceDocker},
+		},
+		Services: map[string]model.HTTPService{
+			"api": {Name: "api", Protocol: model.ProtocolHTTP1, HasServers: true},
+		},
+	}
+	tcpCfg := model.TCPConfiguration{
+		Routers: map[string]model.TCPRouter{
+			"db": {Name: "db", Rule: model.Rule{Node: model.AtomNode(model.NewSNI("*"))}, RuleExpr: "HostSNI(*)", ServiceName: "db", Entrypoints: []string{"raw"}},
+		},
+		Services: map[string]model.TCPService{"db": {Name: "db", HasServers: true}},
+	}
+	snap, err := xds.BuildSnapshotForConfigWithTCP("1", httpCfg, tcpCfg, xds.Config{
+		BaseDomain: "example.com", HTTPPort: httpPort, HTTPSPort: httpsPort,
+		CertSecretName: "cert", ACMESDSClusterName: "acme",
+		TCPEntrypoints: map[string]uint32{"raw": envPort(t, "ENVOY_VALIDATE_TCP_PORT", 18444)}, DefaultTCPEntrypoint: "raw",
+	})
+	if err != nil {
+		t.Fatalf("BuildSnapshotForConfigWithTCP: %v", err)
+	}
+	for _, name := range []string{model.NamedServiceClusterName("api"), "legacy", model.NamedTCPServiceClusterName("db")} {
+		cla, ok := snap.GetResources(resourcev3.EndpointType)[name].(*endpointv3.ClusterLoadAssignment)
+		if !ok {
+			t.Fatalf("missing CLA %q", name)
+		}
+		for _, loc := range cla.Endpoints {
+			if len(loc.LbEndpoints) != 0 {
+				t.Fatalf("CLA %q has endpoints: %+v", name, cla.Endpoints)
+			}
+		}
+	}
+	runEnvoyValidate(t, envoyBin, dir, snap)
+}
+
 // runEnvoyValidate writes snap as a static bootstrap (bootstrap.json in dir,
 // listener certificate from dir/tls.crt+tls.key, generated if absent) and
 // runs `envoy --mode validate` on it.
@@ -335,6 +391,9 @@ func staticBootstrap(t *testing.T, snap cachev3.ResourceSnapshot, certSDS string
 		l := proto.Clone(res).(*listenerv3.Listener)
 		for _, fc := range l.FilterChains {
 			for _, f := range fc.Filters {
+				if !f.GetTypedConfig().MessageIs(&hcmv3.HttpConnectionManager{}) {
+					continue // e.g. a TCP router's tcp_proxy
+				}
 				hcm := &hcmv3.HttpConnectionManager{}
 				mustUnmarshal(t, f.GetTypedConfig(), hcm)
 				if rds := hcm.GetRds(); rds != nil {
