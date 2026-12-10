@@ -166,7 +166,10 @@ services:
       - "443:443"
       # The admin interface (ENVOY_ADMIN_PORT) binds to 127.0.0.1 inside the
       # container and is deliberately not published; a port mapping could
-      # not reach it anyway. Use `docker compose exec envoy ...` instead.
+      # not reach it anyway. The stock image has no curl; use
+      #   docker run --rm --network container:$(docker compose ps -q envoy) \
+      #     curlimages/curl -s localhost:9901/ready
+      # (see docs/LABELS.md "Envoy admin").
       # TCP entrypoints declared above (TCP_ENTRYPOINTS) bind on the Envoy
       # container; expose the ones you want reachable from the host.
       - "8443:8443" # websecure TCP entrypoint (TLS passthrough demo below)
