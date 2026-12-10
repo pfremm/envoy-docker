@@ -17,7 +17,7 @@ Traefik-style, with no Envoy config to write.
 
 ## What it is
 
-`envoy-control-plane` watches the Docker socket for containers labelled
+`envoy-control-plane` watches the Docker API for containers labelled
 `envoy.enable: "true"`, merges in an optional static routes file for
 non-Docker backends, and serves the result to Envoy over ADS (aggregated
 gRPC xDS: LDS, RDS, CDS and EDS). Envoy gets an HTTPS listener routing
@@ -34,7 +34,7 @@ references the SDS cluster `ACME_SDS_CLUSTER_NAME` and the secret
 
 ```mermaid
 flowchart LR
-    sock[/"Docker socket<br/>(container labels)"/]
+    sock[/"Docker API via socket proxy<br/>(container labels)"/]
     static[/"static routes YAML<br/>(STATIC_CONFIG_PATH)"/]
     ssocfg[/"sso.yaml<br/>(SSO_CONFIG_PATH)"/]
     cp["envoy-control-plane<br/>ADS gRPC :18000<br/>info page :9902"]
@@ -67,6 +67,11 @@ covered compared to Traefik is in
   [sticky cookies](docs/LABELS.md#sticky-cookie), and
   [active health checks, outlier detection and upstream protocol](docs/LABELS.md#active-health-checks-passive-outliers-and-protocol)
   (`http2`, `grpc`, `https`).
+- [Health-aware endpoints](docs/LABELS.md#docker-healthcheck-status): a
+  container whose Docker HEALTHCHECK is `starting` or `unhealthy`
+  contributes no endpoints; its routers stay, so a service with no healthy
+  replica answers `503` (TCP: connection closed) until one turns healthy.
+  `envoy.docker.ignorehealth: "true"` opts a container out.
 - [Middlewares](docs/LABELS.md#http-middleware): redirects, path rewrites,
   headers, CORS, basic auth, forward auth, IP allow/deny lists, rate limits,
   compression, retries, circuit breakers, buffering, error pages, gRPC-Web.
@@ -90,7 +95,19 @@ covered compared to Traefik is in
   [apex domain via `subdomain: "@"`](docs/LABELS.md#apex-base_domain), and
   [SSO](docs/LABELS.md#static-routes-with-sso).
 - [Observability hooks](docs/LABELS.md#observability-hooks): per-router
-  trace sampling, span names and access-log metadata.
+  trace sampling and span names, and
+  [access logging](docs/LABELS.md#access-logging) to stdout, stderr or a
+  file, as text or JSON. `ACCESS_LOG_MODE` decides what is logged (`opt-in`
+  by default: only routers labelled `.accesslog: "true"`; `all`; `off`), and
+  a router's `.accesslog` label opts it in or out. The format is fixed and
+  never contains the query string or `Authorization`/`Cookie`/`Set-Cookie`
+  values.
+- [Front-door hardening](docs/LABELS.md#front-door-hardening) of every
+  generated listener: path normalization (including escaped slashes),
+  request header limits and timeout, a TLS 1.2+ policy with Mozilla
+  "intermediate" ciphers, and a global HSTS policy, all operator settings.
+- [Optional xDS mTLS](docs/LABELS.md#xds-mtls) between Envoy and the
+  control plane.
 - An optional read-only info page listing the current routing table
   (`INFO_ENDPOINT_ENABLED`, see [Configuration reference](#configuration-reference)).
 
@@ -146,6 +163,40 @@ docker volume rm envoy-proxy_acme-data
 docker compose up -d
 ```
 
+### Envoy admin interface
+
+Envoy's admin interface (`ENVOY_ADMIN_PORT`, 9901) binds to `127.0.0.1`
+inside the Envoy container and is not published on the host, so
+`curl localhost:9901` on the host does not reach it (see
+[Security notes](#security-notes)). The stock `envoyproxy/envoy` image has
+no `curl` or `wget` either, so `docker compose exec envoy curl ...` does
+not work with it. Instead, run a throwaway curl container in Envoy's
+network namespace, from the directory holding the compose file (`deploy/`):
+
+```sh
+docker run --rm --network container:$(docker compose ps -q envoy) curlimages/curl -s localhost:9901/ready
+```
+
+For an Envoy container not managed by this compose project, use
+`--network container:<envoy-container>`. The examples in this README use a
+small shell helper for the same command:
+
+```sh
+admin() { docker run --rm --network "container:$(docker compose ps -q envoy)" curlimages/curl -s "localhost:9901$1"; }
+
+admin /ready
+admin '/stats?filter=update_rejected'
+```
+
+Without pulling an extra image, the image's `bash` can send a raw request
+over `/dev/tcp`. The output includes the response headers and chunked
+encoding, so this is best for quick checks. Use HTTP/1.1: Envoy answers
+HTTP/1.0 requests with `426 Upgrade Required`.
+
+```sh
+docker compose exec envoy bash -c 'exec 3<>/dev/tcp/127.0.0.1/9901; printf "GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3; cat <&3'
+```
+
 ### Verify
 
 ```sh
@@ -155,11 +206,12 @@ docker compose logs envoy-control-plane | grep 'published snapshot'
 # Info page: settings and routing table (loopback only)
 curl http://localhost:9902/
 
-# Envoy admin (loopback only): clusters, listeners and the certificate
-curl -s 'localhost:9901/config_dump?resource=dynamic_active_clusters'
-curl -s localhost:9901/clusters | grep '^whoami::'
-curl -s localhost:9901/listeners
-curl -s localhost:9901/certs
+# Envoy admin, with the admin() helper above: clusters, listeners and the
+# certificate
+admin '/config_dump?resource=dynamic_active_clusters'
+admin /clusters | grep '^whoami::'
+admin /listeners
+admin /certs
 
 # envoy-acme: certificate issuance progress
 docker compose logs envoy-acme
@@ -212,21 +264,25 @@ Files in `deploy/`:
 
 | File | Purpose |
 | --- | --- |
-| `docker-compose.yml` | `envoy-control-plane` (`ghcr.io/pfremm/envoy-docker:${ENVOY_DOCKER_TAG}`), `envoy` (`envoyproxy/envoy:v1.37-latest`, bootstrap rendered from `../envoy/bootstrap.yaml.tmpl` at start), `envoy-acme` (`ghcr.io/pfremm/envoy-acme:latest`), and a `traefik/whoami` demo at `whoami.<BASE_DOMAIN>`. |
+| `docker-compose.yml` | `docker-socket-proxy` (`tecnativa/docker-socket-proxy`, the only container with the Docker socket), `envoy-control-plane` (`ghcr.io/pfremm/envoy-docker:${ENVOY_DOCKER_TAG}`, non-root, reaches Docker through the proxy), `envoy` (`envoyproxy/envoy:v1.37-latest`, bootstrap rendered at start from `../envoy/bootstrap.yaml.tmpl`, or `../envoy/bootstrap-mtls.yaml.tmpl` when `BOOTSTRAP_TEMPLATE` selects it), `envoy-acme` (`ghcr.io/pfremm/envoy-acme:latest`), and a `traefik/whoami` demo at `whoami.<BASE_DOMAIN>`. Commented-out lines turn on [xDS mTLS](docs/LABELS.md#xds-mtls). |
 | `.env.example` | `BASE_DOMAIN`, `CERT_SECRET_NAME`, `ENVOY_DOCKER_TAG`, `ACME_CA_DIR`, `ENVOY_NODE_ID`. Copy to `.env`. |
 | `envoy-acme/sites.example.yaml` | envoy-acme certificate config. Copy to `envoy-acme/sites.yaml`. |
 | `config/static-routes.yaml` | Static routes (`STATIC_CONFIG_PATH`), empty by default. Read once at startup: restart `envoy-control-plane` after editing. |
-| `.gitignore` | Keeps `.env`, `envoy-acme/sites.yaml` and `secrets/` out of git. |
+| `.gitignore` | Keeps `.env`, `envoy-acme/sites.yaml` and `secrets/` (SSO secret files, xDS certificates) out of git. |
 
-The stack uses two networks:
+The stack uses three networks:
 
 - `proxy`: Envoy and the backends it routes to. Your services join this one.
-- `envoy-control`: Envoy, the control plane and envoy-acme. The xDS and SDS
-  ports have no authentication, so backends are kept off this network.
+- `envoy-control`: Envoy, the control plane and envoy-acme. The SDS port,
+  and the xDS port unless [xDS mTLS](docs/LABELS.md#xds-mtls) is on, have no
+  authentication, so backends are kept off this network.
+- `docker-api`: the control plane and `docker-socket-proxy` only, declared
+  `internal: true`.
 
-Ports published on the host: 80 and 443 (Envoy), `127.0.0.1:9901` (Envoy
-admin) and `127.0.0.1:9902` (info page). xDS (18000) and SDS (19000) are not
-published.
+Ports published on the host: 80 and 443 (Envoy) and `127.0.0.1:9902` (info
+page). Envoy admin (9901) binds to loopback inside the Envoy container and
+is not published (see [Envoy admin interface](#envoy-admin-interface)). xDS
+(18000), SDS (19000) and the socket proxy (2375) are not published.
 
 The image tag defaults to `latest`. For a reproducible deployment, set
 `ENVOY_DOCKER_TAG=sha-<short commit>`; both tags are published by
@@ -417,8 +473,9 @@ All configuration is read from environment variables at startup
 | `ACME_SDS_CLUSTER_NAME` | `acme_sds_cluster` | Name of the Envoy bootstrap cluster that reaches envoy-acme. Must match the Envoy container's `ACME_SDS_CLUSTER_NAME`. |
 | `STATIC_CONFIG_PATH` | *(empty: none)* | Path of the static routes YAML file. Read once at startup. File-level errors (bad YAML, missing fields, duplicate subdomains) stop the control plane; an invalid `protocol`/`tls`/`sso` only rejects that router. |
 | `SSO_CONFIG_PATH` | *(empty: SSO off)* | Path of the SSO profiles YAML file. Re-read on every snapshot build. While unset, routers with an `sso` label are skipped. |
-| `DOCKER_HOST` | *(Docker client default)* | Docker API endpoint, e.g. `tcp://docker-socket-proxy:2375`. |
+| `DOCKER_HOST` | *(Docker client default)* | Docker API endpoint, e.g. `tcp://docker-socket-proxy:2375` (the deploy stack's value). The Docker client also honors `DOCKER_TLS_VERIFY`, `DOCKER_CERT_PATH` and `DOCKER_API_VERSION`. |
 | `RESYNC_INTERVAL` | `30s` | Full Docker resync interval, in addition to reacting to Docker events. Go duration syntax (`30s`, `2m`). |
+| `DOCKER_EVENT_DEBOUNCE` | `300ms` | Trailing debounce of relevant container events: a burst triggers one rescan, at most 10x this value after its first event. `0` rescans on every event; negative is an error. Go duration syntax. |
 | `INFO_ENDPOINT_ENABLED` | `false` | Serve the read-only info page. Go boolean syntax (`true`, `false`, `1`, `0`, ...). |
 | `INFO_PORT` | `9902` | Port of the info page. |
 | `TCP_ENTRYPOINTS` | *(empty)* | TCP listeners as `name=port,name2=port2`. Labels can only select these names. |
@@ -427,14 +484,43 @@ All configuration is read from environment variables at startup
 | `HTTP_DEFAULT_ENTRYPOINTS` | *(empty)* | Comma list of entrypoints for HTTP routers without an `entrypoints` label. Each name must be in `HTTP_ENTRYPOINTS` or be `default` (the `HTTP_PORT`/`HTTPS_PORT` pair). Empty means `default`. |
 | `HTTP_DEFAULT_ENTRYPOINT` | *(empty)* | Single-entrypoint form of `HTTP_DEFAULT_ENTRYPOINTS`, kept for compatibility. Ignored when `HTTP_DEFAULT_ENTRYPOINTS` is set. |
 | `COMPRESSION_BROTLI_ENABLED` | `true` | Install the brotli compressor next to gzip when a router uses the `compress` middleware. Set `false` for an Envoy build without the brotli extension. |
+| `ACCESS_LOG_MODE` | `opt-in` | `opt-in`: log only routers labelled `.accesslog: "true"`. `all`: log everything except routers labelled `.accesslog: "false"`, including requests that match no route. `off`: no access log. Case-insensitive. |
+| `ACCESS_LOG_PATH` | `stdout` | `stdout`, `stderr` (or `/dev/stdout`, `/dev/stderr`), or an absolute file path **inside the Envoy container**: Envoy opens it, so mount a writable directory there. A relative path is an error. |
+| `ACCESS_LOG_FORMAT` | `text` | `text` (one Envoy-style line per request) or `json`. Same fixed fields either way. |
+| `XDS_TLS_CERT_FILE` | *(empty: plaintext)* | PEM server certificate (chain) the xDS gRPC server presents to Envoy. |
+| `XDS_TLS_KEY_FILE` | *(empty: plaintext)* | PEM private key of that certificate. |
+| `XDS_TLS_CLIENT_CA_FILE` | *(empty: plaintext)* | PEM CA bundle Envoy's client certificate must chain to. Set all three `XDS_TLS_*` for mutual TLS, or none for plaintext; any other combination is a startup error. The files are re-read when they change. See [xDS mTLS](docs/LABELS.md#xds-mtls). |
 
 Ports must be `0`–`65535` integers; entrypoint ports must be `1`–`65535`.
+Invalid values of the variables above (and below) stop the control plane at
+startup.
+
+#### Front-door hardening
+
+Applied to every generated HTTP listener and HTTPS TLS context; labels and
+the static routes file cannot change them. Details in
+[Front-door hardening](docs/LABELS.md#front-door-hardening).
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PATH_ESCAPED_SLASHES_ACTION` | `unescape_and_redirect` | What to do with `%2F`/`%5C` in the path: `unescape_and_redirect` (307 to the unescaped path), `reject_request` (400), `unescape_and_forward`, or `keep_unchanged` (unsafe: re-opens the encoded-slash bypass of path-scoped policies). Paths are always RFC 3986-normalized with merged slashes. |
+| `HEADERS_WITH_UNDERSCORES_ACTION` | `drop_header` | Request headers whose name contains `_`: `drop_header`, `reject_request` or `allow`. |
+| `REQUEST_HEADERS_TIMEOUT` | `10s` | Time a client has to send the complete request headers, else `408`. Go duration; `0` disables. |
+| `MAX_REQUEST_HEADERS_KB` | `60` | Request headers size limit, `1`–`8192` KiB. |
+| `MAX_REQUEST_HEADERS_COUNT` | `100` | Request header count limit, `>= 1`. |
+| `TLS_MIN_VERSION` | `1.2` | Minimum downstream TLS version, `1.2` or `1.3`. The maximum is always TLS 1.3. |
+| `TLS_CIPHER_SUITES` | Mozilla "intermediate" | Comma-separated TLS 1.2 cipher suites (BoringSSL names). Default: `ECDHE-ECDSA-AES128-GCM-SHA256`, `ECDHE-RSA-AES128-GCM-SHA256`, `ECDHE-ECDSA-AES256-GCM-SHA384`, `ECDHE-RSA-AES256-GCM-SHA384`, `ECDHE-ECDSA-CHACHA20-POLY1305`, `ECDHE-RSA-CHACHA20-POLY1305`. TLS 1.3 suites are not configurable. |
+| `HSTS_MAX_AGE` | `31536000` | `max-age` of the global `Strict-Transport-Security` policy on every HTTPS response, in seconds. `0` turns it off, except that while SSO profiles are configured the default policy stays on. A router's `headers.stsseconds` middleware and an upstream's own header take precedence. |
+| `HSTS_INCLUDE_SUBDOMAINS` | `true` | Add `includeSubDomains`. |
+| `HSTS_PRELOAD` | `false` | Add `preload`. Requires `HSTS_MAX_AGE >= 31536000` and `HSTS_INCLUDE_SUBDOMAINS=true`. |
 
 ### Envoy container
 
-[envoy/bootstrap.yaml.tmpl](envoy/bootstrap.yaml.tmpl) contains `${VAR}`
-placeholders that the compose `entrypoint` replaces with `sed` before
-starting Envoy. They are not read by Envoy itself.
+[envoy/bootstrap.yaml.tmpl](envoy/bootstrap.yaml.tmpl) (plaintext xDS) and
+[envoy/bootstrap-mtls.yaml.tmpl](envoy/bootstrap-mtls.yaml.tmpl) (xDS over
+mutual TLS) contain `${VAR}` placeholders that the compose `entrypoint`
+replaces with `sed` before starting Envoy. They are not read by Envoy
+itself.
 
 | Variable | Deploy stack value | Meaning |
 | --- | --- | --- |
@@ -443,8 +529,20 @@ starting Envoy. They are not read by Envoy itself.
 | `ACME_SDS_HOST` | `envoy-acme` | Host of envoy-acme's SDS server. |
 | `ACME_SDS_PORT` | `19000` | Port of envoy-acme's SDS server (its `XDS_LISTEN`). |
 | `ACME_SDS_CLUSTER_NAME` | `acme_sds_cluster` | Name given to the SDS cluster. Must match the control plane's `ACME_SDS_CLUSTER_NAME`. |
-| `ENVOY_ADMIN_PORT` | `9901` | Envoy admin interface port. |
+| `ENVOY_ADMIN_PORT` | `9901` | Envoy admin interface port, bound to `127.0.0.1` inside the container. |
 | `ENVOY_NODE_ID` | `envoy-1` | Envoy node id. |
+
+For xDS mTLS, the deploy stack's entrypoint also substitutes these (empty
+when unset, which is harmless for the plaintext template). They are
+commented out in `deploy/docker-compose.yml`:
+
+| Variable | Deploy stack value | Meaning |
+| --- | --- | --- |
+| `BOOTSTRAP_TEMPLATE` | *(unset:* `bootstrap.yaml.tmpl`*)* | Template file under `/etc/envoy/` to render. `bootstrap-mtls.yaml.tmpl` for mTLS. |
+| `XDS_SERVER_NAME` | `envoy-control-plane` | SNI sent to the control plane, and the DNS SAN its server certificate must carry (exact match). |
+| `XDS_CLIENT_CERT_FILE` | `/etc/envoy/xds/client.crt` | Envoy's PEM client certificate. |
+| `XDS_CLIENT_KEY_FILE` | `/etc/envoy/xds/client.key` | Envoy's PEM client key. |
+| `XDS_CA_FILE` | `/etc/envoy/xds/ca.crt` | PEM CA bundle the control plane's server certificate must chain to. |
 
 Two names tie the three containers together:
 
@@ -474,6 +572,7 @@ fields):
 | `skipping router: invalid rule expression` | The `rule` label does not parse. Traefik-style backticks are rejected. |
 | `skipping router: referenced middleware is unknown or invalid` | A name in `middlewares` is undefined, or its definition is invalid (see the `discarding invalid middleware` line). |
 | `skipping router: referenced service is unknown or invalid` | Same for `service` (see `discarding invalid service`). |
+| `skipping router: invalid or conflicting labels` | The router's labels conflict with another router's for a setting Envoy can only hold once (`forwardauth` cluster, `ipstrategy`), or its `errors` middleware would recurse. Only the routers involved are dropped. |
 | `skipping router: sso profile cannot be applied` | Unknown or invalid SSO profile, or `SSO_CONFIG_PATH` unset or unreadable. |
 | `skipping router on unknown entrypoint` | `entrypoints` names an entrypoint not in `HTTP_ENTRYPOINTS`. |
 | `skipping tcp router: ...` | The TCP equivalents. |
@@ -481,8 +580,19 @@ fields):
 
 The info page (`curl http://localhost:9902/`) lists the routes that were
 accepted by discovery, with their endpoints. A route that is listed there
-can still be dropped later at the entrypoint or SSO stage; the log shows
-why.
+can still be dropped later at the entrypoint, conflict or SSO stage; the
+log shows why.
+
+### A route answers 503 (no healthy upstream)
+
+A container whose Docker HEALTHCHECK reports `starting` or `unhealthy`
+contributes no endpoints, but its routers are kept. When no replica behind a
+route is healthy, Envoy answers `503` (`no healthy upstream`); TCP
+connections are accepted and closed. Check `docker ps` for
+`(health: starting)` or `(unhealthy)`. The endpoint comes back on the next
+health change. To route to a container regardless of its health, label it
+`envoy.docker.ignorehealth: "true"` (see
+[Docker HEALTHCHECK status](docs/LABELS.md#docker-healthcheck-status)).
 
 ### Container not on the Docker network
 
@@ -499,11 +609,13 @@ that network to reach the IP.
 
 ### Envoy rejected the configuration (NACK)
 
-If Envoy rejects an update, it keeps the last good configuration. Check:
+If Envoy rejects an update, it keeps the last good configuration. Check
+(with the `admin()` helper from
+[Envoy admin interface](#envoy-admin-interface)):
 
 ```sh
-curl -s 'localhost:9901/stats?filter=update_rejected'
-curl -s localhost:9901/config_dump | grep -n -A5 error_state
+admin '/stats?filter=update_rejected'
+admin /config_dump | grep -n -A5 error_state
 docker compose logs envoy | grep -i -E 'rejected|error'
 ```
 
@@ -524,9 +636,9 @@ starts serving, but TLS handshakes on 443 fail and `/certs` is empty until
 envoy-acme delivers the certificate.
 
 ```sh
-curl -s localhost:9901/certs
-curl -s 'localhost:9901/stats?filter=^sds\.'   # sds.<CERT_SECRET_NAME>.version_text stays "" until delivered
-curl -s localhost:9901/clusters | grep acme_sds_cluster
+admin /certs
+admin '/stats?filter=^sds\.'   # sds.<CERT_SECRET_NAME>.version_text stays "" until delivered
+admin /clusters | grep acme_sds_cluster
 docker compose logs envoy | grep -i 'initial fetch timed out'
 docker compose logs envoy-acme
 ```
@@ -537,7 +649,7 @@ docker compose logs envoy-acme
 - **Secret name mismatch**: the site `name` in `envoy-acme/sites.yaml` must
   equal `CERT_SECRET_NAME`. Envoy keeps waiting for a secret envoy-acme never
   serves.
-- **SDS cluster unreachable**: `curl -s localhost:9901/clusters | grep acme_sds_cluster`
+- **SDS cluster unreachable**: `admin /clusters | grep acme_sds_cluster`
   should show a healthy host. envoy-acme must listen on `0.0.0.0:19000`
   (`XDS_LISTEN`), and both containers need a shared network.
 - **Certificate untrusted**: a certificate from the Let's Encrypt staging CA
@@ -549,18 +661,43 @@ docker compose logs envoy-acme
 
 ## Security notes
 
-- **Docker socket.** The control plane mounts `/var/run/docker.sock`
-  read-only, but that only stops the file from being replaced: anything that
-  can talk to the socket has full Docker API access, which is
-  root-equivalent on the host. Consider a Docker socket proxy that only
-  allows read-only container endpoints, and point `DOCKER_HOST` at it.
+- **Docker socket.** Anything that can talk to `/var/run/docker.sock` has
+  full Docker API access, which is root-equivalent on the host, even when the
+  socket is mounted read-only. The control plane only makes read-only calls
+  (`GET /_ping`, `/containers/json`, `/events`), so the deploy stack gives
+  the socket to `docker-socket-proxy` (`tecnativa/docker-socket-proxy`)
+  alone, which allows only those endpoints (`CONTAINERS`, `EVENTS`, `PING`,
+  `VERSION`; `POST=0`) and sits on the internal `docker-api` network. The
+  control plane reaches it via `DOCKER_HOST=tcp://docker-socket-proxy:2375`
+  and, with no socket mounted, runs as the distroless `nonroot` user
+  (`65532:65532`) with a read-only filesystem, all capabilities dropped and
+  `no-new-privileges`. The image's default user stays root for setups that
+  mount the socket directly (commented alternative in the compose file).
+  See [Docker API access](docs/LABELS.md#docker-api-access).
 - **Envoy admin (9901).** It can reconfigure and shut down Envoy and shows
-  the full configuration. Never publish it publicly; the deploy stack binds
-  it to `127.0.0.1`.
-- **xDS (18000) and SDS (19000).** Both are unauthenticated gRPC. Do not
-  publish them. Anything that can reach the SDS port can fetch the
-  certificate's private key. The deploy stack keeps both on the
-  `envoy-control` network, away from backend containers.
+  the full configuration. Both bootstrap templates bind it to `127.0.0.1`
+  inside the Envoy container, and the deploy stack does not publish it (a
+  port mapping could not reach it anyway); reach it as shown in
+  [Envoy admin interface](#envoy-admin-interface). Exposing it is a
+  deliberate edit of the template. To scrape `/stats/prometheus`, run the
+  scraper as a sidecar sharing Envoy's network namespace
+  (`network_mode: service:envoy`); see
+  [Envoy admin](docs/LABELS.md#envoy-admin).
+- **xDS (18000).** Plaintext and unauthenticated by default: anything that
+  reaches the port can read the whole configuration. The control plane logs
+  `xds transport mode=plaintext` at warn level on startup. For mutual TLS,
+  set `XDS_TLS_CERT_FILE`, `XDS_TLS_KEY_FILE` and `XDS_TLS_CLIENT_CA_FILE` on
+  the control plane (all three or none), and render Envoy's bootstrap from
+  `envoy/bootstrap-mtls.yaml.tmpl` (`BOOTSTRAP_TEMPLATE`) with
+  `XDS_SERVER_NAME`, `XDS_CLIENT_CERT_FILE`, `XDS_CLIENT_KEY_FILE` and
+  `XDS_CA_FILE` set; the deploy stack has these lines commented out. Any
+  client certificate the CA issued is accepted, so use a CA dedicated to
+  xDS. The certificate recipe, rotation and failure modes are in
+  [Deployment lockdown](docs/LABELS.md#deployment-lockdown).
+- **SDS (19000).** Unauthenticated gRPC. Anything that can reach it can
+  fetch the certificate's private key. Do not publish it.
+- The deploy stack keeps xDS and SDS on the `envoy-control` network, away
+  from backend containers.
 - **Info page (9902).** It shows the full routing topology, including
   internal addresses. The deploy stack binds it to `127.0.0.1`; set
   `INFO_ENDPOINT_ENABLED=false` if you don't need it.
