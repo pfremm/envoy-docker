@@ -964,7 +964,9 @@ resources, so Envoy drains open connections on the affected listeners.
 The same connection managers' access log is configured the same way, from
 `ACCESS_LOG_MODE` (default `opt-in`), `ACCESS_LOG_PATH` (default `stdout`)
 and `ACCESS_LOG_FORMAT` (default `text`); see
-[Access logging](#access-logging).
+[Access logging](#access-logging). The control plane's own Prometheus endpoint
+(`METRICS_ENABLED`, `METRICS_PORT`) is described in
+[Control-plane metrics](#metrics).
 
 ### Path normalization
 
@@ -1761,6 +1763,82 @@ them every 10 seconds by default (or when its buffer fills), so a line can
 appear up to ~10 s after the request. If near-real-time logs matter, lower
 the interval with Envoy's `--file-flush-interval-msec` command-line flag
 (e.g. `--file-flush-interval-msec 1000`) in the Envoy container's command.
+
+### Control-plane metrics {#metrics}
+
+The control plane can expose its own Prometheus metrics (these describe the
+control plane, not Envoy's traffic; scrape Envoy's admin `/stats/prometheus`
+for that). Like access logging, this is **operator configuration** from the
+control plane's environment, and an invalid value is a startup error:
+
+| Variable | Default | Values |
+| --- | --- | --- |
+| `METRICS_ENABLED` | `false` | bool. Off by default, so no extra port opens unless asked for. |
+| `METRICS_PORT` | `9903` | port. `/metrics` is served on `:METRICS_PORT`. |
+
+**Port sharing:** when the info page is enabled too (`INFO_ENDPOINT_ENABLED`)
+and `METRICS_PORT` equals `INFO_PORT`, `/metrics` is mounted on the info
+page's server and only one listener opens. Otherwise `/metrics` gets its own
+HTTP listener (the only path it serves). Either listener failing to bind
+stops the control plane, and both shut down gracefully on SIGTERM.
+
+The endpoint is unauthenticated: keep it on a trusted network like the info
+page. It exposes no secrets — **every label value comes from a fixed set**
+(the tables below); router, container, host and service names, label values
+and error messages never appear, so the series count stays bounded no matter
+what containers run. The exact problem behind a rejection is in the control
+plane's log line for it.
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `envoy_cp_snapshot_builds_total` | counter | — | Snapshot build attempts: the startup static-only build plus one per docker scan (event-driven or `RESYNC_INTERVAL`). |
+| `envoy_cp_snapshot_build_failures_total` | counter | — | Build attempts that failed to build or publish (the previous snapshot stays live). |
+| `envoy_cp_snapshot_build_duration_seconds` | histogram | — | Time to build and publish one update (buckets 1 ms – 10 s). |
+| `envoy_cp_snapshot_publishes_total` | counter | `result`: `published`, `unchanged` | Successful builds: `published` pushed a changed snapshot to Envoy; `unchanged` had the same content hash and was not re-pushed (see snapshot versioning). |
+| `envoy_cp_snapshot_info` | gauge | `version` | Always `1`; `version` is the current snapshot's content-hash version (exactly one series). |
+| `envoy_cp_snapshot_last_publish_timestamp_seconds` | gauge | — | Unix time the last changed snapshot was published. |
+| `envoy_cp_snapshot_resources` | gauge | `type`: `cluster`, `endpoint`, `listener`, `route`, `scoped_route`, `virtual_host`, `secret`, `runtime`, `extension_config`, `rate_limit_config` | Resources per xDS type in the current snapshot (`0` for types it has none of). |
+| `envoy_cp_routers_accepted` | gauge | `protocol`: `http`, `tcp` | Routers served by the latest successful build. |
+| `envoy_cp_routers_rejected` | gauge | `source`: `docker`, `static`; `reason`: see below | Routers dropped by the latest successful build. A series exists only for the (source, reason) pairs that build saw, so an absent series means 0. |
+| `envoy_cp_xds_streams` | gauge | `type`: `ads`, `cds`, `eds`, `lds`, `rds`, `srds`, `vhds`, `sds`, `rtds`, `ecds`, `other`, and `delta_`-prefixed variants for incremental xDS | Currently open Envoy xDS streams (Envoy with the example bootstrap opens one `ads` stream). |
+| `envoy_cp_docker_last_successful_scan_timestamp_seconds` | gauge | — | Unix time of the last successful full container list. Alert when it falls far behind `RESYNC_INTERVAL`. |
+| `envoy_cp_docker_events_total` | counter | `action` | Docker events received, by action: `start`, `stop`, `die`, `kill`, `restart`, `pause`, `unpause`, `create`, `destroy`, `rename`, `update`, `health_status`, `attach`, `detach`, `commit`, `copy`, `export`, `oom`, `resize`, `top`, `connect`, `disconnect`, `exec_create`, `exec_start`, `exec_die`, `exec_detach`; the `: <detail>` suffix is dropped (`health_status: unhealthy` counts as `health_status`) and anything else is `other`. |
+
+The Go runtime (`go_*`) and process (`process_*`) collectors are exported
+too. The routers gauges are gauges, not counters, because every rebuild
+re-evaluates every router: they always describe the latest successful build.
+A router dropped on one entrypoint but still served on another counts as
+accepted, not rejected.
+
+Rejection reason classes:
+
+| `reason` | Code paths |
+| --- | --- |
+| `invalid_label` | Router labels that do not parse/validate (bad port, priority, duration, bool, retries, entrypoints list, missing subdomain/port/service; TCP router validation); a container skipped whole because its router, middleware or service labels are structurally broken (each of its routers counts, or 1 when its router labels themselves are broken); an invalid middleware chain; xDS-side router validation (negative timeouts, incomplete retry policy, circuitbreaker on a weighted service). |
+| `invalid_reference` | A router referencing an unknown or invalid named service or middleware (discovery or snapshot build), or an `errors` middleware whose service is not a named HTTP service. |
+| `invalid_rule` | A `.rule` expression that does not parse, or one (or its middleware chain) that cannot be translated to an Envoy route match (e.g. `ClientIP`). |
+| `conflict` | A duplicate router name across containers (HTTP or TCP); a replica of the same router with an incompatible definition; a docker router whose subdomain a static route already claims; conflicting forwardauth or `ipstrategy` settings; a recursive `errors` middleware; a TCP router whose SNI match overlaps a higher-precedence router's on every entrypoint it selects. |
+| `sso` | An `.sso` / static `sso` profile that cannot be applied (no `SSO_CONFIG_PATH`, the file failed to load, or the profile is unknown or invalid). |
+| `unknown_entrypoint` | A router whose `.entrypoints` select no configured HTTP/TCP entrypoint (or a TCP router with no `.entrypoints` and no `TCP_DEFAULT_ENTRYPOINT`). |
+| `static_config` | A static-config router rejected when the file loads (invalid `protocol`, `tls` block or wrongly typed `sso`); counted on every build. |
+| `other` | Anything else; today a router whose container has no IP on its network yet. |
+
+Example Prometheus scrape config (with the example compose, add
+`METRICS_ENABLED: "true"` and put Prometheus on the control plane's network):
+
+```yaml
+scrape_configs:
+  - job_name: envoy-control-plane
+    static_configs:
+      - targets: ["envoy-control-plane:9903"]
+```
+
+Two example alerts: `increase(envoy_cp_snapshot_build_failures_total[15m]) > 0`
+and `sum(envoy_cp_routers_rejected) > 0` (a label typo is silently skipped
+otherwise, by design: one bad label never wedges everyone else's routes).
+
+xDS ACK/NACK counters (Envoy accepting or rejecting a pushed snapshot) are
+not exported yet; they come in a later release.
 
 ### Observability limitations {#observability-limitations}
 

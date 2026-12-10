@@ -69,6 +69,11 @@ services:
       # Optional read-only HTML page showing discovered/configured routes.
       INFO_ENDPOINT_ENABLED: "true"
       INFO_PORT: "9902"
+      # Optional Prometheus /metrics for the control plane itself
+      # (docs/LABELS.md "Control-plane metrics"). Off by default; set
+      # METRICS_PORT to INFO_PORT to serve it on the info page's listener.
+      # METRICS_ENABLED: "true"
+      # METRICS_PORT: "9903"
       # Optional mutual TLS for the xDS gRPC port (docs/LABELS.md "xDS
       # mTLS"): set all three or none. Envoy must then use
       # bootstrap-mtls.yaml.tmpl (see the envoy service below).
