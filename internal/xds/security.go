@@ -50,41 +50,39 @@ const (
 // for a gateway; 2s fails fast without punishing a slow-but-healthy service.
 const defaultAuthzTimeout = 2 * time.Second
 
-// securityPlan is the listener-wide security configuration derived from every
-// route's middleware chain: the HTTPS listener's security filter chain, the
-// static CDS auth clusters, and the XFF trust depth. It is computed once per
-// snapshot so the listener filter chain and the CDS auth clusters agree.
+// securityPlan is the snapshot-wide middleware plan derived from every
+// route's middleware chain: the static CDS auth clusters, the error-service
+// targets, and the few label-derived settings Envoy only accepts at the HTTP
+// connection manager (listener) level. It is computed once per snapshot.
 //
-// Per-route security configs (basic_auth user list, ext_authz cluster
-// override, RBAC IP policy) are NOT stored here: they depend on a specific
-// route's middleware chain and are computed on demand by
-// applyRouteSecurity, so that routes using the same filter type with
-// different settings (e.g. two forwardauth middlewares pointing at different
-// auth services) do not overwrite each other.
+// The HTTPS filter chain itself is fixed (buildHTTPSFilters): every optional
+// filter is always installed disabled and enabled per route. Only the fields
+// below can change the listener, so a route that merely uses a middleware
+// never does (see LABELS.md "Fixed HTTPS filter chain").
+//
+// Per-route configs (basic_auth user list, ext_authz service, RBAC IP
+// policy, rate-limit bucket, ...) are NOT stored here: they depend on a
+// specific route's middleware chain and are computed on demand by
+// applyRouteSecurity/applyRouteMiddlewares.
 type securityPlan struct {
-	listenerFilters   []*hcmv3.HttpFilter
 	authClusters      []*clusterv3.Cluster
 	xffNumTrustedHops uint32
 	xffTrustedCIDRs   []string
 
-	// compressConfig is the single, merged compress middleware configuration
-	// applied listener-wide when non-nil. Envoy's compressor filter is
-	// listener-scoped, so (like BasicAuth's username header) every route
-	// referencing a compress middleware must agree on identical settings;
-	// planSecurity rejects conflicting definitions rather than picking one
-	// arbitrarily.
-	compressConfig *model.CompressMiddleware
-	// needGRPCWeb is true when at least one route references a grpcweb
-	// middleware, installing the listener-wide grpc_web filter.
-	needGRPCWeb bool
-	// needBuffer is true when at least one route references a buffering
-	// middleware, installing the listener-wide buffer filter (disabled;
-	// buffered routes enable it per route).
-	needBuffer bool
-	// needCustomResponse is true when at least one route references an
-	// errors middleware, installing the listener-wide custom_response
-	// filter (its actual behavior is entirely per-route override).
-	needCustomResponse bool
+	// basicAuthHeaderFields are the distinct basicauth.headerfield values
+	// (lowercased, sorted). forward_username_header only exists on the
+	// listener-level BasicAuth config, so each value gets its own
+	// basic_auth filter instance (basicAuthFilterNameFor), installed
+	// disabled after the default instance; routes enable the one matching
+	// their headerfield.
+	basicAuthHeaderFields []string
+	// compressVariants are the distinct non-default compress middleware
+	// settings (sorted by compressVariantKey). The compressor's
+	// min_content_length, content_type and disable_on_etag_header have no
+	// per-route override in Envoy v1.37, so each distinct setting gets its
+	// own disabled gzip(+brotli) pair after the default pair; routes enable
+	// the pair matching their settings.
+	compressVariants []*model.CompressMiddleware
 	// errorServiceNames are the distinct named HTTP services referenced by
 	// every errors.service across all routes, used to synthesize the
 	// internal-redirect target virtual hosts.
@@ -92,19 +90,18 @@ type securityPlan struct {
 }
 
 // planSecurity inspects every route's middleware chain and produces the
-// listener-wide security configuration. It returns an error when settings that
-// Envoy exposes only listener-wide conflict, such as BasicAuth username-header
-// configuration or original-IP detection strategy.
+// snapshot-wide middleware plan. It returns an error when settings that are
+// shared by several routes conflict: two forwardauth middlewares mapping to
+// one auth cluster with different settings, or different original-IP
+// detection strategies.
 func planSecurity(routes map[string]model.Route) (*securityPlan, error) {
 	p := &securityPlan{}
 
 	var (
-		needExtAuthz, needBasicAuth, needBasicAuthRealm, needBasicAuthRemove, needRBAC, needLocalRL bool
-		basicAuthMain                                                                               *basicauthv3.BasicAuth
-		authServices                                                                                = map[string]*authService{}
-		firstForwardAuth                                                                            *model.ForwardAuthMiddleware
-		firstForwardAuthCluster                                                                     string
-		errorServiceSet                                                                             = map[string]bool{}
+		authServices     = map[string]*authService{}
+		errorServiceSet  = map[string]bool{}
+		headerFields     = map[string]bool{}
+		compressVariants = map[string]*model.CompressMiddleware{}
 	)
 
 	names := sortedSubdomains(routes)
@@ -113,48 +110,19 @@ func planSecurity(routes map[string]model.Route) (*securityPlan, error) {
 		for _, m := range route.Middlewares {
 			switch {
 			case m.Compress != nil:
-				if p.compressConfig == nil {
-					p.compressConfig = m.Compress
-				} else if !compressConfigsEqual(p.compressConfig, m.Compress) {
-					return nil, fmt.Errorf(
-						"route %q: conflicting compress middleware settings; Envoy's compressor filter is listener-wide so every route referencing compress must agree",
-						name)
+				if key := compressVariantKey(m.Compress); key != "" {
+					if _, seen := compressVariants[key]; !seen {
+						compressVariants[key] = m.Compress
+					}
 				}
-			case m.GRPCWeb != nil:
-				p.needGRPCWeb = true
-			case m.Buffering != nil:
-				p.needBuffer = true
 			case m.Errors != nil:
-				p.needCustomResponse = true
 				errorServiceSet[m.Errors.Service] = true
-			}
-			switch {
 			case m.BasicAuth != nil:
-				needBasicAuth = true
-				needBasicAuthRealm = needBasicAuthRealm || m.BasicAuth.Realm != ""
-				needBasicAuthRemove = needBasicAuthRemove || m.BasicAuth.RemoveHeader
-				if basicAuthMain == nil {
-					// BasicAuth requires a global users source even though every
-					// route supplies its own override. HeaderField follows the
-					// Traefik contract: it receives the authenticated username.
-					basicAuthMain = &basicauthv3.BasicAuth{
-						Users: basicAuthUsers(m.BasicAuth.Users),
-					}
-					if m.BasicAuth.HeaderField != "" {
-						basicAuthMain.ForwardUsernameHeader = m.BasicAuth.HeaderField
-					}
-				} else if m.BasicAuth.HeaderField != basicAuthMain.ForwardUsernameHeader {
-					return nil, fmt.Errorf(
-						"route %q: conflicting basicauth.headerfield %q; all routes must agree on the basic-auth username header",
-						name, m.BasicAuth.HeaderField)
+				if m.BasicAuth.HeaderField != "" {
+					headerFields[strings.ToLower(m.BasicAuth.HeaderField)] = true
 				}
 			case m.ForwardAuth != nil:
-				needExtAuthz = true
 				clusterName := authClusterName(m.Name)
-				if firstForwardAuth == nil {
-					firstForwardAuth = m.ForwardAuth
-					firstForwardAuthCluster = clusterName
-				}
 				if svc, exists := authServices[clusterName]; !exists {
 					authServices[clusterName] = &authService{
 						address:    m.ForwardAuth.Address,
@@ -167,79 +135,12 @@ func planSecurity(routes map[string]model.Route) (*securityPlan, error) {
 						"route %q: forwardauth middleware %q maps to cluster %q but a different middleware already defined conflicting address/TLS settings",
 						name, m.Name, clusterName)
 				}
-			case m.IPAllowList != nil:
-				needRBAC = true
-			case m.IPDenyList != nil:
-				needRBAC = true
-			case m.RateLimit != nil:
-				needLocalRL = true
 			}
 		}
 	}
-
-	// Envoy v1.37 cannot disable basic_auth per route. Reject mixed BasicAuth
-	// coverage rather than accidentally protecting a route that did not opt in.
-	// ext_authz does support an explicit per-route disabled override, which is
-	// installed later for routes that do not reference ForwardAuth.
-	if needBasicAuth {
-		for _, name := range names {
-			hasBasic := false
-			for _, m := range routes[name].Middlewares {
-				hasBasic = hasBasic || m.BasicAuth != nil
-			}
-			if !hasBasic {
-				return nil, fmt.Errorf("route %q has no basicauth middleware; Envoy basic_auth cannot be disabled per route", name)
-			}
-		}
-	}
-
-	// Build the security portion in deterministic order. Listener assembly later
-	// moves ext_authz after mutation and keeps credential removal after ext_authz.
-	if needLocalRL {
-		p.listenerFilters = append(p.listenerFilters, &hcmv3.HttpFilter{
-			Name: localRLFilterName,
-			ConfigType: &hcmv3.HttpFilter_TypedConfig{TypedConfig: mustAny(&localrlv3.LocalRateLimit{
-				StatPrefix: "local_ratelimit",
-			})},
-		})
-	}
-	if needBasicAuthRealm {
-		noop := &corev3.DataSource{Specifier: &corev3.DataSource_InlineString{InlineString: "function envoy_on_response(handle) end\n"}}
-		p.listenerFilters = append(p.listenerFilters, &hcmv3.HttpFilter{
-			Name: basicAuthRealmFilterName,
-			ConfigType: &hcmv3.HttpFilter_TypedConfig{TypedConfig: mustAny(&luav3.Lua{
-				DefaultSourceCode: noop,
-			})},
-		})
-	}
-	if needBasicAuth {
-		p.listenerFilters = append(p.listenerFilters, &hcmv3.HttpFilter{
-			Name:       basicAuthFilterName,
-			ConfigType: &hcmv3.HttpFilter_TypedConfig{TypedConfig: mustAny(basicAuthMain)},
-		})
-	}
-	if needRBAC {
-		p.listenerFilters = append(p.listenerFilters, &hcmv3.HttpFilter{
-			Name:       rbacFilterName,
-			ConfigType: &hcmv3.HttpFilter_TypedConfig{TypedConfig: mustAny(&rbachttpv3.RBAC{})},
-		})
-	}
-	if needExtAuthz {
-		defaultHTTPService := extAuthzPerRoute(firstForwardAuthCluster, firstForwardAuth).GetCheckSettings().GetHttpService()
-		p.listenerFilters = append(p.listenerFilters, &hcmv3.HttpFilter{
-			Name: extAuthzFilterName,
-			ConfigType: &hcmv3.HttpFilter_TypedConfig{TypedConfig: mustAny(&extauthzv3.ExtAuthz{
-				Services:         &extauthzv3.ExtAuthz_HttpService{HttpService: defaultHTTPService},
-				FailureModeAllow: false,
-			})},
-		})
-	}
-	if needBasicAuthRemove {
-		noop := &corev3.DataSource{Specifier: &corev3.DataSource_InlineString{InlineString: "function envoy_on_request(handle) end\n"}}
-		p.listenerFilters = append(p.listenerFilters, &hcmv3.HttpFilter{
-			Name:       basicAuthRemoveFilterName,
-			ConfigType: &hcmv3.HttpFilter_TypedConfig{TypedConfig: mustAny(&luav3.Lua{DefaultSourceCode: noop})},
-		})
+	p.basicAuthHeaderFields = sortedStringKeys(headerFields)
+	for _, key := range sortedStringKeys(compressVariants) {
+		p.compressVariants = append(p.compressVariants, compressVariants[key])
 	}
 
 	// Build the static auth clusters, deterministically ordered by name.
@@ -291,27 +192,6 @@ func planSecurity(routes map[string]model.Route) (*securityPlan, error) {
 	return p, nil
 }
 
-// compressConfigsEqual reports whether two compress middleware configs
-// produce identical listener-wide compressor filter configuration.
-func compressConfigsEqual(a, b *model.CompressMiddleware) bool {
-	if a.MinResponseBytes != b.MinResponseBytes || a.DisableOnETagHeader != b.DisableOnETagHeader {
-		return false
-	}
-	if len(a.ContentTypes) != len(b.ContentTypes) {
-		return false
-	}
-	at := append([]string(nil), a.ContentTypes...)
-	bt := append([]string(nil), b.ContentTypes...)
-	sort.Strings(at)
-	sort.Strings(bt)
-	for i := range at {
-		if at[i] != bt[i] {
-			return false
-		}
-	}
-	return true
-}
-
 // authService records the original address and TLS settings for a forwardauth
 // cluster so the CDS cluster can be built with the real host:port and the
 // correct upstream TLS context.
@@ -334,7 +214,7 @@ func applyRouteSecurity(er *routev3.Route, chain []model.Middleware) {
 	for _, m := range chain {
 		switch {
 		case m.BasicAuth != nil:
-			perRoute[basicAuthFilterName] = mustAny(basicAuthPerRoute(m.BasicAuth))
+			perRoute[basicAuthFilterNameFor(m.BasicAuth.HeaderField)] = mustAny(basicAuthPerRoute(m.BasicAuth))
 			if m.BasicAuth.Realm != "" {
 				perRoute[basicAuthRealmFilterName] = mustAny(basicAuthRealmPerRoute(m.BasicAuth.Realm))
 			}
@@ -365,40 +245,88 @@ func applyRouteSecurity(er *routev3.Route, chain []model.Middleware) {
 	}
 }
 
-func applySecurityDefaults(rc *routev3.RouteConfiguration, plan *securityPlan) {
-	needExtAuthz := false
-	for _, filter := range plan.listenerFilters {
-		if filter.Name == extAuthzFilterName {
-			needExtAuthz = true
-			break
-		}
-	}
-	if !needExtAuthz {
-		return
-	}
-	for _, vh := range rc.VirtualHosts {
-		for _, er := range vh.Routes {
-			if er.TypedPerFilterConfig == nil {
-				er.TypedPerFilterConfig = map[string]*anypb.Any{}
-			}
-			if _, configured := er.TypedPerFilterConfig[extAuthzFilterName]; !configured {
-				er.TypedPerFilterConfig[extAuthzFilterName] = mustAny(&extauthzv3.ExtAuthzPerRoute{
-					Override: &extauthzv3.ExtAuthzPerRoute_Disabled{Disabled: true},
-				})
-			}
-		}
-	}
+// The security filters below are installed on every HTTPS listener in a
+// disabled state (see buildHTTPSFilters); a route enables one by carrying
+// its per-route config (applyRouteSecurity). Envoy re-enables an HCM filter
+// marked disabled for any route that has a typed_per_filter_config entry for
+// it, so their listener-level configs are inert placeholders that never
+// depend on labels.
+
+// localRateLimitHTTPFilter has no token bucket: each rate-limited route
+// supplies its own bucket (localRateLimitPerRoute).
+func localRateLimitHTTPFilter() *hcmv3.HttpFilter {
+	return disabledHTTPFilter(localRLFilterName, &localrlv3.LocalRateLimit{StatPrefix: "local_ratelimit"})
 }
 
-// applySecurityDefaultsToAll applies the listener-wide security defaults to
-// every route configuration in the snapshot. A router served on several
-// entrypoints appears in several route configs, so each must carry the same
-// per-route defaults (notably the ext_authz disabled override for routes that
-// do not reference a forwardauth middleware).
-func applySecurityDefaultsToAll(rcs []*routev3.RouteConfiguration, plan *securityPlan) {
-	for _, rc := range rcs {
-		applySecurityDefaults(rc, plan)
+// basicAuthRealmHTTPFilter is the response-only Lua hook that rewrites the
+// Basic challenge's realm on routes with basicauth.realm.
+func basicAuthRealmHTTPFilter() *hcmv3.HttpFilter {
+	noop := &corev3.DataSource{Specifier: &corev3.DataSource_InlineString{InlineString: "function envoy_on_response(handle) end\n"}}
+	return disabledHTTPFilter(basicAuthRealmFilterName, &luav3.Lua{DefaultSourceCode: noop})
+}
+
+// basicAuthPlaceholderUsers satisfies basic_auth's required users on the
+// listener-level filter. It never authenticates anything: the filter is
+// disabled, and every route that enables it supplies its own users
+// (BasicAuthPerRoute.users replaces the listener list). The hash is the SHA-1
+// of a discarded random value, so no password matches it either way.
+const basicAuthPlaceholderUsers = "envoy-control-plane-disabled:{SHA}0purzZpCvPbt7Mrz5Zs19/+UQbk="
+
+// basicAuthFilterNameFor names the basic_auth filter instance for a
+// basicauth.headerfield. forward_username_header is listener-level only, so
+// routes without a header field share the default instance and every
+// distinct header field (case-insensitive) gets its own instance.
+func basicAuthFilterNameFor(headerField string) string {
+	if headerField == "" {
+		return basicAuthFilterName
 	}
+	return basicAuthFilterName + ".header." + strings.ToLower(headerField)
+}
+
+// basicAuthHTTPFilter builds the (disabled) basic_auth instance forwarding
+// the authenticated username in headerField ("" = not forwarded).
+func basicAuthHTTPFilter(headerField string) *hcmv3.HttpFilter {
+	cfg := &basicauthv3.BasicAuth{Users: basicAuthUsers([]string{basicAuthPlaceholderUsers})}
+	if headerField != "" {
+		cfg.ForwardUsernameHeader = headerField
+	}
+	return disabledHTTPFilter(basicAuthFilterNameFor(headerField), cfg)
+}
+
+// ipRBACHTTPFilter has no rules (allow): IP-restricted routes carry their
+// policy per route (ipRBACPerRoute).
+func ipRBACHTTPFilter() *hcmv3.HttpFilter {
+	return disabledHTTPFilter(rbacFilterName, &rbachttpv3.RBAC{})
+}
+
+// extAuthzPlaceholderCluster and extAuthzPlaceholderURI fill ext_authz's
+// listener-level service, which is never contacted: every route enabling
+// the (disabled) filter overrides the whole HTTP service with its own
+// forwardauth service (extAuthzPerRoute). No cluster of that name exists;
+// Envoy only resolves the cluster when a check is made.
+const (
+	extAuthzPlaceholderCluster = "ext_authz_unused"
+	extAuthzPlaceholderURI     = "http://ext-authz.invalid"
+)
+
+func extAuthzHTTPFilter() *hcmv3.HttpFilter {
+	return disabledHTTPFilter(extAuthzFilterName, &extauthzv3.ExtAuthz{
+		Services: &extauthzv3.ExtAuthz_HttpService{HttpService: &extauthzv3.HttpService{
+			ServerUri: &corev3.HttpUri{
+				Uri:              extAuthzPlaceholderURI,
+				HttpUpstreamType: &corev3.HttpUri_Cluster{Cluster: extAuthzPlaceholderCluster},
+				Timeout:          durationpb.New(defaultAuthzTimeout),
+			},
+		}},
+		FailureModeAllow: false,
+	})
+}
+
+// basicAuthRemoveHTTPFilter strips Authorization on routes with
+// basicauth.removeheader (basicAuthRemovePerRoute).
+func basicAuthRemoveHTTPFilter() *hcmv3.HttpFilter {
+	noop := &corev3.DataSource{Specifier: &corev3.DataSource_InlineString{InlineString: "function envoy_on_request(handle) end\n"}}
+	return disabledHTTPFilter(basicAuthRemoveFilterName, &luav3.Lua{DefaultSourceCode: noop})
 }
 
 // basicAuthPerRoute builds the per-route BasicAuthPerRoute carrying the user
@@ -451,6 +379,8 @@ func basicAuthRemovePerRoute() *luav3.LuaPerRoute {
 //   - authrequestheaders lists further client headers to forward.
 //   - authresponseheaders / authresponseheaderregex list successful auth
 //     response headers to copy into the upstream request.
+//   - Envoy matches header names lowercased: exact names are matched
+//     case-insensitively, regexes see the lowercased name.
 func extAuthzPerRoute(clusterName string, fa *model.ForwardAuthMiddleware) *extauthzv3.ExtAuthzPerRoute {
 	httpService := &extauthzv3.HttpService{
 		ServerUri: &corev3.HttpUri{
@@ -503,13 +433,16 @@ func authServicePathPrefix(fa *model.ForwardAuthMiddleware) string {
 	return ""
 }
 
-// stringMatcherList builds a ListStringMatcher from exact-match names and
-// regex patterns.
+// stringMatcherList builds a ListStringMatcher of HTTP header names from
+// exact-match names and regex patterns. Envoy matches these against
+// lowercased header names, so exact names match case-insensitively; regexes
+// are passed through unchanged and see the lowercased name.
 func stringMatcherList(exact, regex []string) *matcherv3.ListStringMatcher {
 	lsm := &matcherv3.ListStringMatcher{}
 	for _, e := range exact {
 		lsm.Patterns = append(lsm.Patterns, &matcherv3.StringMatcher{
 			MatchPattern: &matcherv3.StringMatcher_Exact{Exact: e},
+			IgnoreCase:   true,
 		})
 	}
 	for _, r := range regex {

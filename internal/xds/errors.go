@@ -43,15 +43,12 @@ func errorPageHost(serviceName string) string {
 	return errorPageHostPrefix + sanitizeClusterName(serviceName) + errorPageHostSuffix
 }
 
-// customResponseHTTPFilter is the listener-level filter registration. Its
-// own default config is a pass-through (no matcher); every actual behavior
-// is installed as a per-route override via TypedPerFilterConfig, exactly
-// like the mutation/CORS filters.
+// customResponseHTTPFilter is the listener-level filter registration,
+// disabled. Its own default config is a pass-through (no matcher); a route
+// with an errors middleware enables it with its per-route CustomResponse
+// (customResponsePerRoute), which carries every actual behavior.
 func customResponseHTTPFilter() *hcmv3.HttpFilter {
-	return &hcmv3.HttpFilter{
-		Name:       customResponseFilterName,
-		ConfigType: &hcmv3.HttpFilter_TypedConfig{TypedConfig: mustAny(&customresponsev3.CustomResponse{})},
-	}
+	return disabledHTTPFilter(customResponseFilterName, &customresponsev3.CustomResponse{})
 }
 
 // statusCodeRange is an inclusive [Start,End] HTTP status range parsed from
@@ -226,50 +223,4 @@ func dedupStrings(sorted []string) []string {
 		prev = s
 	}
 	return out
-}
-
-// validateNoErrorRecursion enforces that a named HTTP service used as an
-// errors.service target is never itself served by an application route that
-// carries its own errors middleware. Without this, an error page backend
-// that itself errors could re-trigger custom_response handling indefinitely
-// (or at least unpredictably), which the task requires be rejected outright
-// rather than silently allowed.
-func validateNoErrorRecursion(routes map[string]model.Route) error {
-	// errorTargets maps a named service used as an error target to the
-	// middleware/route that references it, for actionable error messages.
-	errorTargets := map[string]string{}
-	names := sortedSubdomains(routes)
-	for _, name := range names {
-		route := routes[name]
-		for _, m := range route.Middlewares {
-			if m.Errors != nil {
-				if prior, exists := errorTargets[m.Errors.Service]; exists && prior != m.Name {
-					// Multiple middlewares may legitimately target the same
-					// error service; only record the first for messaging.
-					continue
-				}
-				errorTargets[m.Errors.Service] = m.Name
-			}
-		}
-	}
-	if len(errorTargets) == 0 {
-		return nil
-	}
-	for _, name := range names {
-		route := routes[name]
-		if route.ServiceName == "" {
-			continue
-		}
-		if _, isErrorTarget := errorTargets[route.ServiceName]; !isErrorTarget {
-			continue
-		}
-		for _, m := range route.Middlewares {
-			if m.Errors != nil {
-				return fmt.Errorf(
-					"router %q serves named service %q, which is also the errors.service target of middleware %q; an error-page service cannot itself carry an errors middleware (no recursive error handling)",
-					route.RouterName, route.ServiceName, errorTargets[route.ServiceName])
-			}
-		}
-	}
-	return nil
 }

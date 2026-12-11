@@ -278,8 +278,11 @@ func discoverTCP(containers []container.Summary, defaultNetwork string, logger *
 			logger.Warn("skipping tcp service: invalid envoy labels", "container", name, "service", sn, "error", e)
 		}
 		parsed = append(parsed, parsedTCPContainer{c, routers})
+		// discover (HTTP) runs over the same containers and already warns
+		// about an invalid ignorehealth label, so do not warn again here.
+		unhealthy, health := healthExcluded(c, logger, false)
 		for sn, d := range drafts {
-			s := model.TCPService{Name: sn, Origin: name}
+			s := model.TCPService{Name: sn, Origin: name, HasServers: len(d.ports) > 0}
 			idxs := make([]int, 0, len(d.weighted))
 			for i := range d.weighted {
 				idxs = append(idxs, i)
@@ -305,8 +308,9 @@ func discoverTCP(containers []container.Summary, defaultNetwork string, logger *
 					}
 				}
 				s.DiscoveryNetwork = network
-				addr, e := containerIP(c, network)
-				if e != nil {
+				if unhealthy {
+					logger.Debug("omitting tcp service endpoints: container is not healthy", "container", name, "service", sn, "health", health, "status", c.Status)
+				} else if addr, e := containerIP(c, network); e != nil {
 					invalidServices[sn] = fmt.Errorf("tcp service %q cannot resolve endpoint on network %q: %w", sn, network, e)
 				} else {
 					pidx := make([]int, 0, len(d.ports))

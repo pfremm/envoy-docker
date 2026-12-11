@@ -55,19 +55,23 @@ type HTTPService struct {
 	Sticky           *StickyCookie
 	Origin           string
 	DiscoveryNetwork string
+	// HasServers marks a service defined by loadbalancer server ports. Its
+	// Endpoints may legitimately be empty when every backing container is
+	// excluded by its Docker health status; Envoy then answers 503.
+	HasServers bool
 }
 
 func (s HTTPService) Validate() error {
 	if s.Name == "" {
 		return fmt.Errorf("service name is empty")
 	}
-	if len(s.Endpoints) > 0 && len(s.Weighted) > 0 {
+	if (len(s.Endpoints) > 0 || s.HasServers) && len(s.Weighted) > 0 {
 		return fmt.Errorf("service %q cannot define both loadbalancer servers and weighted services", s.Name)
 	}
 	if len(s.Weighted) > 0 && (s.Protocol != "" || s.HealthCheck != nil || s.Outlier != nil || s.Sticky != nil) {
 		return fmt.Errorf("weighted service %q cannot define leaf loadbalancer protocol, healthcheck, outlier, or sticky policy", s.Name)
 	}
-	if len(s.Endpoints) == 0 && len(s.Weighted) == 0 {
+	if len(s.Endpoints) == 0 && len(s.Weighted) == 0 && !s.HasServers {
 		return fmt.Errorf("service %q has no servers or weighted services", s.Name)
 	}
 	if s.Protocol == "" {

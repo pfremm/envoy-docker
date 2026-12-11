@@ -122,6 +122,14 @@ func TestTCPServiceValidate(t *testing.T) {
 	if err := empty.Validate(); err == nil {
 		t.Fatal("expected error for empty service")
 	}
+	emptied := TCPService{Name: "s", HasServers: true}
+	if err := emptied.Validate(); err != nil {
+		t.Fatalf("port-backed service whose endpoints were all health-filtered: %v", err)
+	}
+	emptiedWeighted := TCPService{Name: "s", HasServers: true, Weighted: []WeightedService{{Name: "x", Weight: 1}}}
+	if err := emptiedWeighted.Validate(); err == nil {
+		t.Fatal("expected error combining servers and weighted even with zero endpoints")
+	}
 }
 
 func TestTCPConfigurationResolveTCPServiceFlattensWeights(t *testing.T) {

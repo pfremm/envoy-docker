@@ -11,6 +11,7 @@ A container is only considered for routing when it opts in:
 | Label | Required | Meaning |
 | --- | --- | --- |
 | `envoy.enable` | yes | Set to `"true"` to include the container. Any other value (or absence) means the container is ignored entirely. |
+| `envoy.docker.ignorehealth` | no | Set to `"true"` to publish this container's endpoints even while its Docker HEALTHCHECK is `starting` or `unhealthy`. See [Docker HEALTHCHECK status](#docker-healthcheck-status). |
 
 Each router is a group of labels sharing the prefix
 `envoy.http.routers.<name>.`, where `<name>` is an arbitrary router
@@ -115,6 +116,10 @@ Durations use Go syntax such as `250ms`, `10s`, or `2m`. Unknown policy
 fields and malformed values invalidate only that named service. A service
 cannot contain both direct servers and weighted children.
 
+These are Envoy's own checks. Independently, a container's Docker
+HEALTHCHECK decides whether it contributes endpoints at all; see
+[Docker HEALTHCHECK status](#docker-healthcheck-status).
+
 #### Sticky cookie
 
 `loadbalancer.sticky.cookie.name` enables ring-hash affinity. Optional fields
@@ -140,6 +145,53 @@ combined. Weighted services cannot define leaf-only protocol, health, outlier,
 or sticky policy, and cannot include a sticky child. Unknown children,
 overflow, and direct or indirect cycles invalidate the referencing weighted
 service and only its routers.
+
+### Docker HEALTHCHECK status
+
+A container whose Docker health status is `starting` or `unhealthy`
+contributes **no endpoints**: not to named HTTP services, not to legacy
+port-only routers (router `.port` without `.service`), and not to
+[TCP named services](#tcp-named-services). Containers without a
+HEALTHCHECK and `healthy` containers are unaffected. This matches
+Traefik's Docker provider, which also skips containers that are not
+healthy.
+
+The status is read from the container list Docker already returns on each
+rescan (the `Status` column, e.g. `Up 3 seconds (health: starting)`); no
+extra inspect call is made per container. Health changes take effect on
+the next rescan, which a `health_status` event triggers (see
+[Docker events and config reload](#docker-events-and-config-reload)).
+
+Only the endpoints are dropped. The container's labels still define its
+routers, services and middlewares, and still take part in replica conflict
+detection exactly as before. When every replica behind a service is
+starting or unhealthy, the router and its cluster are **kept** with an empty
+endpoint set:
+
+- HTTP requests get `503` (`no healthy upstream`) from Envoy;
+- TCP connections are accepted and then closed.
+
+As soon as a replica turns healthy its endpoint is published again. Only
+the endpoint (EDS) resources change when health flips; clusters, routes and
+listeners stay identical, so open connections are not drained.
+
+To publish a container regardless of its health (for example a HEALTHCHECK
+that only gates an unrelated sidecar function), opt out per container:
+
+```yaml
+labels:
+  envoy.enable: "true"
+  envoy.docker.ignorehealth: "true"
+```
+
+The label is container-scoped because health is a container property and
+legacy and TCP routers have no service to attach it to. It accepts the same
+boolean values as other boolean labels (`true`/`false`, `1`/`0`, ...). An
+invalid value logs a warning and is treated as not set: the container's
+endpoints are still filtered by health, and no router is rejected.
+
+Skipped endpoints are logged at debug level with the container name and
+its Docker status.
 
 ### HTTP middleware
 
@@ -172,7 +224,7 @@ standard middleware stack. Unsupported orderings reject only that router.
 | `addprefix` | `prefix` (required path beginning with `/`) |
 | `replacepath` | `path` (required path beginning with `/`) |
 | `replacepathregex` | `regex`, `replacement` (required) |
-| `headers` | `request.<header>`, `response.<header>`, `removerequest`, `removeresponse` |
+| `headers` | `request.<header>`, `response.<header>`, `removerequest`, `removeresponse`, `stsseconds` (positive integer), `stsincludesubdomains`, `stspreload` (see [HSTS](#hsts)) |
 | `cors` | `alloworigins` (required list), `allowmethods`, `allowheaders`, `exposeheaders`, `maxage`, `allowcredentials` |
 | `basicauth` | `users` (required `user:htpasswd-hash` list), `realm`, `headerfield`, `removeheader` |
 | `forwardauth` | `address` (required HTTP(S) URL or host/port), `trustforwardheader`, `authrequestheaders`, `authresponseheaders`, `authresponseheaderregex`, `tls.insecure`, `tls.servername` |
@@ -188,26 +240,33 @@ standard middleware stack. Unsupported orderings reject only that router.
 
 #### Resilience and protocol middleware
 
-**Compression** installs Envoy's native compressor filter listener-wide when
-at least one route references a `compress` middleware: gzip is always
-installed, and brotli is installed alongside it when
-`COMPRESSION_BROTLI_ENABLED` is not explicitly set to false (default true;
-the go-control-plane API this control plane is built against always carries
-the brotli compressor proto, but the actual deployed Envoy binary must also
-have been built with the brotli extension — the standard `envoyproxy/envoy`
-image does, minimal/alpine variants may not, hence the override). Because
-Envoy's compressor filter is listener-scoped, every route referencing
-`compress` must configure identical settings; conflicting definitions are
-rejected rather than one silently winning. `minresponsebytes`,
-`contenttypes`, and `disableonetagheader` are wired to the filter's
-response-direction config. `excludedcontenttypes` has no Envoy equivalent
-(the compressor filter only exposes an allow-list) and is rejected at model
-validation.
+**Compression** uses Envoy's native compressor filter, which every HTTPS
+listener carries disabled (see [Fixed HTTPS filter chain](#fixed-https-filter-chain));
+a route with a `compress` middleware enables it, and only that route's
+responses are compressed. gzip is always installed, and brotli is installed
+alongside it when `COMPRESSION_BROTLI_ENABLED` is not explicitly set to false
+(default true; the go-control-plane API this control plane is built against
+always carries the brotli compressor proto, but the actual deployed Envoy
+binary must also have been built with the brotli extension — the standard
+`envoyproxy/envoy` image does, minimal/alpine variants may not, hence the
+override). `minresponsebytes`, `contenttypes`, and `disableonetagheader` are
+wired to the filter's response-direction config, which Envoy only accepts on
+the listener (`CompressorPerRoute` can only toggle the filter). A `compress`
+middleware with none of them set uses the default gzip/brotli pair every
+listener already has. Each distinct non-default combination gets its own
+disabled gzip/brotli pair (`envoy.filters.http.compressor.gzip.<hash>`), which
+routes with exactly those settings enable; routes with different settings no
+longer conflict. The first router using a new non-default combination (or
+the removal of the last one) therefore changes the listener; default settings
+never do. `excludedcontenttypes` has no Envoy equivalent (the compressor
+filter only exposes an allow-list) and is rejected at model validation.
 
-**gRPC-Web** installs Envoy's native `grpc_web` filter listener-wide when at
-least one route references a `grpcweb` middleware, positioned before CORS in
+**gRPC-Web** uses Envoy's native `grpc_web` filter, positioned before CORS in
 the filter chain (gRPC-Web must translate the browser request before CORS
-preflight logic runs). A route with `grpcweb` must select a named HTTP
+preflight logic runs). `grpc_web` has no per-route config, so it is wrapped
+in Envoy's `match_delegate` filter (`ExtensionWithMatcher`), installed
+disabled on every HTTPS listener and enabled by routes with a `grpcweb`
+middleware; other routes on the listener never see gRPC-Web translation. A route with `grpcweb` must select a named HTTP
 service configured with `loadbalancer.protocol=grpc` or `http2`; a legacy
 port-only route or an http1/https-protocol service is rejected, since the
 grpc_web filter's framing translation only round-trips over an HTTP/2
@@ -224,18 +283,22 @@ cluster with no variant. Variant cluster names are a deterministic
 suffix, so identical policies always produce identical cluster names.
 `circuitbreaker` middleware cannot be combined with a route selecting a
 weighted service, since a weighted service has no single base cluster to
-vary; this is rejected at snapshot build time.
+vary; such a router is rejected (skipped with a warning) at snapshot build
+time.
 
-**Error pages** install Envoy's native `custom_response` filter
-listener-wide when at least one route references an `errors` middleware,
-with the actual matching/redirect behavior entirely in a per-route override:
+**Error pages** use Envoy's native `custom_response` filter, installed
+disabled on every HTTPS listener and enabled by routes with an `errors`
+middleware, with the actual matching/redirect behavior entirely in that
+per-route config:
 a matcher over the configured status codes/ranges (using Envoy's status
 class matcher for a `NxxN` pattern spanning a full class, exact-code
 matchers otherwise) redirects internally (via `redirect_policy`) to a
 synthetic virtual host for the named `errors.service`. `errors.service` must
-resolve to a named HTTP service (`envoy.http.services.<name>.*`); a service
-that is itself served by a route carrying its own `errors` middleware is
-rejected outright (no recursive error handling).
+resolve to a named HTTP service (`envoy.http.services.<name>.*`), otherwise
+the router using that middleware is rejected. A router that serves an
+`errors.service` target while carrying its own `errors` middleware is
+rejected too (no recursive error handling); routers that merely point their
+error pages at that service keep working.
 
 **Retry** policies are per-route and fully implemented via
 `RouteAction.RetryPolicy`. `attempts` is the total number of tries, so Envoy's
@@ -245,12 +308,12 @@ defaults when present.
 **Buffering** is per-route and implemented for `maxrequestbytes` only; Envoy's
 buffer filter does not expose `maxresponsebytes`, `memrequestbytes`,
 `memresponsebytes`, or retry-expression at the per-route level. Unsupported
-settings are rejected at model validation rather than silently ignored. When
-any router uses buffering, two filters are added to the HTTPS filter chain in
-a disabled state, just before the router: Envoy's buffer filter and a small
-Lua size guard (`envoy.filters.http.lua.buffer_limit`) right after it. Each
-buffered route enables both with its own limit, so other routes, including
-WebSocket ones, are not affected. A buffered route holds the request body
+settings are rejected at model validation rather than silently ignored. Every
+HTTPS filter chain carries two disabled filters just before the router:
+Envoy's buffer filter and a small Lua size guard
+(`envoy.filters.http.lua.buffer_limit`) right after it. Each buffered route
+enables both with its own limit, so other routes, including WebSocket ones,
+are not affected. A buffered route holds the request body
 until it is complete and answers `413 Payload Too Large` (`text/plain` body
 `Payload Too Large`) when the body is larger than `maxrequestbytes`:
 
@@ -334,7 +397,11 @@ is applied to 401 responses by a pre-auth response-only Lua filter.
 Forward auth is fail-closed: an auth-server denial, error, or timeout does not
 reach the upstream. Checks have a fixed two-second upper bound and use an
 explicit static auth cluster. `authresponseheaders` and its regex variant copy
-successful auth response headers into the upstream request. Enabling
+successful auth response headers into the upstream request. Header names in
+`authrequestheaders` and `authresponseheaders` are case-insensitive (`X-User`
+and `x-user` are equivalent). `authresponseheaderregex` patterns are matched
+as written against the lowercased header name, so `^X-User$` never matches;
+write lowercase patterns or prefix them with `(?i)`. Enabling
 `trustforwardheader` deliberately forwards existing `X-Forwarded-*` identity
 headers to the auth service; only do this behind a proxy that overwrites or
 sanitizes those headers. An `http://` address selects plaintext. HTTPS verifies
@@ -343,11 +410,23 @@ but disables certificate verification and must not be used across an untrusted
 network. `tls.servername` overrides the TLS SNI name. A path in the auth
 address is emitted as Envoy's authorization path prefix; query strings and
 fragments are rejected because Envoy HTTP ext_authz cannot represent them
-without silently changing the request. Envoy's native `basic_auth` cannot be
-disabled per route, so when BasicAuth is used every published route must opt
-into it. ForwardAuth can be selective: routes without it receive an explicit
-disabled override rather than inheriting the listener's default auth service.
-Mixed BasicAuth coverage is rejected rather than accidentally changing access.
+without silently changing the request.
+
+BasicAuth and ForwardAuth are both selective: only routes with the
+middleware are authenticated, and other routes on the same listener stay
+public (verified live on Envoy 1.37: a basicauth route answers 401 without
+and 200 with credentials while a sibling route answers 200). Every HTTPS
+listener carries `basic_auth` and `ext_authz` disabled; a route enables
+`basic_auth` with its own user list (`BasicAuthPerRoute.users` replaces the
+listener's inert placeholder user) and `ext_authz` with its own auth service
+(the per-route `check_settings` replace the listener's placeholder service,
+which is never contacted). A route without the middleware carries no
+per-route config, so the filter does not run for it. `headerfield`
+(`forward_username_header`) only exists on the listener-level BasicAuth
+config, so routes without it share the default `basic_auth` instance and each
+distinct header name (case-insensitive) gets its own disabled instance
+(`envoy.filters.http.basic_auth.header.<name>`); the first router using a new
+header name changes the listener.
 
 IP allow/deny rules use only Envoy's direct downstream peer by default, so a
 client-supplied `X-Forwarded-For` cannot bypass them. `ipstrategy.depth=N`
@@ -355,8 +434,20 @@ explicitly trusts N right-most proxy hops. `ipstrategy.excludedips` instead
 configures those CIDRs as trusted proxy hops; depth and excluded IPs are
 mutually exclusive. Both modes trust forwarding metadata and are spoofable if
 the direct peer is not a controlled proxy. Because original-IP detection is an
-HTTP-listener property, routes that opt into XFF must agree on one strategy;
-conflicting strategies reject the snapshot rather than silently weakening it.
+HTTP-listener property applied to every HTTPS listener, routes that opt into
+XFF must agree on one strategy. On a conflict the strategy used by the most
+routers wins (a tie goes to the strategy of the router whose route key, i.e.
+subdomain, sorts first); routers with any other strategy are rejected and
+logged rather than silently weakened, and the rest of the configuration still
+publishes. Routers matching on the direct peer (no `ipstrategy`) never
+conflict.
+
+Each ForwardAuth middleware gets one auth cluster (`auth-<name>`, non
+`[A-Za-z0-9-]` characters replaced by `_`). If middlewares mapping to the same
+cluster disagree on `address`/`tls.*`, the setting used by the most routers
+wins (ties go to the router whose route key sorts first) and the other routers
+are rejected; a router whose auth cluster name would collide with an
+application route's cluster is rejected too.
 
 Rate limiting uses Envoy's native local token bucket. `burst` is the bucket
 capacity; `average` tokens are refilled each `period`. Buckets are per route
@@ -364,14 +455,93 @@ and local to one Envoy proxy process. They are not distributed/global limits,
 so N replicas permit roughly N times the configured aggregate rate.
 
 Security filters have unavoidable Envoy filter-phase ordering: local rate
-limit, realm response hook (when needed), basic auth, and IP RBAC run first;
-request mutation follows, then forward auth sees the final path and headers,
+limit, realm response hook, basic auth, and IP RBAC run first; request
+mutation follows, then forward auth sees the final path and headers,
 BasicAuth credential removal runs after all auth checks, and CORS/routing
 finish the chain. Order is preserved within the mutation family and response
 mutations unwind in reverse. Security types cannot be arbitrarily interleaved
-per route because Envoy installs HTTP filter implementations listener-wide;
+per route because Envoy's HTTP filter chain order is set on the listener;
 the fixed phase order is deterministic and documented rather than inferred
 from map iteration.
+
+#### Fixed HTTPS filter chain
+
+Envoy drains every connection on a listener whose configuration changes,
+WebSockets and other long-lived streams included (after `--drain-time-s`).
+Route configuration (RDS) updates, by contrast, apply in place. So every
+HTTPS listener (the default one and each named entrypoint) carries the same
+fixed, ordered HTTP filter chain no matter which middlewares routers use:
+
+1. `envoy.filters.http.header_mutation.hsts` (the global HSTS policy; only
+   when it is on, see [HSTS](#hsts)), then
+   `envoy.filters.http.header_mutation.hsts_route` (a router's own
+   `headers.stsseconds` policy)
+2. one `envoy.filters.http.oauth2.<profile>` per browser SSO profile
+   (sorted), `envoy.filters.http.jwt_authn`, and
+   `envoy.filters.http.rbac.sso_clients` when a profile sets
+   `allowed_client_ids` — only when SSO profiles are configured (see
+   [SSO](#sso-oauth2--jwt))
+3. `envoy.filters.http.local_ratelimit`
+4. `envoy.filters.http.lua.basic_auth_realm`
+5. `envoy.filters.http.basic_auth`, then one
+   `envoy.filters.http.basic_auth.header.<name>` per `headerfield` in use
+6. `envoy.filters.http.rbac` (IP allow/deny)
+7. `envoy.filters.http.lua` (request/response mutations; always enabled, a
+   no-op without a per-route program)
+8. `envoy.filters.http.ext_authz`
+9. `envoy.filters.http.lua.basic_auth_remove`
+10. `envoy.filters.http.grpc_web` (wrapped in `match_delegate`)
+11. `envoy.filters.http.compressor.gzip` and `.brotli`, then one pair per
+    non-default `compress` setting in use
+12. `envoy.filters.http.custom_response`
+13. `envoy.filters.http.cors` (always enabled; a no-op without a per-route
+    policy)
+14. `envoy.filters.http.buffer`, `envoy.filters.http.lua.buffer_limit`
+15. `envoy.filters.http.router`
+
+Every filter except the global HSTS filter, mutation, CORS and the router is installed with
+`disabled: true`. A route enables exactly the filters its middleware chain
+(or SSO profile) needs by carrying their per-route config in
+`typed_per_filter_config`; Envoy runs a listener-disabled filter for a route
+that has such a config. Filters without a per-route config type in Envoy
+1.37 (`grpc_web`, `oauth2`) are wrapped in `match_delegate`, whose (empty)
+`ExtensionWithMatcherPerRoute` enables them. The listener-level configs of
+the disabled filters are fixed placeholders that never depend on labels (no
+rate-limit bucket, no RBAC rules, an inert BasicAuth user, an ext_authz
+service that is never contacted, a pass-through custom_response).
+
+As a result, adding or removing a router (or a container) that uses
+`compress` (default settings), `grpcweb`, `buffering`, `errors`,
+`forwardauth`, `basicauth` (without a new `headerfield`), `ratelimit`,
+`ipallowlist`/`ipdenylist` (without `ipstrategy`), `headers` (including
+`stsseconds`), path and
+redirect middlewares, `cors`, `retry`, `circuitbreaker`, or an SSO opt-in
+leaves every Listener resource byte-identical: only RDS, CDS and EDS change,
+and open connections, including WebSockets, are kept. The remaining
+listener-change triggers are:
+
+- **Operator configuration:** ports and entrypoints, the certificate secret
+  and SDS cluster names, `COMPRESSION_BROTLI_ENABLED`, the
+  [front-door hardening](#front-door-hardening) variables, the
+  [access-log](#access-logging) variables, and the SSO
+  profile file (adding, removing or editing a profile rebuilds the SSO
+  filters).
+- **`ipstrategy`** (XFF trust depth or trusted CIDRs): original-IP detection
+  (`xff_num_trusted_hops`, `use_remote_address`, the XFF original-IP
+  extension) is an HTTP connection manager setting with no per-route
+  equivalent. The first router with an `ipstrategy`, or the removal of the
+  last one, changes the listener.
+- **A new non-default `compress` setting** (`minresponsebytes`,
+  `contenttypes`, `disableonetagheader`) or the removal of its last user:
+  Envoy 1.37's `CompressorPerRoute` cannot override these, so each distinct
+  setting is a separate filter instance.
+- **A new `basicauth.headerfield` name** or the removal of its last user:
+  `forward_username_header` is listener-level only, so each distinct name is
+  a separate `basic_auth` instance.
+
+Every generated resource is serialized deterministically, so republishing
+unchanged configuration (each docker event and `RESYNC_INTERVAL`) never
+looks like a change to Envoy.
 
 #### Complete mutation example
 
@@ -485,6 +655,44 @@ rule-based virtual host joins that virtual host and is ordered by the shared
 precedence rules above. With no rule-based routes at all, the configuration
 is exactly the legacy shape (one virtual host per subdomain, no catch-all).
 
+## Docker events and config reload
+
+The control plane rescans every container on the Docker socket and rebuilds
+the whole Envoy configuration (Docker routes merged with the static routes
+loaded at startup, plus the SSO profiles, which are re-read on each build):
+
+- **at startup**, immediately;
+- **after relevant container events.** Only the container actions `start`,
+  `die`, `stop`, `kill`, `destroy`, `rename`, `update`, `pause`, `unpause`
+  and `health_status` (e.g. `health_status: unhealthy`) trigger a rescan.
+  They are requested as a server-side filter on the event stream and
+  checked again client-side. `health_status` events are what add or remove
+  a container's endpoints when its HEALTHCHECK result changes (see
+  [Docker HEALTHCHECK status](#docker-healthcheck-status)). Other events,
+  notably the `exec_create`/`exec_start`/`exec_die` events every healthcheck emits, are
+  ignored (logged at debug level only);
+- **every `RESYNC_INTERVAL`** (default `30s`), as a fallback for missed
+  events.
+
+Relevant events are coalesced by a trailing debounce of
+`DOCKER_EVENT_DEBOUNCE` (a Go duration, default `300ms`): the first event
+starts the window, and each further event within it restarts the window.
+So that continuous churn cannot defer an update forever, the rescan runs
+at most 10x `DOCKER_EVENT_DEBOUNCE` (3s at the default) after the first
+event of a burst. `DOCKER_EVENT_DEBOUNCE=0` disables debouncing: every
+relevant event rescans immediately. Negative or unparseable values are
+rejected at startup. A `RESYNC_INTERVAL` tick that fires while a debounced
+rescan is pending runs immediately and replaces it.
+
+**Snapshot version.** The xDS snapshot version is a hash of its content:
+the first 16 hex characters of a sha256 over every resource, ordered by
+type URL and then resource name, each serialized deterministically. A
+rebuild that produces exactly the same resources (a resync with no change,
+or an event that changed nothing routable) is not re-sent to Envoy; only a
+changed configuration logs `published snapshot` and is pushed. The info
+page shows the current hash as its snapshot version and refreshes on every
+successful build.
+
 ## Static YAML config
 
 For non-Docker backends, routes can be declared in a YAML file (path from
@@ -518,9 +726,11 @@ on port `443`: a backend that serves HTTPS needs `protocol: https` (see
 
 `tls` is a mapping. `insecure_skip_verify` is its only key for now.
 
-Static routes without `sso` are public and never inherit SSO: each gets
-explicit disabled `oauth2`/`jwt_authn` overrides. A host with no matching
-route at all still falls through to the listener SSO filter.
+Static routes without `sso` are public and never inherit SSO: the SSO
+filters are disabled on the listener, and routes in a route configuration
+that has SSO routers also carry explicit disabled `oauth2`/`jwt_authn`
+overrides. A request that matches no route gets a plain 404 (the SSO filters
+only run on routes of opted-in hosts).
 
 ### Static routes with SSO
 
@@ -728,6 +938,331 @@ keeps serving `myapp.example.com` on the default `HTTP_PORT`/`HTTPS_PORT`
 pair exactly as it always did, and `admin` additionally gets its own TLS
 listener on `8444` serving only `admin.example.com`.
 
+## Front-door hardening
+
+Every generated HTTP connection manager (each HTTPS listener, default and
+named entrypoints alike, and the plain-HTTP redirect listener) and every
+HTTPS listener's TLS context share one set of hardening settings. They are
+**operator settings**, read from the control plane's own environment at
+startup (an invalid value is a startup error); container labels and the
+static YAML file cannot change them. Changing one changes the Listener
+resources, so Envoy drains open connections on the affected listeners.
+
+| Variable | Default | Values |
+| --- | --- | --- |
+| `PATH_ESCAPED_SLASHES_ACTION` | `unescape_and_redirect` | `unescape_and_redirect`, `reject_request`, `unescape_and_forward`, `keep_unchanged` (case-insensitive) |
+| `HEADERS_WITH_UNDERSCORES_ACTION` | `drop_header` | `drop_header`, `reject_request`, `allow` (case-insensitive) |
+| `REQUEST_HEADERS_TIMEOUT` | `10s` | Go duration; `0` disables; negative is an error |
+| `MAX_REQUEST_HEADERS_KB` | `60` | `1`-`8192` (Envoy's own default, now explicit) |
+| `MAX_REQUEST_HEADERS_COUNT` | `100` | `>= 1` |
+| `TLS_MIN_VERSION` | `1.2` | `1.2`, `1.3` (the maximum is always TLS 1.3) |
+| `TLS_CIPHER_SUITES` | Mozilla "intermediate" (below) | comma-separated BoringSSL TLS 1.2 names |
+| `HSTS_MAX_AGE` | `31536000` | seconds, `>= 0`; `0` turns the global policy off |
+| `HSTS_INCLUDE_SUBDOMAINS` | `true` | bool |
+| `HSTS_PRELOAD` | `false` | bool; requires `HSTS_MAX_AGE >= 31536000` and `HSTS_INCLUDE_SUBDOMAINS=true` |
+
+The same connection managers' access log is configured the same way, from
+`ACCESS_LOG_MODE` (default `opt-in`), `ACCESS_LOG_PATH` (default `stdout`)
+and `ACCESS_LOG_FORMAT` (default `text`); see
+[Access logging](#access-logging).
+
+### Path normalization
+
+Envoy matches routes, and so applies per-route policies (`ipallowlist`,
+`ipdenylist`, `forwardauth`, `basicauth`, SSO), on the request path. Without
+normalization `//admin`, `/%61dmin`, `/./admin` or `/x/../admin` miss a
+`PathPrefix(/admin)` router, fall through to a catch-all router on the same
+host, and reach an upstream that resolves them to `/admin` — bypassing the
+policy. Every connection manager therefore sets:
+
+- `normalize_path: true`: RFC 3986 normalization (dot segments resolved,
+  percent-encoded unreserved characters decoded), so `/%61dmin` and
+  `/x/../admin` become `/admin`;
+- `merge_slashes: true`: `//admin` becomes `/admin`;
+- `path_with_escaped_slashes_action` (`PATH_ESCAPED_SLASHES_ACTION`):
+  escaped slashes (`%2F`, `%5C`, either case) are not touched by RFC 3986
+  normalization. The default, `unescape_and_redirect`, answers such a
+  request with a redirect (307) to the unescaped path instead of forwarding
+  the ambiguous one, so the request that is eventually routed and
+  policy-checked is exactly the path the upstream sees; browsers and most
+  clients follow it transparently. `reject_request` (400) closes the bypass
+  as well, but breaks every client that legitimately sends `%2F`.
+  `unescape_and_forward` forwards the unescaped path. **`keep_unchanged` is
+  an unsafe opt-out** for applications that need a literal `%2F` (e.g.
+  GitLab-style APIs with URL-encoded project paths): it re-opens the
+  encoded-slash bypass for path-scoped policies on every router of the
+  listener.
+
+The normalized path is also what the upstream receives.
+
+### Request header limits
+
+- `headers_with_underscores_action` (`HEADERS_WITH_UNDERSCORES_ACTION`):
+  header names containing `_` are dropped by default. CGI/WSGI-style
+  upstreams fold `X_Forwarded_For` and `X-Forwarded-For` into the same
+  variable, so an underscore variant can smuggle a value past a proxy that
+  only sanitized the dashed name. Dropping (nginx's default as well) closes
+  that without failing the request the way `reject_request` would; `allow`
+  restores the old pass-through.
+- `request_headers_timeout` (`REQUEST_HEADERS_TIMEOUT`): a client that has
+  not sent its complete request headers within this time gets a 408 and the
+  connection is closed (slowloris-style header trickling).
+- `max_request_headers_kb` (`MAX_REQUEST_HEADERS_KB`) and
+  `common_http_protocol_options.max_headers_count`
+  (`MAX_REQUEST_HEADERS_COUNT`) bound the request headers' size and count.
+
+WebSocket upgrades, the XFF/original-IP settings, the SSO local reply
+configuration and every other connection manager setting are unchanged.
+
+### TLS policy
+
+HTTPS listeners accept TLS 1.2 and 1.3 by default (`TLS_MIN_VERSION=1.3` for
+TLS 1.3 only). TLS 1.2 is limited to `TLS_CIPHER_SUITES`, by default
+Mozilla's "intermediate" ECDHE + AEAD list:
+`ECDHE-ECDSA-AES128-GCM-SHA256`, `ECDHE-RSA-AES128-GCM-SHA256`,
+`ECDHE-ECDSA-AES256-GCM-SHA384`, `ECDHE-RSA-AES256-GCM-SHA384`,
+`ECDHE-ECDSA-CHACHA20-POLY1305`, `ECDHE-RSA-CHACHA20-POLY1305`. Names are
+validated at startup against the TLS 1.2 suites Envoy 1.37's BoringSSL
+accepts: the six above plus `ECDHE-ECDSA-AES128-SHA`, `ECDHE-RSA-AES128-SHA`,
+`ECDHE-ECDSA-AES256-SHA`, `ECDHE-RSA-AES256-SHA`, `AES128-GCM-SHA256`,
+`AES256-GCM-SHA384`, `AES128-SHA` and `AES256-SHA` (3DES is deliberately
+not offered). TLS 1.3 suites are not configurable in Envoy/BoringSSL; naming
+one (e.g. `TLS_AES_128_GCM_SHA256`) is an error. Upstream (backend) TLS is
+not affected.
+
+### HSTS
+
+The global policy (`HSTS_MAX_AGE`, `HSTS_INCLUDE_SUBDOMAINS`,
+`HSTS_PRELOAD`) defaults to `max-age=31536000; includeSubDomains`, the header
+every HTTPS response has carried so far; `HSTS_MAX_AGE=0` turns it off
+(except that SSO profiles keep it on, see [SSO](#sso-oauth2--jwt)). A router
+can set its own policy with Traefik-compatible fields on a `headers`
+middleware:
+
+```yaml
+envoy.http.routers.app.middlewares: app-hsts
+envoy.http.middlewares.app-hsts.headers.stsseconds: "63072000"
+envoy.http.middlewares.app-hsts.headers.stsincludesubdomains: "true"
+envoy.http.middlewares.app-hsts.headers.stspreload: "true"
+```
+
+`stsseconds` must be a positive integer; `stsincludesubdomains` and
+`stspreload` need `stsseconds`, and `stspreload` also needs
+`stsseconds >= 31536000` and `stsincludesubdomains` (the preload list's
+requirements). An invalid value, or two middlewares in one chain that both
+set `stsseconds`, rejects only the routers using them. `forcestsheader` is
+not supported (the header is only ever sent over HTTPS).
+
+Precedence, highest first, and a response never carries two
+`Strict-Transport-Security` headers:
+
+1. the upstream's own `Strict-Transport-Security` header;
+2. the router's `headers.stsseconds` policy;
+3. the global policy.
+
+Both policies are added by `header_mutation` filters at the front of every
+HTTPS listener's filter chain with `ADD_IF_ABSENT` (route-level
+`response_headers_to_add` would miss Envoy's own local replies, and with
+override semantics would clobber the upstream's header).
+`envoy.filters.http.header_mutation.hsts` carries the global policy and is
+installed only when it is on; `envoy.filters.http.header_mutation.hsts_route`
+is always installed, disabled, and a router with `stsseconds` enables it with
+its policy (so adding such a router changes only RDS, never the listener).
+Response filters run in reverse chain order, so the per-router filter (second)
+adds its header before the global one (first) looks, and the global filter
+then finds the header present. Being first in the chain, both see every
+response, including the local replies of oauth2, RBAC (`ipallowlist`),
+`ext_authz` (`forwardauth`), `basicauth` and requests that match no route.
+The plain-HTTP redirect listener never sends HSTS.
+
+## Deployment lockdown
+
+Three operator-side surfaces sit next to the routed traffic: the xDS gRPC
+port Envoy fetches its configuration from, Envoy's admin interface, and the
+control plane's access to the Docker API. `docker-compose.example.yml`
+locks the last two down by default and carries commented-out wiring for
+the first.
+
+### xDS mTLS
+
+By default the xDS port (`XDS_PORT`, 18000) is plaintext and
+unauthenticated: anything on the `proxy` network can connect and read the
+whole configuration (routes, upstream addresses, SSO profile wiring). The
+startup log says so (`xds transport mode=plaintext`, warn level). Keep the
+port on a trusted network, or turn on mutual TLS, so that only an Envoy
+holding a client certificate from your CA is served:
+
+| Variable (control plane) | Meaning |
+| --- | --- |
+| `XDS_TLS_CERT_FILE` | PEM server certificate (chain) presented to Envoy |
+| `XDS_TLS_KEY_FILE` | PEM private key of that certificate |
+| `XDS_TLS_CLIENT_CA_FILE` | PEM bundle (at least one certificate) client certificates must chain to |
+
+Set all three for mTLS (`xds transport mode=mtls` in the log), or none for
+plaintext. Any other combination is a startup error naming the missing
+variables: there is deliberately no server-TLS-only mode, since the point
+is authenticating Envoy. The server requires TLS 1.2 or later, ALPN `h2`
+and a client certificate that verifies against the CA bundle (and is valid
+for client authentication); plaintext clients and clients without, or with
+a foreign, certificate are rejected during the handshake.
+
+Envoy needs the matching bootstrap. `envoy/bootstrap.yaml.tmpl` stays the
+plaintext template; `envoy/bootstrap-mtls.yaml.tmpl` is identical except
+for a TLS `transport_socket` on `xds_cluster` (a test fails if the two
+drift apart). It adds four placeholders, named for the Envoy side:
+
+| Placeholder (Envoy) | Meaning |
+| --- | --- |
+| `${XDS_SERVER_NAME}` | SNI sent to the control plane, and the DNS SAN its server certificate must carry (exact match), e.g. `envoy-control-plane` |
+| `${XDS_CLIENT_CERT_FILE}` | Envoy's PEM client certificate |
+| `${XDS_CLIENT_KEY_FILE}` | Envoy's PEM client key |
+| `${XDS_CA_FILE}` | PEM CA bundle the control plane's server certificate must chain to |
+
+The example compose entrypoint substitutes these four too (harmless for the
+plaintext template, which has none of them) and picks the template from
+`BOOTSTRAP_TEMPLATE`; uncomment the `XDS_*` lines and mounts on both
+services to switch.
+
+Creating a dedicated CA, a server certificate for the `envoy-control-plane`
+service name and a client certificate for Envoy:
+
+```sh
+mkdir -p secrets/xds/control-plane secrets/xds/envoy && cd secrets/xds
+
+# CA (keep ca.key offline; only ca.crt is distributed)
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -keyout ca.key -out ca.crt -days 3650 -subj "/CN=envoy-docker xDS CA"
+
+# Control-plane server certificate, SAN DNS:envoy-control-plane
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -keyout control-plane/server.key -out server.csr -subj "/CN=envoy-control-plane"
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -days 825 -out control-plane/server.crt \
+  -extfile <(printf "subjectAltName=DNS:envoy-control-plane\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature")
+
+# Envoy client certificate
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -keyout envoy/client.key -out client.csr -subj "/CN=envoy-1"
+openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -days 825 -out envoy/client.crt \
+  -extfile <(printf "extendedKeyUsage=clientAuth\nkeyUsage=digitalSignature")
+
+cp ca.crt control-plane/ca.crt   # XDS_TLS_CLIENT_CA_FILE
+cp ca.crt envoy/ca.crt           # XDS_CA_FILE
+rm server.csr client.csr
+# The control plane runs as uid 65532 in the example: make its files readable.
+chown -R 65532:65532 control-plane && chmod 0400 control-plane/* envoy/client.key
+```
+
+(`<(...)` needs bash; with another shell write the extension lines to a
+file.) The two sides may use separate CAs: `XDS_TLS_CLIENT_CA_FILE` holds
+the CA that signs Envoy's certificate and `XDS_CA_FILE` the CA that signs
+the control plane's.
+
+**Any certificate the client CA has issued is accepted**: the control plane
+does not check the client's subject or SAN. Use a CA dedicated to xDS, not
+a corporate or public CA that also signs unrelated certificates.
+
+Rotation: the control plane checks the three files' modification time and
+size on every new TLS handshake and re-reads them when one changed, so a
+new server certificate or CA bundle applies to new connections without a
+restart (an established Envoy stream keeps its session; restart Envoy or
+wait for it to reconnect). Replace the certificate and key together. If the
+new files do not load (unparsable PEM, certificate and key that do not
+match, a CA file without certificates, a file missing mid-rename), the last
+good certificate and CA stay in service and the error is logged once per
+change of the files; fixing the files takes effect on the next handshake.
+When rotating the client CA, put old and new CA into the bundle until every
+Envoy has a new client certificate. Envoy reads its own client certificate
+and CA files from the static bootstrap at startup: restart Envoy to rotate
+them.
+
+Failure modes:
+
+- partial `XDS_TLS_*` configuration, or unreadable/invalid files at
+  startup: the control plane exits with an error;
+- Envoy on the plaintext template against an mTLS control plane (or vice
+  versa), Envoy without a client certificate, with one from another CA or
+  an expired one: the handshake fails, Envoy logs `gRPC config stream to
+  xds_cluster closed` and keeps retrying. A freshly started Envoy then has
+  no listeners at all; a running one keeps serving its last configuration;
+- `${XDS_SERVER_NAME}` not a DNS SAN of the server certificate, or the
+  server certificate not chaining to `${XDS_CA_FILE}`: Envoy rejects the
+  server, with the same symptoms;
+- a missing or invalid file referenced by the mTLS template: Envoy refuses
+  to start (`envoy --mode validate` catches it).
+
+### Envoy admin
+
+Envoy's admin interface can dump the full configuration, change log levels,
+drain listeners and shut Envoy down, so both bootstrap templates bind it to
+`127.0.0.1:${ENVOY_ADMIN_PORT}` (hard-coded, so existing `sed` entrypoints
+keep working), and the example compose no longer publishes `9901`. A Docker
+port mapping cannot reach a loopback-bound port anyway; reach it from inside
+Envoy's network namespace.
+
+The stock `envoyproxy/envoy` image has no `curl` or `wget`, so
+`docker compose exec envoy curl ...` does not work with it. Instead, run a
+throwaway curl container in Envoy's network namespace (from the directory
+holding the compose file):
+
+```sh
+docker run --rm --network container:$(docker compose ps -q envoy) curlimages/curl -s localhost:9901/ready
+docker run --rm --network container:$(docker compose ps -q envoy) curlimages/curl -s localhost:9901/stats/prometheus
+docker run --rm --network container:<envoy-container> curlimages/curl -s localhost:9901/config_dump
+```
+
+The last form is for an Envoy container not managed by the compose project.
+
+Without pulling an extra image, the stock image's `bash` can talk to the
+admin port over `/dev/tcp`. The output includes the raw response headers
+(and chunked encoding for larger bodies), so this is best for quick checks.
+The request must be HTTP/1.1: Envoy answers HTTP/1.0 with
+`426 Upgrade Required`.
+
+```sh
+docker compose exec envoy bash -c 'exec 3<>/dev/tcp/127.0.0.1/9901; printf "GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3; cat <&3'
+```
+
+To scrape `/stats/prometheus` from another container, either run the
+scraper as a sidecar sharing Envoy's network namespace
+(`network_mode: service:envoy`), or change `address: 127.0.0.1` to
+`0.0.0.0` in the template consciously, put the scraper on a network only it
+and Envoy share, and never publish the admin port on the host.
+
+### Docker API access
+
+The control plane makes only these Docker API calls, all read-only (see
+`internal/dockerwatch`): `GET /_ping` (API version negotiation; the client
+may send `HEAD` first), `GET /containers/json` (discovery, resync) and
+`GET /events` (the lifecycle event stream). Nothing inspects, creates or
+modifies containers. `GET /version` is allowed in the example for
+negotiation compatibility but not called today.
+
+Mounting `/var/run/docker.sock`, even `:ro`, grants full control of the
+Docker host (the socket's permissions do not restrict API calls), and
+requires root or the docker group. The example compose therefore puts a
+filtering proxy in between:
+
+- `docker-socket-proxy` (`tecnativa/docker-socket-proxy`) with
+  `CONTAINERS=1`, `EVENTS=1`, `PING=1`, `VERSION=1`, `POST=0` is the only
+  container mounting the socket. It joins only the `docker-api` network,
+  declared `internal: true`, never `proxy`, so routed applications cannot
+  reach it;
+- the control plane joins `proxy` and `docker-api`, points at the proxy
+  with `DOCKER_HOST: tcp://docker-socket-proxy:2375`, and has no socket
+  mount, so it runs as the distroless `nonroot` user (`user:
+  "65532:65532"`) with `read_only: true`, `cap_drop: [ALL]` and
+  `security_opt: [no-new-privileges:true]`.
+
+The Docker client is built with `client.FromEnv` plus API version
+negotiation, so besides `DOCKER_HOST` it honors `DOCKER_TLS_VERIFY` and
+`DOCKER_CERT_PATH` (for a TLS-protected Docker endpoint) and
+`DOCKER_API_VERSION`. The image's default user stays root so deployments
+mounting the socket directly keep working; to do that without root, keep
+`user: "65532:65532"` and add the host's docker group with `group_add:
+["<gid of /var/run/docker.sock>"]` (commented out in the example).
+
 ## SSO (OAuth2 + JWT)
 
 Routers can opt in to single sign-on with
@@ -762,13 +1297,22 @@ sso_profiles:
     pass_through_matcher: {header: authorization, prefix: "Bearer "}  # optional (default shown)
 ```
 
-- **Envoy filters.** Each HTTPS listener serving at least one opted-in
-  router gets one `envoy.filters.http.oauth2.<profile>` filter per profile
-  it uses, then one `envoy.filters.http.jwt_authn` filter, at the front of
-  its filter chain. Every route on that listener carries explicit per-route
-  overrides: the oauth2 filters of other profiles are disabled, and
-  jwt_authn either requires the route's profile or is disabled. Listeners
-  without opted-in routers are unchanged. The oauth2 filter forwards the
+- **Envoy filters.** When SSO profiles are configured, every HTTPS listener
+  gets one `envoy.filters.http.oauth2.<profile>` filter per browser profile
+  and one `envoy.filters.http.jwt_authn` filter (with a provider per
+  profile) at the front of its filter chain, for **every valid configured
+  profile**, whether or not a router uses it, so opting a router in or out
+  never changes a listener (see [Fixed HTTPS filter chain](#fixed-https-filter-chain)).
+  All of them are installed disabled. The routes of an opted-in virtual host
+  enable their profile's oauth2 filter (wrapped in `match_delegate`, as
+  oauth2 has no per-route config) and select its jwt_authn requirement; the
+  other routes of that route configuration carry explicit disables (the
+  oauth2 filters of other profiles, jwt_authn disabled). Route
+  configurations without opted-in routers carry no SSO per-route config.
+  Because the filters reference them, every configured profile's IdP
+  clusters are emitted and its SDS secret files must exist in the Envoy
+  container, even before a router uses it: a missing secret file of an
+  unused profile now fails the listener update like a used one would. The oauth2 filter forwards the
   access token as `Authorization: Bearer`, which jwt_authn validates against
   the profile's issuer/JWKS, so the IdP must issue **JWT** access tokens.
   Requests already carrying a matching `pass_through_matcher` header (by
@@ -795,8 +1339,11 @@ sso_profiles:
   inline in the profile file.
 - **IdP clusters.** The `cluster` names in `token_endpoint`/`jwks` are
   generated by the control plane (STRICT_DNS to the URI host, port default
-  443, upstream TLS with SNI and certificate validation) for each profile
-  used by at least one accepted router. Profiles may share a cluster name
+  443, upstream TLS with SNI and certificate validation) for every valid
+  configured profile, used or not: Envoy rejects an oauth2 filter whose token
+  endpoint cluster does not exist, and the filters are always installed. An
+  unused profile only costs the clusters' DNS resolution; oauth2 and
+  jwt_authn contact the IdP only for requests on opted-in routes. Profiles may share a cluster name
   only if they point at the same host:port; a name that collides with any
   other generated cluster fails the snapshot like other cluster collisions.
 - **Failure isolation.** Each profile is validated on its own (absolute
@@ -805,15 +1352,17 @@ sso_profiles:
   it. A router naming an unknown or invalid profile, or any profile while
   `SSO_CONFIG_PATH` is unset or unparseable, is skipped with a warning (it is
   not served unprotected). The file is re-read on every snapshot build
-  (docker events and every `RESYNC_INTERVAL`), so edits apply without a
-  restart.
+  (relevant docker events and every `RESYNC_INTERVAL`, see
+  [Docker events and config reload](#docker-events-and-config-reload)), so
+  edits apply without a restart. A build whose output is unchanged is not
+  re-sent to Envoy.
 
-All generated HTTPS route configurations also add
-`Strict-Transport-Security: max-age=31536000; includeSubDomains` to responses
-that do not already carry the header (never on the plain-HTTP redirect
-listener). Listeners with SSO add it through a leading `header_mutation`
-filter as well, because the oauth2 filter's own redirects and errors bypass
-the route configuration's response headers.
+SSO hosts always get HSTS: the global [HSTS](#hsts) policy (by default
+`max-age=31536000; includeSubDomains`), or, when it is turned off with
+`HSTS_MAX_AGE=0`, that default policy anyway on every HTTPS listener as long
+as SSO profiles are configured. It is added by the leading HSTS filter, so
+the oauth2 filter's own login redirects and callback errors (which bypass
+the route configuration's response headers) carry it too.
 
 ### Profile field reference
 
@@ -912,6 +1461,16 @@ On a bearer host:
 - `/.well-known/oauth-protected-resource` (and `/.well-known/oauth-protected-resource/mcp`)
   serve the RFC 9728 document (`resource`, `authorization_servers: [issuer]`,
   `scopes_supported: auth_scopes`) without authentication.
+
+The challenge is added by one host-independent HTTP connection manager
+`local_reply_config` mapper: it matches 401 local replies whose route
+carries the `envoy-control-plane.sso` route metadata (a CEL access-log filter
+on `xds.route_metadata`) and copies the URL from that metadata
+(`%METADATA(ROUTE:envoy-control-plane.sso:resource_metadata)%`). Every route
+of an sso-enabled virtual host carries the metadata, so 401s on other hosts
+(basic auth, ForwardAuth) are untouched and the listener does not change when
+hosts opt in. The Envoy build must include the CEL access-log filter
+(`envoy.access_loggers.extension_filters.cel`, in the standard images).
 
 That is the discovery chain MCP clients follow (MCP authorization spec): 401
 → protected resource metadata → the issuer's authorization server / OIDC
@@ -1110,52 +1669,120 @@ upgrades turned off automatically, as if `websocket: "false"` were set. A
 handshake on such a router gets a quick `403`, and `websocket: "true"` does
 not turn upgrades back on. The buffer filter and its Lua size guard are
 only active on buffered routes, so WebSockets on every other router of the listener work as usual.
+Adding or removing routers with middlewares does not drain open WebSockets
+either: the HTTPS listener's filter chain is fixed (see
+[Fixed HTTPS filter chain](#fixed-https-filter-chain) for the few settings
+that still change it).
 
 ## Observability hooks
 
-Three router labels give per-route control over Envoy's tracing and
-access-logging behavior, implemented with the route decorator/metadata and
-per-route tracing-override semantics the pinned Envoy API exposes:
+Three router labels give per-route control over Envoy's tracing and access
+logging:
 
 | Label | Meaning |
 | --- | --- |
 | `envoy.http.routers.<name>.tracing` | `true` forces 100% trace sampling for this route's traffic; `false` disables tracing for it (0% sampling), overriding whatever the listener/HCM default would otherwise select. Omitted leaves the route at the listener default. |
 | `envoy.http.routers.<name>.tracing.operationname` | Sets the route's per-route span name (`Route.Tracing.Operation`), which takes precedence over the HCM's default operation name. Can be set with or without `.tracing`; setting it alone does not change the sampling decision. |
-| `envoy.http.routers.<name>.accesslog` | `true`\|`false`. Recorded as route metadata (see below) under the `envoy-control-plane.observability` filter-metadata namespace, alongside the router's name and subdomain, so a log-processing or metrics pipeline consuming that metadata can distinguish routers that opted in from ones that didn't. |
+| `envoy.http.routers.<name>.accesslog` | `true`\|`false`. Turns access logging on (`true`) or off (`false`) for this router's requests; omitted follows the [access-log mode](#access-logging). Any other value rejects only that router. |
 
-`.tracing`/`.tracing.operationname` are true per-route Envoy semantics
+`.tracing`/`.tracing.operationname` are per-route Envoy semantics
 (`Route.Tracing.overall_sampling` and `Route.Tracing.operation`) and directly
-change whether/how a request is traced. `.accesslog` is different: **Envoy's
-pinned access-log configuration is listener-scoped, not per-route** — there
-is no field on `Route` that turns access logging on or off for just that
-route in the API version this control plane targets. Setting
-`.accesslog=true|false` therefore does not itself enable or suppress a log
-line; it is a declarative carrier of the operator's intent, recorded as route
-metadata that an access-log format string (or an external log-processing
-pipeline reading Envoy's metadata field) can key off. See
-[Limitations](#observability-limitations) for the precise implication.
+change whether/how a request is traced.
 
-None of these hooks ever place a secret or raw `Authorization`/credential
-header into generated metadata, tracing spans, or (by extension) whatever
-access-log format an operator layers on top: the emitted metadata carries
-only the boolean flag, the router name, and the subdomain — never request
-headers, path query strings, or middleware-scrubbed credentials. Combine this
-with the BasicAuth/ForwardAuth credential-redaction behavior described above
-if request headers themselves ever need to reach a log or trace pipeline.
+### Access logging
+
+Every generated HTTP connection manager — each HTTPS listener (default and
+named [HTTP entrypoints](#http-entrypoints)) and the plain-HTTP redirect
+listener — carries one access log. Like the
+[front-door hardening](#front-door-hardening) settings, it is **operator
+configuration** from the control plane's environment (an invalid value is a
+startup error):
+
+| Variable | Default | Values |
+| --- | --- | --- |
+| `ACCESS_LOG_MODE` | `opt-in` | `off`, `all`, `opt-in` (case-insensitive) |
+| `ACCESS_LOG_PATH` | `stdout` | `stdout` / `/dev/stdout` (Envoy's stdout), `stderr` / `/dev/stderr` (Envoy's stderr), or an absolute file path; a relative path is an error |
+| `ACCESS_LOG_FORMAT` | `text` | `text`, `json` (case-insensitive) |
+
+The modes, and what a router's `.accesslog` label does in each:
+
+| Mode | Logged | `.accesslog=true` | `.accesslog=false` | Requests matching no route |
+| --- | --- | --- | --- | --- |
+| `opt-in` (default) | only opted-in routers | logged | not logged | not logged |
+| `all` | everything except opted-out routers | logged | not logged | logged (404 `NR`, the HTTP→HTTPS redirect, requests rejected before routing) |
+| `off` | nothing; no access log is installed | — | — | — |
+
+The default `opt-in` keeps existing deployments' behavior apart from the
+routers that already set `.accesslog=true`, which now really log.
+
+The label is recorded as route metadata under the
+`envoy-control-plane.observability` filter-metadata namespace (`accesslog`,
+plus the router's name and subdomain), and the access log selects requests
+with a CEL access-log filter on that metadata (`xds.route_metadata`; the
+Envoy build must include `envoy.access_loggers.extension_filters.cel`, as
+the standard images do). The listener's access log therefore depends only on
+the three variables: **adding, removing or flipping `.accesslog` changes
+only the route configuration (RDS)**, never a listener, so no connection is
+drained (see [Fixed HTTPS filter chain](#fixed-https-filter-chain)).
+Changing an `ACCESS_LOG_*` variable does change every listener.
+
+Both formats carry the same fixed fields, in this order:
+
+| Key | Envoy command |
+| --- | --- |
+| `start_time` | `%START_TIME%` |
+| `method` | `%REQ(:METHOD)%` |
+| `path` | `%REQ_WITHOUT_QUERY(X-ENVOY-ORIGINAL-PATH?:PATH)%` |
+| `protocol` | `%PROTOCOL%` |
+| `response_code` | `%RESPONSE_CODE%` |
+| `response_flags` | `%RESPONSE_FLAGS%` |
+| `bytes_received` | `%BYTES_RECEIVED%` |
+| `bytes_sent` | `%BYTES_SENT%` |
+| `duration` | `%DURATION%` (ms) |
+| `upstream_service_time` | `%RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)%` |
+| `authority` | `%REQ(:AUTHORITY)%` |
+| `downstream_remote_address` | `%DOWNSTREAM_REMOTE_ADDRESS%` |
+| `user_agent` | `%REQ(USER-AGENT)%` |
+| `request_id` | `%REQ(X-REQUEST-ID)%` |
+| `route_name` | `%ROUTE_NAME%` |
+| `router` | `%METADATA(ROUTE:envoy-control-plane.observability:router)%` |
+| `upstream_host` | `%UPSTREAM_HOST%` |
+| `upstream_cluster` | `%UPSTREAM_CLUSTER%` |
+
+`text` writes one line per request, Envoy-default style:
+
+```text
+[2026-12-10T19:31:05.878Z] "GET /cb HTTP/2" 503 UF 0 167 0 - "app.example.com" 172.18.0.1:37512 "curl/8.14.1" "1180eb46-..." app app "172.18.0.5:8080" app
+```
+
+`json` writes one JSON object per line with the keys above (`-` / `null` for
+an absent value, e.g. `router` on a route without the label).
+
+**What is never logged:** `Authorization`, `Proxy-Authorization`, `Cookie`
+and `Set-Cookie` values, any other request header beyond the fixed fields,
+and the query string — the path is logged without it, because OAuth/SSO
+callbacks carry `code` and `state` there. The format is fixed: it cannot be
+changed by labels or the environment.
+
+`ACCESS_LOG_PATH` is opened by **Envoy**, not by the control plane: a file
+path is a path inside the Envoy container. Mount a volume there and make
+sure the directory exists and is writable by the Envoy process. Envoy opens
+(creates) the file when it loads the listener, so a missing directory makes
+Envoy reject the listener update. Envoy does not rotate the file; with
+stdout/stderr, the container runtime's log driver handles rotation.
+
+Envoy buffers access-log writes (file and stdout/stderr alike) and flushes
+them every 10 seconds by default (or when its buffer fills), so a line can
+appear up to ~10 s after the request. If near-real-time logs matter, lower
+the interval with Envoy's `--file-flush-interval-msec` command-line flag
+(e.g. `--file-flush-interval-msec 1000`) in the Envoy container's command.
 
 ### Observability limitations {#observability-limitations}
 
-- `.accesslog` does not, by itself, install or configure an access-log sink
-  (Envoy's `stdout`/`file`/gRPC access loggers) or filter which requests are
-  written to one — that remains an operator concern (the Envoy bootstrap
-  template's listener `access_log` stanza), independent of this control
-  plane's generated resources, because access logging is listener-scoped in
-  the pinned API and this milestone's per-route hook cannot select a
-  listener-level sink per route. `.accesslog=false` is therefore *not* a
-  guarantee that a route's requests are absent from whatever sink the
-  listener does have configured; it only stops that route from carrying the
-  observability metadata an access-log format or downstream consumer would
-  otherwise use to flag it as "opted in".
+- TCP routers (`envoy.tcp.*`, `tcp_proxy` filter chains) have no access log;
+  only the HTTP connection managers above do.
+- The log format and the set of fields are fixed (see [Access
+  logging](#access-logging)); per-router formats or sinks are not supported.
 - `.tracing`/`.tracing.operationname` require the listener to actually have
   tracing configured (an HCM `tracing` provider) to have any effect; on a
   listener with tracing disabled entirely, a per-route override has nothing
@@ -1270,6 +1897,13 @@ envoy.tcp.services.rollout.weighted.services.1.weight: "10"
 A service cannot combine direct servers and weighted children in the same
 definition; unknown, invalid, or cyclic services invalidate only the
 routers that reference them.
+
+Replicas whose Docker HEALTHCHECK is `starting` or `unhealthy` contribute no
+endpoints, exactly as for HTTP services (opt out with
+`envoy.docker.ignorehealth: "true"`). A TCP router whose service has no
+healthy replica stays on its listener; Envoy accepts the connection and
+closes it because there is no upstream. See
+[Docker HEALTHCHECK status](#docker-healthcheck-status).
 
 ### TCP precedence and conflicts
 
@@ -1396,6 +2030,7 @@ features documented elsewhere in this file) are supported.
 | `traefik.http.middlewares.<m>.forwardauth.address=...` | `envoy.http.middlewares.<m>.forwardauth.address=...` | Same idea (fail-closed external auth check); field names differ slightly (`trustforwardheader`, `authresponseheaders`, etc.) — see [Security middleware](#security-middleware) for the full set. |
 | `traefik.http.middlewares.<m>.ratelimit.average=10` | `envoy.http.middlewares.<m>.ratelimit.average=10` | Same `average`/`burst`/`period` shape, but this is a **local, per-Envoy-process** token bucket, not Traefik's (also local-by-default) limiter — see the rate-limiting note under [Security middleware](#security-middleware) for the N-replica caveat. There is no global/distributed rate limiter in this milestone. |
 | `traefik.http.services.<s>.loadbalancer.server.port=8080` | `envoy.http.services.<s>.loadbalancer.servers.0.port=8080` | Named services here always use the indexed `servers.<n>.port` form (supporting multiple backends/replicas per service), where Traefik's Docker provider infers one port automatically per container. |
+| *(provider default: skip starting/unhealthy containers)* | *(same default)*; `envoy.docker.ignorehealth=true` opts a container out | Both skip containers whose Docker HEALTHCHECK is `starting` or `unhealthy`. When no healthy server is left, Traefik by default (`allowEmptyServices=false`) drops the router, so requests fall through to other routers or 404; this control plane always keeps the router and answers `503`, like Traefik with `allowEmptyServices=true`. Traefik has no per-container opt-out label. See [Docker HEALTHCHECK status](#docker-healthcheck-status). |
 | `traefik.tcp.routers.<r>.rule=HostSNI(\`db.example.com\`)` | `envoy.tcp.routers.<r>.rule=HostSNI(db.example.com)` | Same idea, no backticks. See [TCP routers](#tcp-routers-raw-tcp-and-tls-passthrough). |
 | `traefik.tcp.routers.<r>.tls.passthrough=true` | `envoy.tcp.routers.<r>.tls.passthrough=true` | Same semantics. |
 

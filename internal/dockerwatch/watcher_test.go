@@ -273,9 +273,9 @@ func TestParseRouters_TracingFalseDistinctFromUnset(t *testing.T) {
 }
 
 func TestParseRouters_ObservabilityInvalidIsolated(t *testing.T) {
-	// An invalid .tracing bool rejects only that router; the sibling is
-	// unaffected. An empty entrypoints entry and an empty operationname are
-	// also rejected individually.
+	// An invalid .tracing or .accesslog bool rejects only that router; the
+	// sibling is unaffected. An empty entrypoints entry and an empty
+	// operationname are also rejected individually.
 	got, bad, err := parseRouters(map[string]string{
 		"envoy.http.routers.bad.subdomain":              "badsite",
 		"envoy.http.routers.bad.port":                   "8080",
@@ -286,13 +286,16 @@ func TestParseRouters_ObservabilityInvalidIsolated(t *testing.T) {
 		"envoy.http.routers.bad3.subdomain":             "bad3",
 		"envoy.http.routers.bad3.port":                  "8082",
 		"envoy.http.routers.bad3.tracing.operationname": "",
+		"envoy.http.routers.bad4.subdomain":             "bad4",
+		"envoy.http.routers.bad4.port":                  "8084",
+		"envoy.http.routers.bad4.accesslog":             "maybe",
 		"envoy.http.routers.ok.subdomain":               "fine",
 		"envoy.http.routers.ok.port":                    "8083",
 	})
 	if err != nil {
 		t.Fatalf("parseRouters() unexpected error: %v", err)
 	}
-	for _, name := range []string{"bad", "bad2", "bad3"} {
+	for _, name := range []string{"bad", "bad2", "bad3", "bad4"} {
 		if _, ok := bad[name]; !ok {
 			t.Errorf("expected router %q in badRouters, got %v", name, bad)
 		}

@@ -170,6 +170,10 @@ type TCPService struct {
 	// DiscoveryNetwork records the effective Docker network so conflicting
 	// discovery policies are not silently merged.
 	DiscoveryNetwork string
+	// HasServers marks a service defined by loadbalancer server ports. Its
+	// Endpoints may legitimately be empty when every backing container is
+	// excluded by its Docker health status; Envoy then closes connections.
+	HasServers bool
 }
 
 // Validate checks a TCPService's structural invariants.
@@ -177,10 +181,10 @@ func (s TCPService) Validate() error {
 	if s.Name == "" {
 		return fmt.Errorf("tcp service name is empty")
 	}
-	if len(s.Endpoints) > 0 && len(s.Weighted) > 0 {
+	if (len(s.Endpoints) > 0 || s.HasServers) && len(s.Weighted) > 0 {
 		return fmt.Errorf("tcp service %q cannot define both loadbalancer servers and weighted services", s.Name)
 	}
-	if len(s.Endpoints) == 0 && len(s.Weighted) == 0 {
+	if len(s.Endpoints) == 0 && len(s.Weighted) == 0 && !s.HasServers {
 		return fmt.Errorf("tcp service %q has no servers or weighted services", s.Name)
 	}
 	for i, ep := range s.Endpoints {

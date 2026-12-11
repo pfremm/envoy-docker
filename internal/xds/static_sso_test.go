@@ -37,9 +37,9 @@ func buildStaticSSOSnapshot(t *testing.T, routes map[string]model.Route, ssoCfg 
 
 // TestStaticSSO_IdenticalToDockerLabel: a static router with sso: nas
 // produces exactly the xDS a docker router labeled .sso=nas on the same
-// subdomain does: the HTTPS listener's filter chain (sso_hsts, oauth2.nas,
-// jwt_authn), the route configuration (per-route oauth2/jwt_authn overrides,
-// callback vhost, HSTS response header) and the clusters (route + IdP), with
+// subdomain does: the HTTPS listener's filter chain (hsts, hsts_route,
+// oauth2.nas, jwt_authn), the route configuration (per-route oauth2/jwt_authn
+// overrides, callback vhost) and the clusters (route + IdP), with
 // an unlabeled router alongside staying public in both.
 func TestStaticSSO_IdenticalToDockerLabel(t *testing.T) {
 	ssoCfg := testSSOConfig(t, "nas")
@@ -55,8 +55,8 @@ func TestStaticSSO_IdenticalToDockerLabel(t *testing.T) {
 	if d, s := httpsHCM(t, docker), httpsHCM(t, static); !proto.Equal(d, s) {
 		t.Errorf("https listener HCM differs:\ndocker: %v\nstatic: %v", filterNames(d), filterNames(s))
 	}
-	if names := filterNames(httpsHCM(t, static)); len(names) < 3 || names[0] != ssoHSTSFilterName || names[1] != oauth2FilterName("nas") || names[2] != jwtAuthnFilterName {
-		t.Errorf("static sso filter order = %v, want sso_hsts, oauth2.nas, jwt_authn first", names)
+	if names := filterNames(httpsHCM(t, static)); len(names) < 4 || names[0] != hstsFilterName || names[2] != oauth2FilterName("nas") || names[3] != jwtAuthnFilterName {
+		t.Errorf("static sso filter order = %v, want hsts, hsts_route, oauth2.nas, jwt_authn first", names)
 	}
 
 	drc, src := httpsRouteConfig(t, docker), httpsRouteConfig(t, static)
@@ -76,12 +76,8 @@ func TestStaticSSO_IdenticalToDockerLabel(t *testing.T) {
 	if www := routesByName(src)["www"]; !oauth2Disabled(t, www, "nas") || !jwtPerRoute(t, www).GetDisabled() {
 		t.Error("unlabeled router next to a static sso router must stay public")
 	}
-	var hsts bool
-	for _, h := range src.ResponseHeadersToAdd {
-		hsts = hsts || h.GetHeader().GetKey() == "Strict-Transport-Security"
-	}
-	if !hsts {
-		t.Error("https route config lacks the HSTS response header")
+	if hstsFilterValue(t, httpsHCM(t, static)) == "" {
+		t.Error("https listener lacks the HSTS filter")
 	}
 
 	dClusters, sClusters := docker.GetResources(resourcev3.ClusterType), static.GetResources(resourcev3.ClusterType)
@@ -213,7 +209,7 @@ func TestStaticSSO_ApexWithCallbackHost(t *testing.T) {
 	if pub := vhostByDomain(rc, "truenas.example.com"); pub == nil || !jwtPerRoute(t, pub.Routes[0]).GetDisabled() {
 		t.Error("unlabeled static router must stay public next to the apex sso router")
 	}
-	if names := filterNames(httpsHCM(t, snap)); len(names) < 2 || names[1] != oauth2FilterName("nas") {
+	if names := filterNames(httpsHCM(t, snap)); len(names) < 3 || names[2] != oauth2FilterName("nas") {
 		t.Errorf("https filters = %v, want oauth2.nas", names)
 	}
 }

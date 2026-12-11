@@ -13,10 +13,11 @@ import (
 	"os"
 	"os/signal"
 	"sort"
-	"strconv"
-	"sync/atomic"
 	"syscall"
 	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 
 	"github.com/bryanpfremm/envoy-control-plane/internal/config"
 	"github.com/bryanpfremm/envoy-control-plane/internal/dockerwatch"
@@ -25,6 +26,7 @@ import (
 	"github.com/bryanpfremm/envoy-control-plane/internal/sso"
 	"github.com/bryanpfremm/envoy-control-plane/internal/staticconfig"
 	"github.com/bryanpfremm/envoy-control-plane/internal/xds"
+	"github.com/bryanpfremm/envoy-control-plane/internal/xdstls"
 )
 
 func main() {
@@ -51,13 +53,31 @@ func run(logger *slog.Logger) error {
 	}
 	logger.Info("loaded static routes", "count", len(staticRoutes))
 
-	watcher, err := dockerwatch.New(cfg.DockerHost, cfg.DockerNetwork, cfg.ResyncInterval, logger)
+	watcher, err := dockerwatch.New(cfg.DockerHost, cfg.DockerNetwork, cfg.ResyncInterval, cfg.DockerEventDebounce, logger)
 	if err != nil {
 		return fmt.Errorf("creating docker watcher: %w", err)
 	}
 	defer watcher.Close()
 
-	adsServer := xds.NewServer(logger)
+	var grpcOpts []grpc.ServerOption
+	if cfg.XDSMTLS() {
+		// The files are validated now (startup fails on a bad cert, key or
+		// CA) and re-read on later handshakes whenever they change.
+		reloader, err := xdstls.New(xdstls.Files{
+			CertFile:     cfg.XDSTLSCertFile,
+			KeyFile:      cfg.XDSTLSKeyFile,
+			ClientCAFile: cfg.XDSTLSClientCAFile,
+		}, logger)
+		if err != nil {
+			return fmt.Errorf("xds mtls: %w", err)
+		}
+		grpcOpts = append(grpcOpts, grpc.Creds(credentials.NewTLS(reloader.TLSConfig())))
+		logger.Info("xds transport", "mode", "mtls", "cert_file", cfg.XDSTLSCertFile, "client_ca_file", cfg.XDSTLSClientCAFile)
+	} else {
+		logger.Warn("xds transport", "mode", "plaintext",
+			"hint", "the xDS port is unauthenticated: keep it on a trusted network, or set XDS_TLS_CERT_FILE, XDS_TLS_KEY_FILE and XDS_TLS_CLIENT_CA_FILE for mTLS")
+	}
+	adsServer := xds.NewServer(logger, grpcOpts...)
 
 	// SSO profiles are re-read on every snapshot build (each docker event
 	// and every RESYNC_INTERVAL), so edits apply without a restart. A file
@@ -76,6 +96,8 @@ func run(logger *slog.Logger) error {
 		HTTPEntrypoints:        cfg.HTTPEntrypoints,
 		DefaultHTTPEntrypoint:  cfg.DefaultHTTPEntrypoint,
 		DefaultHTTPEntrypoints: cfg.DefaultHTTPEntrypoints,
+		FrontDoor:              &cfg.FrontDoor,
+		AccessLog:              &cfg.AccessLog,
 		Logger:                 logger,
 	}
 
@@ -89,25 +111,35 @@ func run(logger *slog.Logger) error {
 
 	updates := make(chan model.Configuration)
 
-	var version atomic.Uint64
+	// Snapshots are versioned by a hash of their content; a rebuild that
+	// produces the same resources (a resync, or a docker event that changed
+	// nothing routable) is not re-pushed to Envoy.
+	publisher := xds.NewPublisher(adsServer)
 
 	applyUpdate := func(dockerConfig model.Configuration) error {
 		merged := xds.Merge(dockerConfig.HTTP.Routes, staticRoutes, logger)
 		httpConfig := model.HTTPConfiguration{Routes: merged, Services: dockerConfig.HTTP.Services, Middlewares: dockerConfig.HTTP.Middlewares}
-		v := version.Add(1)
 		buildCfg := snapCfg
 		buildCfg.SSO = ssoLoader.Current()
-		snap, err := xds.BuildSnapshotForConfigWithTCP(strconv.FormatUint(v, 10), httpConfig, dockerConfig.TCP, buildCfg)
+		snap, err := xds.BuildSnapshotForConfigWithTCP("", httpConfig, dockerConfig.TCP, buildCfg)
 		if err != nil {
 			return fmt.Errorf("building snapshot: %w", err)
 		}
-		if err := adsServer.SetSnapshot(ctx, snap); err != nil {
+		version, published, err := publisher.Publish(ctx, snap)
+		if err != nil {
 			return fmt.Errorf("publishing snapshot: %w", err)
 		}
-		logger.Info("published snapshot", "version", v, "routes", len(merged), "tcp_routers", len(dockerConfig.TCP.Routers))
+		if published {
+			logger.Info("published snapshot", "version", version, "routes", len(merged), "tcp_routers", len(dockerConfig.TCP.Routers))
+		} else {
+			logger.Debug("snapshot unchanged, not republishing", "version", version)
+		}
 
+		// The info page follows every successful build, not just published
+		// ones: route metadata that never reaches Envoy (e.g. the origin
+		// container name after a rename) still shows up.
 		if infoSrv != nil {
-			infoSrv.Update(buildInfoView(cfg, merged, strconv.FormatUint(v, 10)))
+			infoSrv.Update(buildInfoView(cfg, merged, version))
 		}
 		return nil
 	}
@@ -165,7 +197,7 @@ func run(logger *slog.Logger) error {
 	select {
 	case <-ctx.Done():
 		logger.Info("shutting down")
-		adsServer.GracefulStop()
+		adsServer.GracefulStopTimeout(xds.DefaultGracefulStopTimeout)
 		if infoHTTPSrv != nil {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -176,12 +208,12 @@ func run(logger *slog.Logger) error {
 		<-applyErrCh
 		return nil
 	case err := <-watchErrCh:
-		adsServer.GracefulStop()
+		adsServer.GracefulStopTimeout(xds.DefaultGracefulStopTimeout)
 		return fmt.Errorf("docker watcher stopped: %w", err)
 	case err := <-serveErrCh:
 		return fmt.Errorf("ads server stopped: %w", err)
 	case err := <-infoErrCh:
-		adsServer.GracefulStop()
+		adsServer.GracefulStopTimeout(xds.DefaultGracefulStopTimeout)
 		return fmt.Errorf("info server stopped: %w", err)
 	}
 }

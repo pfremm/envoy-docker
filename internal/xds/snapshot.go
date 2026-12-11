@@ -32,6 +32,8 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	"github.com/bryanpfremm/envoy-control-plane/internal/accesslog"
+	"github.com/bryanpfremm/envoy-control-plane/internal/frontdoor"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 	"github.com/bryanpfremm/envoy-control-plane/internal/sso"
 )
@@ -82,15 +84,27 @@ type Config struct {
 	// Logger, when non-nil, receives warnings for label-derived problems
 	// that are handled by skipping the offending router (unknown
 	// entrypoint names, overlapping TCP filter-chain matches,
-	// untranslatable rules). Label-derived input is untrusted, so such
-	// problems never fail the whole snapshot: one bad container label must
-	// not wedge config updates for every other container. A nil Logger
-	// skips silently.
+	// untranslatable rules, unknown middleware/service references,
+	// conflicting forwardauth or ipstrategy settings, recursive or
+	// unresolvable errors middleware; see rejectConflictingRoutes).
+	// Label-derived input is untrusted, so such problems never fail the
+	// whole snapshot: one bad container label must not wedge config
+	// updates for every other container. A nil Logger skips silently.
 	Logger *slog.Logger
 
 	// SSO is the operator's SSO profile config (SSO_CONFIG_PATH). Nil means
 	// SSO is not configured: routers with an .sso label are rejected.
 	SSO *sso.Config
+
+	// FrontDoor is the operator's listener-level hardening (path
+	// normalization, request header limits, downstream TLS policy, global
+	// HSTS). Nil means frontdoor.Defaults().
+	FrontDoor *frontdoor.Settings
+
+	// AccessLog is the operator's access logging of every generated HTTP
+	// connection manager (mode, destination, format). Nil means
+	// accesslog.Defaults().
+	AccessLog *accesslog.Settings
 }
 
 // Merge combines docker-derived and static routes into one map keyed by
@@ -134,7 +148,12 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 	if err := validateEntrypointPorts(cfg); err != nil {
 		return nil, err
 	}
-	if err := validateNoErrorRecursion(routes); err != nil {
+	fd, err := cfg.frontDoor()
+	if err != nil {
+		return nil, err
+	}
+	al, err := cfg.accessLog()
+	if err != nil {
 		return nil, err
 	}
 
@@ -152,6 +171,7 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 	}
 	routes = dedupeRouteNames(routes, logger)
 	routes = filterSSORoutes(routes, cfg, logger)
+	routes = rejectConflictingRoutes(routes, false, logger)
 	byEntrypoint, entrypointNames := groupRoutesByEntrypoint(routes, cfg, logger)
 
 	// One RDS route configuration per entrypoint. The default entrypoint
@@ -270,9 +290,8 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 		}
 	}
 
-	// SSO runs after the error-service virtual hosts exist (so they get the
-	// disabled overrides too) and before the security defaults (so the
-	// synthesized callback routes get the ext_authz disabled override).
+	// SSO runs after the error-service virtual hosts exist, so they get the
+	// explicit disabled oauth2/jwt_authn overrides too.
 	ssoP := planSSO(routeConfigs, published, cfg, logger)
 	for _, c := range ssoP.clusters {
 		if owner, exists := clusterOwners[c.Name]; exists {
@@ -281,18 +300,13 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 		clusterOwners[c.Name] = "SSO profile IdP cluster"
 		clusters = append(clusters, c)
 	}
-	applySecurityDefaultsToAll(routeConfigs, plan)
-	for _, rc := range routeConfigs {
-		applyHSTS(rc)
-	}
-
 	// The default entrypoint's listeners are the legacy http_listener (plain
 	// HTTP -> HTTPS redirect) and https_listener (TLS, RDS). Each extra
 	// entrypoint gets its own TLS listener on its configured port, serving
 	// its own RDS route config.
 	listeners := []cachetypes.Resource{
-		buildHTTPListener(cfg.HTTPPort, cfg.HTTPSPort),
-		buildHTTPSListener(httpsListenerName, cfg.HTTPSPort, httpsRouteConfigName, cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.byRouteConfig[httpsRouteConfigName], ssoP.hostsByRouteConfig[httpsRouteConfigName]),
+		buildHTTPListener(cfg.HTTPPort, cfg.HTTPSPort, fd, al),
+		buildHTTPSListener(httpsListenerName, cfg.HTTPSPort, httpsRouteConfigName, cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd, al),
 	}
 	for _, ep := range entrypointNames {
 		if ep == defaultEntrypointName {
@@ -304,7 +318,7 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 		}
 		listeners = append(listeners, buildHTTPSListener(
 			httpsListenerName+"__"+ep, port, httpsRouteConfigName+"__"+ep,
-			cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.byRouteConfig[httpsRouteConfigName+"__"+ep], ssoP.hostsByRouteConfig[httpsRouteConfigName+"__"+ep]))
+			cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd, al))
 	}
 
 	tcpListeners, tcpClusters, tcpEndpoints, err := buildTCPResources(tcpCfg, cfg, logger)
@@ -876,12 +890,15 @@ func routeResourceName(route model.Route) string {
 }
 
 // observabilityMetadataNamespace is the Envoy route-metadata namespace this
-// control plane uses to carry the .accesslog hook. It is a declarative carrier
-// of intent: Envoy access logging is listener-scoped (the pinned API has no
-// per-route access-log field), so this metadata records the operator's intent
-// without altering routing behavior. It never carries secrets or raw auth
-// headers (see LABELS.md limitations).
-const observabilityMetadataNamespace = "envoy-control-plane.observability"
+// control plane uses to carry the .accesslog hook. The access log of every
+// HTTP connection manager (accessLogs) selects requests with a CEL filter on
+// the observabilityAccessLogKey field of this namespace, so the hook turns
+// logging on or off per route without changing the listener. It never
+// carries secrets or raw auth headers.
+const (
+	observabilityMetadataNamespace = "envoy-control-plane.observability"
+	observabilityAccessLogKey      = "accesslog"
+)
 
 // applyRouteObservability applies a route's per-route observability hooks to a
 // generated Envoy route:
@@ -891,8 +908,9 @@ const observabilityMetadataNamespace = "envoy-control-plane.observability"
 //     the route decorator and the HCM tracing operation).
 //   - .tracing=true|false -> Route.Tracing sampling: true forces 100% sampling,
 //     false disables tracing for the route's traffic (0% sampling).
-//   - .accesslog=true|false -> route metadata under the observability namespace
-//     (a declarative carrier; access logging itself is listener-scoped).
+//   - .accesslog=true|false -> route metadata under the observability
+//     namespace, which the access log's CEL filter (accessLogs) reads: true
+//     opts the route in (mode opt-in), false opts it out (mode all).
 //
 // A nil route.Tracing leaves tracing at the listener/HCM default. Only the
 // fields the operator set are emitted, so an unset hook never overrides the
@@ -926,9 +944,9 @@ func applyRouteObservability(er *routev3.Route, route model.Route) {
 			md.FilterMetadata = map[string]*structpb.Struct{}
 		}
 		st, err := structpb.NewStruct(map[string]any{
-			"accesslog": enabled,
-			"subdomain": route.Subdomain,
-			"router":    routeResourceName(route),
+			observabilityAccessLogKey: enabled,
+			"subdomain":               route.Subdomain,
+			"router":                  routeResourceName(route),
 		})
 		if err != nil {
 			// The struct is built from fixed string/bool values; failure is a
@@ -1085,8 +1103,12 @@ func buildRouteMatchFromTerm(term model.DNFTerm) (*routev3.RouteMatch, error) {
 }
 
 // buildHTTPListener returns the plain-HTTP listener that unconditionally
-// redirects every request to HTTPS on the same host.
-func buildHTTPListener(port, httpsPort uint32) *listenerv3.Listener {
+// redirects every request to HTTPS on the same host. It gets the same HTTP
+// connection manager hardening (hardenHCM) and access logging (accessLogs)
+// as the HTTPS listeners but never HSTS (ignored by browsers over plain
+// HTTP, and misleading). Its redirect route carries no observability
+// metadata, so its requests are logged only in the "all" access-log mode.
+func buildHTTPListener(port, httpsPort uint32, fd frontdoor.Settings, al accesslog.Settings) *listenerv3.Listener {
 	// Redirect to HTTPS. When HTTPS runs on a different port than HTTP
 	// (e.g. 8080 -> 8443 behind host port mappings), a bare https://
 	// scheme rewrite would send clients back to the HTTP port; name the
@@ -1124,6 +1146,8 @@ func buildHTTPListener(port, httpsPort uint32) *listenerv3.Listener {
 		RouteSpecifier: &hcmv3.HttpConnectionManager_RouteConfig{RouteConfig: routeConfig},
 		HttpFilters:    []*hcmv3.HttpFilter{routerHTTPFilter()},
 	}
+	hardenHCM(hcm, fd)
+	hcm.AccessLog = accessLogs(al)
 
 	return &listenerv3.Listener{
 		Name:    httpListenerName,
@@ -1147,72 +1171,18 @@ func buildHTTPListener(port, httpsPort uint32) *listenerv3.Listener {
 // referenced here only by cluster name + secret name. listenerName names the
 // generated listener (the default entrypoint uses the legacy "https_listener";
 // extra entrypoints use "https_listener__<entrypoint>").
-func buildHTTPSListener(listenerName string, port uint32, routeConfigName, certSecretName, acmeSDSClusterName string, plan *securityPlan, ssoProfiles []sso.Profile, ssoHosts []string) *listenerv3.Listener {
-	// SSO (HSTS, oauth2 per profile, then jwt_authn) runs first: an
-	// unauthenticated request is redirected to the IdP before any other
-	// filter acts on it.
-	// Listeners with no opted-in router get no SSO filters at all.
-	filters := ssoHTTPFilters(ssoProfiles)
-	var extAuthzFilter, basicAuthRemoveFilter *hcmv3.HttpFilter
-	for _, filter := range plan.listenerFilters {
-		switch filter.Name {
-		case extAuthzFilterName:
-			extAuthzFilter = filter
-		case basicAuthRemoveFilterName:
-			basicAuthRemoveFilter = filter
-		default:
-			filters = append(filters, filter)
-		}
-	}
-	// Request mutations precede ForwardAuth so the authorization decision is
-	// made against exactly the path and headers the upstream would receive.
-	filters = append(filters, mutationHTTPFilter())
-	if extAuthzFilter != nil {
-		filters = append(filters, extAuthzFilter)
-	}
-	// BasicAuth credential cleanup must run after every auth filter but before
-	// CORS/router dispatch so removeheader cannot be undone by an earlier Lua
-	// mutation or hide credentials from ForwardAuth in a composed chain.
-	if basicAuthRemoveFilter != nil {
-		filters = append(filters, basicAuthRemoveFilter)
-	}
-	// gRPC-Web must run before CORS: it rewrites the gRPC-Web request into
-	// standard gRPC framing on the way in and translates the trailers-only
-	// gRPC response back on the way out, and CORS preflight handling for a
-	// browser-originated gRPC-Web call must see the grpc-web request shape.
-	if plan.needGRPCWeb {
-		filters = append(filters, grpcWebHTTPFilter())
-	}
-	// Compression runs late (after routing decisions are effectively fixed
-	// but before the router itself) so it compresses exactly the response
-	// bytes the client will receive, after any other response mutation.
-	filters = append(filters, buildCompressorFilters(plan.compressConfig)...)
-	if plan.needCustomResponse {
-		filters = append(filters, customResponseHTTPFilter())
-	}
-	filters = append(filters, corsHTTPFilter())
-	// The buffer filter (disabled listener-wide, enabled only on buffered
-	// routes) sits last before the router: auth filters reject unauthenticated
-	// requests before their bodies are buffered, and its 413 local reply
-	// still passes back through CORS, custom_response and the compressors on
-	// the encode path. It acts on request bodies only, so its order relative
-	// to the response-side compressor does not matter.
-	//
-	// The Lua size guard (bufferLimitHTTPFilter) comes right after the buffer
-	// filter, not before it. First in line, its handle:body() would buffer
-	// under the stream's default limit (the 1 MiB connection buffer), because
-	// the buffer filter raises that to the route's limit only once it sees the
-	// headers: live, a 1.5 MB HTTP/1.1 POST to a route allowing 2 MiB got
-	// 413. After the buffer filter, the guard only ever runs on
-	// a body the buffer filter already holds complete under the route's limit;
-	// it decides the case the buffer filter passes unchecked (an HTTP/2 body
-	// in a single DATA frame with END_STREAM). The cost: a Content-Length
-	// above the limit is rejected once the limit is exceeded, not before the
-	// body is read.
-	if plan.needBuffer {
-		filters = append(filters, bufferHTTPFilter(), bufferLimitHTTPFilter())
-	}
-	filters = append(filters, routerHTTPFilter())
+//
+// Its HTTP filter chain is fixed (buildHTTPSFilters), so the listener only
+// changes with operator configuration (ports, certificate, SSO profiles,
+// front-door settings) and the few label-derived settings that only exist at
+// the HTTP connection manager level (securityPlan: XFF trust, compress and
+// basicauth.headerfield variants). ssoProfiles are every valid configured SSO profile, sorted. fd
+// is the operator's front-door hardening (hardenHCM, downstreamTLSParams,
+// the global HSTS policy); al is the operator's access logging (accessLogs),
+// which selects routers per request from route metadata, so a router's
+// .accesslog label never changes the listener.
+func buildHTTPSListener(listenerName string, port uint32, routeConfigName, certSecretName, acmeSDSClusterName string, plan *securityPlan, ssoProfiles []sso.Profile, fd frontdoor.Settings, al accesslog.Settings) *listenerv3.Listener {
+	filters := buildHTTPSFilters(plan, ssoProfiles, listenerHSTS(fd, ssoProfiles))
 
 	hcm := &hcmv3.HttpConnectionManager{
 		StatPrefix: "https",
@@ -1227,9 +1197,11 @@ func buildHTTPSListener(listenerName string, port uint32, routeConfigName, certS
 		// routers opt out with .websocket=false (applyRouteWebSocket).
 		// Without this, Envoy rejects `Upgrade: websocket` with 403.
 		UpgradeConfigs: []*hcmv3.HttpConnectionManager_UpgradeConfig{{UpgradeType: websocketUpgradeType}},
-		// RFC 9728 challenge on sso hosts' 401s (nil without sso hosts).
-		LocalReplyConfig: ssoChallengeLocalReplyConfig(ssoHosts),
+		// RFC 9728 challenge on sso hosts' 401s (nil without SSO profiles).
+		LocalReplyConfig: ssoChallengeLocalReplyConfig(ssoProfiles),
 	}
+	hardenHCM(hcm, fd)
+	hcm.AccessLog = accessLogs(al)
 	if plan.xffNumTrustedHops > 0 {
 		// Honor the ipstrategy.depth of the IP allow/deny middleware: trust
 		// that many X-Forwarded-For hops so RemoteIp-based RBAC principals
@@ -1254,6 +1226,7 @@ func buildHTTPSListener(listenerName string, port uint32, routeConfigName, certS
 			// certificate still reaches that host's virtual host.
 			// WebSocket clients negotiate http/1.1 and upgrade there.
 			AlpnProtocols: []string{"h2", "http/1.1"},
+			TlsParams:     downstreamTLSParams(fd),
 			TlsCertificateSdsSecretConfigs: []*tlsv3.SdsSecretConfig{
 				{
 					Name:      certSecretName,
@@ -1281,6 +1254,78 @@ func buildHTTPSListener(listenerName string, port uint32, routeConfigName, certS
 			},
 		},
 	}
+}
+
+// buildHTTPSFilters returns the fixed HTTPS filter chain. Every optional
+// filter is installed whether or not any route uses it, disabled unless noted;
+// routes enable what their middleware chain needs via typed_per_filter_config
+// (applyRouteMiddlewares, applyRouteSecurity, planSSO). hstsValue is the
+// listener's HSTS policy ("" for none, see listenerHSTS).
+func buildHTTPSFilters(plan *securityPlan, ssoProfiles []sso.Profile, hstsValue string) []*hcmv3.HttpFilter {
+	// HSTS comes first so it sees every response on the encode path, the
+	// local replies of every later filter included (hstsHTTPFilters).
+	filters := hstsHTTPFilters(hstsValue)
+	// SSO (oauth2 per browser profile, then jwt_authn and the client-id
+	// RBAC) runs next: an unauthenticated request is redirected to the IdP
+	// or rejected before any other filter acts on it. These are installed
+	// for every configured profile (operator config, not labels) and
+	// enabled only on routes of opted-in virtual hosts. Without SSO profiles
+	// there are no SSO filters at all.
+	filters = append(filters, ssoHTTPFilters(ssoProfiles)...)
+
+	// Cheap local checks next: rate limit, the BasicAuth realm response hook
+	// (before basic_auth so it sees basic_auth's 401 on the encode path),
+	// basic_auth (one instance per basicauth.headerfield, see
+	// basicAuthFilterNameFor) and the IP allow/deny RBAC.
+	filters = append(filters, localRateLimitHTTPFilter(), basicAuthRealmHTTPFilter(), basicAuthHTTPFilter(""))
+	for _, header := range plan.basicAuthHeaderFields {
+		filters = append(filters, basicAuthHTTPFilter(header))
+	}
+	filters = append(filters, ipRBACHTTPFilter())
+	// Request mutations (always enabled; a no-op unless the route carries a
+	// Lua program) precede ForwardAuth so the authorization decision is made
+	// against exactly the path and headers the upstream would receive.
+	filters = append(filters, mutationHTTPFilter(), extAuthzHTTPFilter())
+	// BasicAuth credential cleanup must run after every auth filter but before
+	// CORS/router dispatch so removeheader cannot be undone by an earlier Lua
+	// mutation or hide credentials from ForwardAuth in a composed chain.
+	filters = append(filters, basicAuthRemoveHTTPFilter())
+	// gRPC-Web must run before CORS: it rewrites the gRPC-Web request into
+	// standard gRPC framing on the way in and translates the trailers-only
+	// gRPC response back on the way out, and CORS preflight handling for a
+	// browser-originated gRPC-Web call must see the grpc-web request shape.
+	filters = append(filters, grpcWebHTTPFilter())
+	// Compression runs late (after routing decisions are effectively fixed
+	// but before the router itself) so it compresses exactly the response
+	// bytes the client will receive, after any other response mutation. The
+	// default pair comes first, then one pair per non-default setting; a
+	// route enables exactly one pair.
+	filters = append(filters, buildCompressorFilters(nil)...)
+	for _, cm := range plan.compressVariants {
+		filters = append(filters, buildCompressorFilters(cm)...)
+	}
+	// CORS stays enabled listener-wide: without a per-route policy it passes
+	// requests through.
+	filters = append(filters, customResponseHTTPFilter(), corsHTTPFilter())
+	// The buffer filter sits last before the router: auth filters reject
+	// unauthenticated requests before their bodies are buffered, and its 413
+	// local reply still passes back through CORS, custom_response and the
+	// compressors on the encode path. It acts on request bodies only, so its
+	// order relative to the response-side compressor does not matter.
+	//
+	// The Lua size guard (bufferLimitHTTPFilter) comes right after the buffer
+	// filter, not before it. First in line, its handle:body() would buffer
+	// under the stream's default limit (the 1 MiB connection buffer), because
+	// the buffer filter raises that to the route's limit only once it sees the
+	// headers: live, a 1.5 MB HTTP/1.1 POST to a route allowing 2 MiB got
+	// 413. After the buffer filter, the guard only ever runs on
+	// a body the buffer filter already holds complete under the route's limit;
+	// it decides the case the buffer filter passes unchecked (an HTTP/2 body
+	// in a single DATA frame with END_STREAM). The cost: a Content-Length
+	// above the limit is rejected once the limit is exceeded, not before the
+	// body is read.
+	filters = append(filters, bufferHTTPFilter(), bufferLimitHTTPFilter())
+	return append(filters, routerHTTPFilter())
 }
 
 func corsHTTPFilter() *hcmv3.HttpFilter {
@@ -1347,8 +1392,14 @@ func acmeSDSConfigSource(clusterName string) *corev3.ConfigSource {
 // The only way this fails is a programming error (e.g. a nil message), so a
 // panic here surfaces a bug immediately rather than needing to be threaded
 // through every caller as a runtime error.
+//
+// The marshaling is deterministic: an Any carries opaque bytes, and map
+// fields inside it (jwt_authn providers, RBAC policies, ...) would otherwise
+// serialize in random order, so an unchanged resource could differ byte for
+// byte between two snapshot builds.
 func mustAny(msg proto.Message) *anypb.Any {
-	any, err := anypb.New(msg)
+	any := &anypb.Any{}
+	err := anypb.MarshalFrom(any, msg, proto.MarshalOptions{Deterministic: true})
 	if err != nil {
 		panic(fmt.Sprintf("xds: marshaling %T: %v", msg, err))
 	}

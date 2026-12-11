@@ -8,6 +8,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/bryanpfremm/envoy-control-plane/internal/accesslog"
+	"github.com/bryanpfremm/envoy-control-plane/internal/frontdoor"
 )
 
 type Config struct {
@@ -52,6 +55,13 @@ type Config struct {
 	// container state, in addition to reacting to docker events.
 	ResyncInterval time.Duration
 
+	// DockerEventDebounce is the trailing debounce window applied to
+	// relevant docker container events before a rescan: a burst of events
+	// within the window triggers a single scan (capped at
+	// dockerwatch.MaxWaitFactor times the window). Zero disables
+	// debouncing, so every relevant event rescans immediately.
+	DockerEventDebounce time.Duration
+
 	// InfoEndpointEnabled turns on a read-only HTML page showing the
 	// current discovered/configured routes. Off by default.
 	InfoEndpointEnabled bool
@@ -88,17 +98,49 @@ type Config struct {
 	// DefaultHTTPEntrypoints is the ordered list used when a router omits
 	// .entrypoints. The singular field remains for compatibility.
 	DefaultHTTPEntrypoints []string
+
+	// FrontDoor is the listener-level hardening of every generated HTTP
+	// connection manager and HTTPS listener (path normalization, request
+	// header limits, TLS policy, global HSTS), from PATH_ESCAPED_SLASHES_ACTION,
+	// HEADERS_WITH_UNDERSCORES_ACTION, REQUEST_HEADERS_TIMEOUT,
+	// MAX_REQUEST_HEADERS_KB, MAX_REQUEST_HEADERS_COUNT, TLS_MIN_VERSION,
+	// TLS_CIPHER_SUITES, HSTS_MAX_AGE, HSTS_INCLUDE_SUBDOMAINS and
+	// HSTS_PRELOAD. Operator configuration only: labels cannot change it.
+	FrontDoor frontdoor.Settings
+
+	// AccessLog is the access logging of every generated HTTP connection
+	// manager, from ACCESS_LOG_MODE (off|all|opt-in, default opt-in),
+	// ACCESS_LOG_PATH (stdout, stderr or an absolute file path inside the
+	// Envoy container, default stdout) and ACCESS_LOG_FORMAT (text|json,
+	// default text). Labels can only opt a router in or out (.accesslog).
+	AccessLog accesslog.Settings
+
+	// XDSTLSCertFile, XDSTLSKeyFile and XDSTLSClientCAFile are the PEM
+	// server certificate, its key, and the CA bundle client certificates
+	// must chain to, from XDS_TLS_CERT_FILE, XDS_TLS_KEY_FILE and
+	// XDS_TLS_CLIENT_CA_FILE. All three set turns on mutual TLS for the
+	// xDS gRPC server; all three unset keeps it plaintext. Any other
+	// combination is a Load error.
+	XDSTLSCertFile     string
+	XDSTLSKeyFile      string
+	XDSTLSClientCAFile string
 }
+
+// XDSMTLS reports whether the xDS gRPC server requires mutual TLS.
+func (c Config) XDSMTLS() bool { return c.XDSTLSCertFile != "" }
 
 func Load() (Config, error) {
 	cfg := Config{
-		HTTPPort:           80,
-		HTTPSPort:          443,
-		XDSPort:            18000,
-		CertSecretName:     "wildcard-cert",
-		ACMESDSClusterName: "acme_sds_cluster",
-		ResyncInterval:     30 * time.Second,
-		InfoPort:           9902,
+		HTTPPort:            80,
+		HTTPSPort:           443,
+		XDSPort:             18000,
+		CertSecretName:      "wildcard-cert",
+		ACMESDSClusterName:  "acme_sds_cluster",
+		ResyncInterval:      30 * time.Second,
+		DockerEventDebounce: 300 * time.Millisecond,
+		InfoPort:            9902,
+		FrontDoor:           frontdoor.Defaults(),
+		AccessLog:           accesslog.Defaults(),
 	}
 
 	cfg.BaseDomain = os.Getenv("BASE_DOMAIN")
@@ -136,6 +178,17 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("RESYNC_INTERVAL: %w", err)
 		}
 		cfg.ResyncInterval = d
+	}
+
+	if v := os.Getenv("DOCKER_EVENT_DEBOUNCE"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("DOCKER_EVENT_DEBOUNCE: %w", err)
+		}
+		if d < 0 {
+			return Config{}, fmt.Errorf("DOCKER_EVENT_DEBOUNCE: must not be negative, got %q (use 0 to disable debouncing)", v)
+		}
+		cfg.DockerEventDebounce = d
 	}
 
 	if v := os.Getenv("INFO_ENDPOINT_ENABLED"); v != "" {
@@ -186,7 +239,160 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	if err := loadFrontDoor(&cfg.FrontDoor); err != nil {
+		return Config{}, err
+	}
+
+	if err := loadAccessLog(&cfg.AccessLog); err != nil {
+		return Config{}, err
+	}
+
+	if err := loadXDSTLS(&cfg); err != nil {
+		return Config{}, err
+	}
+
 	return cfg, nil
+}
+
+// loadXDSTLS reads the xDS mTLS file paths: all or none of them must be set.
+// There is deliberately no server-TLS-only mode, since the point is
+// authenticating the connecting Envoy.
+func loadXDSTLS(cfg *Config) error {
+	vars := []struct {
+		name string
+		dst  *string
+	}{
+		{"XDS_TLS_CERT_FILE", &cfg.XDSTLSCertFile},
+		{"XDS_TLS_KEY_FILE", &cfg.XDSTLSKeyFile},
+		{"XDS_TLS_CLIENT_CA_FILE", &cfg.XDSTLSClientCAFile},
+	}
+	var set, missing []string
+	for _, v := range vars {
+		*v.dst = strings.TrimSpace(os.Getenv(v.name))
+		if *v.dst != "" {
+			set = append(set, v.name)
+		} else {
+			missing = append(missing, v.name)
+		}
+	}
+	if len(set) != 0 && len(missing) != 0 {
+		return fmt.Errorf("xDS mTLS needs XDS_TLS_CERT_FILE, XDS_TLS_KEY_FILE and XDS_TLS_CLIENT_CA_FILE all set (or none, for plaintext): %s set but %s missing",
+			strings.Join(set, ", "), strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+// loadAccessLog overrides the access-log defaults in al from the
+// environment and validates the result.
+func loadAccessLog(al *accesslog.Settings) error {
+	if v := strings.TrimSpace(os.Getenv("ACCESS_LOG_MODE")); v != "" {
+		al.Mode = strings.ToLower(v)
+		if err := accesslog.ValidateMode(al.Mode); err != nil {
+			return fmt.Errorf("ACCESS_LOG_MODE: %w", err)
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("ACCESS_LOG_PATH")); v != "" {
+		al.Path = v
+		if err := accesslog.ValidatePath(al.Path); err != nil {
+			return fmt.Errorf("ACCESS_LOG_PATH: %w", err)
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("ACCESS_LOG_FORMAT")); v != "" {
+		al.Format = strings.ToLower(v)
+		if err := accesslog.ValidateFormat(al.Format); err != nil {
+			return fmt.Errorf("ACCESS_LOG_FORMAT: %w", err)
+		}
+	}
+	return nil
+}
+
+// loadFrontDoor overrides the front-door hardening defaults in fd from the
+// environment and validates the result.
+func loadFrontDoor(fd *frontdoor.Settings) error {
+	if v := os.Getenv("PATH_ESCAPED_SLASHES_ACTION"); v != "" {
+		fd.PathWithEscapedSlashesAction = strings.ToLower(strings.TrimSpace(v))
+		if err := frontdoor.ValidateEscapedSlashesAction(fd.PathWithEscapedSlashesAction); err != nil {
+			return fmt.Errorf("PATH_ESCAPED_SLASHES_ACTION: %w", err)
+		}
+	}
+	if v := os.Getenv("HEADERS_WITH_UNDERSCORES_ACTION"); v != "" {
+		fd.HeadersWithUnderscoresAction = strings.ToLower(strings.TrimSpace(v))
+		if err := frontdoor.ValidateUnderscoresAction(fd.HeadersWithUnderscoresAction); err != nil {
+			return fmt.Errorf("HEADERS_WITH_UNDERSCORES_ACTION: %w", err)
+		}
+	}
+	if v := os.Getenv("REQUEST_HEADERS_TIMEOUT"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("REQUEST_HEADERS_TIMEOUT: %w", err)
+		}
+		if d < 0 {
+			return fmt.Errorf("REQUEST_HEADERS_TIMEOUT: must not be negative, got %q (use 0 to disable)", v)
+		}
+		fd.RequestHeadersTimeout = d
+	}
+	if v := os.Getenv("MAX_REQUEST_HEADERS_KB"); v != "" {
+		n, err := strconv.ParseUint(v, 10, 32)
+		if err != nil || n < 1 || n > 8192 {
+			return fmt.Errorf("MAX_REQUEST_HEADERS_KB: must be an integer 1-8192, got %q", v)
+		}
+		fd.MaxRequestHeadersKB = uint32(n)
+	}
+	if v := os.Getenv("MAX_REQUEST_HEADERS_COUNT"); v != "" {
+		n, err := strconv.ParseUint(v, 10, 32)
+		if err != nil || n < 1 {
+			return fmt.Errorf("MAX_REQUEST_HEADERS_COUNT: must be a positive integer, got %q", v)
+		}
+		fd.MaxRequestHeadersCount = uint32(n)
+	}
+	if v := os.Getenv("TLS_MIN_VERSION"); v != "" {
+		v = strings.TrimSpace(v)
+		if v != frontdoor.TLS12 && v != frontdoor.TLS13 {
+			return fmt.Errorf("TLS_MIN_VERSION: must be %s or %s, got %q", frontdoor.TLS12, frontdoor.TLS13, v)
+		}
+		fd.TLSMinVersion = v
+	}
+	if v := os.Getenv("TLS_CIPHER_SUITES"); v != "" {
+		var suites []string
+		for _, s := range strings.Split(v, ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				suites = append(suites, s)
+			}
+		}
+		if err := frontdoor.ValidateCipherSuites(suites); err != nil {
+			return fmt.Errorf("TLS_CIPHER_SUITES: %w", err)
+		}
+		fd.TLSCipherSuites = suites
+	}
+	if v := os.Getenv("HSTS_MAX_AGE"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 0 {
+			return fmt.Errorf("HSTS_MAX_AGE: must be a non-negative integer number of seconds, got %q (use 0 to disable)", v)
+		}
+		fd.HSTS.MaxAge = n
+	}
+	for _, b := range []struct {
+		name string
+		dst  *bool
+	}{{"HSTS_INCLUDE_SUBDOMAINS", &fd.HSTS.IncludeSubDomains}, {"HSTS_PRELOAD", &fd.HSTS.Preload}} {
+		if v := os.Getenv(b.name); v != "" {
+			parsed, err := strconv.ParseBool(v)
+			if err != nil {
+				return fmt.Errorf("%s: invalid bool %q: %w", b.name, v, err)
+			}
+			*b.dst = parsed
+		}
+	}
+	if fd.HSTS.MaxAge == 0 {
+		// HSTS_MAX_AGE=0 turns HSTS off; the (default-on) includeSubDomains
+		// flag then has nothing to qualify. An explicit HSTS_PRELOAD=true
+		// is still rejected below.
+		fd.HSTS.IncludeSubDomains = false
+	}
+	if err := fd.HSTS.Validate(); err != nil {
+		return fmt.Errorf("HSTS_MAX_AGE/HSTS_INCLUDE_SUBDOMAINS/HSTS_PRELOAD: %w", err)
+	}
+	return fd.Validate()
 }
 
 func validateSharedEntrypointPorts(httpPort, httpsPort uint32, http, tcp map[string]uint32) error {
