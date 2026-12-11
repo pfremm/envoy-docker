@@ -85,6 +85,40 @@ func TestLoadDockerEventDebounce(t *testing.T) {
 	}
 }
 
+func TestLoadResyncInterval(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string
+		want    time.Duration
+		wantErr string
+	}{
+		{name: "default", value: "", want: 30 * time.Second},
+		{name: "custom", value: "1s", want: time.Second},
+		{name: "zero duration", value: "0s", wantErr: `RESYNC_INTERVAL: must be positive, got "0s"`},
+		{name: "zero", value: "0", wantErr: `RESYNC_INTERVAL: must be positive, got "0"`},
+		{name: "negative", value: "-5s", wantErr: `RESYNC_INTERVAL: must be positive, got "-5s"`},
+		{name: "invalid", value: "soon", wantErr: "RESYNC_INTERVAL"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := map[string]string{"BASE_DOMAIN": "example.com", "RESYNC_INTERVAL": tt.value}
+			cfg, err := LoadFrom(func(k string) string { return env[k] })
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err=%v, want containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.ResyncInterval != tt.want {
+				t.Fatalf("ResyncInterval=%v, want %v", cfg.ResyncInterval, tt.want)
+			}
+		})
+	}
+}
+
 // frontDoorEnv are every front-door variable, unset by default so a test
 // only sees what it sets.
 var frontDoorEnv = []string{

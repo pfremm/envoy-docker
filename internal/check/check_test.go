@@ -233,6 +233,20 @@ func TestCheckIgnoresServerOnlySettings(t *testing.T) {
 	if r.code != ExitOK {
 		t.Fatalf("exit %d:\n%s%s", r.code, r.stdout, r.stderr)
 	}
+	// Values the server rejects at startup (RESYNC_INTERVAL must be
+	// positive, DOCKER_EVENT_DEBOUNCE not negative) are ignored too, and
+	// --docker still builds its one-shot watcher from the defaults instead
+	// of failing or panicking.
+	dir := t.TempDir()
+	r = run(t, map[string]string{
+		"RESYNC_INTERVAL":       "0s",
+		"DOCKER_EVENT_DEBOUNCE": "-1s",
+		"DOCKER_HOST":           "unix://" + filepath.Join(dir, "no.sock"),
+	}, "--docker")
+	if r.code != ExitError || strings.Contains(r.stderr, "RESYNC_INTERVAL") || strings.Contains(r.stderr, "resync interval") {
+		t.Fatalf("exit %d, want 2 from the unreachable daemon only:\n%s%s", r.code, r.stdout, r.stderr)
+	}
+	mustContain(t, "stderr", r.stderr, "docker: listing containers")
 }
 
 // TestCheckNoInput: no input at all builds the base listeners only.

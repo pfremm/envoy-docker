@@ -50,7 +50,14 @@ type Watcher struct {
 
 // New creates a Watcher. eventDebounce is the trailing debounce window for
 // container events (0 rescans on every relevant event immediately).
+// resyncInterval must be positive and eventDebounce must not be negative.
 func New(dockerHost, defaultNetwork string, resyncInterval, eventDebounce time.Duration, logger *slog.Logger) (*Watcher, error) {
+	if resyncInterval <= 0 {
+		return nil, fmt.Errorf("resync interval must be positive, got %s", resyncInterval)
+	}
+	if eventDebounce < 0 {
+		return nil, fmt.Errorf("event debounce must not be negative, got %s", eventDebounce)
+	}
 	opts := []client.Opt{client.FromEnv, client.WithAPIVersionNegotiation()}
 	if dockerHost != "" {
 		opts = append(opts, client.WithHost(dockerHost))

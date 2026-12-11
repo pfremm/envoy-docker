@@ -53,7 +53,9 @@ type Config struct {
 	DockerHost string
 
 	// ResyncInterval is how often the docker watcher does a full resync of
-	// container state, in addition to reacting to docker events.
+	// container state, in addition to reacting to docker events. It must be
+	// positive (time.NewTicker panics otherwise); there is no way to turn the
+	// periodic resync off.
 	ResyncInterval time.Duration
 
 	// DockerEventDebounce is the trailing debounce window applied to
@@ -203,6 +205,9 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 		d, err := time.ParseDuration(v)
 		if err != nil {
 			return Config{}, fmt.Errorf("RESYNC_INTERVAL: %w", err)
+		}
+		if d <= 0 {
+			return Config{}, fmt.Errorf("RESYNC_INTERVAL: must be positive, got %q", v)
 		}
 		cfg.ResyncInterval = d
 	}

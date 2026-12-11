@@ -677,8 +677,10 @@ loaded at startup, plus the SSO profiles, which are re-read on each build):
   [Docker HEALTHCHECK status](#docker-healthcheck-status)). Other events,
   notably the `exec_create`/`exec_start`/`exec_die` events every healthcheck emits, are
   ignored (logged at debug level only);
-- **every `RESYNC_INTERVAL`** (default `30s`), as a fallback for missed
-  events.
+- **every `RESYNC_INTERVAL`** (a Go duration, default `30s`), as a fallback
+  for missed events. It must be positive: the periodic resync cannot be
+  turned off, and `0`, negative or unparseable values are rejected at
+  startup.
 
 Relevant events are coalesced by a trailing debounce of
 `DOCKER_EVENT_DEBOUNCE` (a Go duration, default `300ms`): the first event
