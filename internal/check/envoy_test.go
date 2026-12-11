@@ -78,6 +78,26 @@ func TestCheckEnvoyValidate(t *testing.T) {
 	}
 }
 
+// TestCheckEnvoyUnsupportedUnicodeClass: with --envoy-bin the forwardauth
+// \p{ASCII} regex still exits 1. `envoy --mode validate` does not compile
+// the per-route ext_authz regex (a live Envoy would crash on the first
+// request), so the control plane's own rejection is what catches it: the
+// generated config, without the router, passes Envoy.
+func TestCheckEnvoyUnsupportedUnicodeClass(t *testing.T) {
+	envoyBin := os.Getenv("ENVOY_BIN")
+	if envoyBin == "" {
+		t.Skip("ENVOY_BIN not set")
+	}
+	r := run(t, nil, "--compose", td("compose-re2-unicode-class.yml"), "--envoy-bin", envoyBin)
+	if r.code != ExitRejected {
+		t.Fatalf("exit %d, want 1:\n%s%s", r.code, r.stdout, r.stderr)
+	}
+	mustContain(t, "report", r.stdout,
+		"Rejected (2):", `Unicode class \p{ASCII} is not supported by Envoy's RE2`,
+		"Envoy validation ("+envoyBin+"): passed",
+	)
+}
+
 // TestCheckEnvoySDSPlaceholders: the bootstrap handed to Envoy points the
 // SSO secrets' missing sds_path files at placeholder files that exist.
 func TestCheckEnvoySDSPlaceholders(t *testing.T) {

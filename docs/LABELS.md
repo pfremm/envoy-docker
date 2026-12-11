@@ -350,7 +350,15 @@ xDS. Regexes (`redirectregex.regex`, `replacepathregex.regex`,
 program size limit of 100 (the default `re2.max_program_size.error_level`);
 larger ones, such as long counted repetitions like `(abc|def){40}`, are
 rejected at validation using a conservative size estimate, and only the
-routers using that middleware are rejected. Replacements accept Go/Traefik
+routers using that middleware are rejected. Unicode classes (`\p{...}`,
+`\P{...}`, `\pL`) must use RE2's case-sensitive names: the one- and
+two-letter general categories (`\p{L}`, `\p{Lu}`, `\pN`), script names
+(`\p{Greek}`, `\p{Han}`) or `\p{Any}`, optionally negated as `\p{^Greek}`.
+Aliases newer Go versions accept, such as `\p{Letter}`, `\p{ASCII}`,
+`\p{Cn}`, `\p{LC}` or lowercase `\p{greek}`, are rejected at validation
+because Envoy's RE2 does not support them; in a forwardauth regex, which
+`envoy --mode validate` does not compile, such a class would otherwise crash
+Envoy on the first request through the route. Replacements accept Go/Traefik
 capture references (`$1` or `${1}`), which are translated to Envoy's RE2
 substitution form; `$$` emits a literal dollar. In Docker Compose YAML,
 double the dollar again (`$$1` in the Compose source) so interpolation

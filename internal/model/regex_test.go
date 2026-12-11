@@ -146,3 +146,108 @@ func TestMiddlewareValidateRejectsOversizedRegex(t *testing.T) {
 		})
 	}
 }
+
+// Unicode class samples checked against Envoy 1.37 by
+// internal/xds/envoy_regex_test.go: Go accepts all of them, RE2 accepts
+// unicodeClassAccepted and rejects unicodeClassRejected.
+var (
+	unicodeClassAccepted = []string{
+		`\p{Greek}`, `\P{Greek}`, `\p{^Greek}`, `\pL`, `\PL`, `[\p{Lu}\d]`, `[^\pN]`,
+		`\p{Any}`, `\p{Kawi}`, `\p{Zl}`, `\\p{ASCII}`, `\Q\p{ASCII}\E`, `^x-[a-z]+$`,
+	}
+	unicodeClassRejected = []string{
+		`\p{ASCII}`, `\P{ASCII}`, `[\p{ASCII}]`, `\p{Assigned}`, `\p{Cn}`, `\p{LC}`,
+		`\p{Letter}`, `\p{Control}`, `\p{Line_Separator}`, `\p{greek}`, `\p{GREEK}`,
+		`\p{^greek}`, `\p{lu}`, `\pl`, `\p{L }`, `^x-\p{ASCII}+$`,
+	}
+)
+
+// TestValidateEnvoyRegexUnicodeClasses: \p names RE2 does not support (Go
+// 1.25+ aliases and case-insensitive lookups) are rejected by the name
+// check, before the size estimate; supported names, escaped backslashes and
+// \Q...\E literals pass it.
+func TestValidateEnvoyRegexUnicodeClasses(t *testing.T) {
+	for _, pattern := range unicodeClassAccepted {
+		if _, err := regexp.Compile(pattern); err != nil {
+			t.Fatalf("Go rejects %q: %v", pattern, err)
+		}
+		if err := checkRE2UnicodeClasses(pattern); err != nil {
+			t.Errorf("checkRE2UnicodeClasses(%q) = %v, want accepted", pattern, err)
+		}
+		// Large classes such as \pL still fail the size estimate.
+		if err := ValidateEnvoyRegex(pattern); err != nil && !strings.Contains(err.Error(), "RE2 program size estimate") {
+			t.Errorf("ValidateEnvoyRegex(%q) = %v, want accepted or a size error", pattern, err)
+		}
+	}
+	for _, pattern := range unicodeClassRejected {
+		if _, err := regexp.Compile(pattern); err != nil {
+			t.Fatalf("Go rejects %q: %v", pattern, err)
+		}
+		err := ValidateEnvoyRegex(pattern)
+		if err == nil || !strings.HasPrefix(err.Error(), `Unicode class \p`) && !strings.HasPrefix(err.Error(), `Unicode class \P`) ||
+			!strings.Contains(err.Error(), "is not supported by Envoy's RE2 (names are case-sensitive: use a category such as \\p{Lu} or a script such as \\p{Greek})") {
+			t.Errorf("ValidateEnvoyRegex(%q) = %v, want the Unicode class error", pattern, err)
+		}
+	}
+	if err := ValidateEnvoyRegex(`^x-\p{ASCII}+$`); err == nil || err.Error() != `Unicode class \p{ASCII} is not supported by Envoy's RE2 (names are case-sensitive: use a category such as \p{Lu} or a script such as \p{Greek})` {
+		t.Errorf("error = %v", err)
+	}
+	if err := ValidateEnvoyRegex(`a[\p{Lu}]\pl`); err == nil || !strings.HasPrefix(err.Error(), `Unicode class \pl `) {
+		t.Errorf("error = %v, want it to quote \\pl", err)
+	}
+}
+
+// TestValidateEnvoyRegexEmpty: Envoy requires a non-empty safe_regex.
+func TestValidateEnvoyRegexEmpty(t *testing.T) {
+	if err := ValidateEnvoyRegex(""); err == nil || err.Error() != "regex must not be empty" {
+		t.Fatalf("ValidateEnvoyRegex(\"\") = %v", err)
+	}
+	m := Middleware{Name: "auth", ForwardAuth: &ForwardAuthMiddleware{Address: "auth.internal", AuthResponseHeaderRegex: []string{""}}}
+	if err := m.Validate(); err == nil || !strings.Contains(err.Error(), "regex must not be empty") {
+		t.Fatalf("Validate() = %v, want the empty regex error", err)
+	}
+	m = Middleware{Name: "rx", ReplacePathRegex: &ReplacePathRegexMiddleware{Replacement: "/new"}}
+	if err := m.Validate(); err == nil || err.Error() != `middleware "rx" replacepathregex requires regex and replacement` {
+		t.Fatalf("Validate() = %v, want the required-fields error", err)
+	}
+}
+
+// TestRE2UnicodeClassNames: the frozen allowlist has the 200 names measured
+// against Envoy 1.37, without duplicates, and the name check accepts each.
+// Go accepts the categories and Any but rejects some multi-word script names
+// RE2 accepts (Go 1.26 rejects \p{Old_Italic}, \p{SignWriting}, ...), so Go
+// is not the source of truth.
+func TestRE2UnicodeClassNames(t *testing.T) {
+	names := EnvoyRE2UnicodeClassNames()
+	if len(names) != 200 || len(re2UnicodeClasses) != 200 {
+		t.Fatalf("%d names (%d unique), want 200", len(names), len(re2UnicodeClasses))
+	}
+	for _, want := range []string{"Any", "L", "Lu", "Zl", "Greek", "Kawi", "Nag_Mundari", "Zanabazar_Square"} {
+		if !re2UnicodeClasses[want] {
+			t.Errorf("allowlist lacks %q", want)
+		}
+	}
+	for _, bad := range []string{"Cn", "LC", "ASCII", "Assigned", "Letter", "greek", "Garay"} {
+		if re2UnicodeClasses[bad] {
+			t.Errorf("allowlist has %q", bad)
+		}
+	}
+	goRejected := 0
+	for _, n := range names {
+		pattern := `\p{` + n + `}`
+		if err := checkRE2UnicodeClasses(pattern); err != nil {
+			t.Errorf("checkRE2UnicodeClasses(%s) = %v", pattern, err)
+		}
+		if err := checkRE2UnicodeClasses(`\P{^` + n + `}`); err != nil {
+			t.Errorf("negated %s: %v", n, err)
+		}
+		if _, err := regexp.Compile(pattern); err != nil {
+			// Only multi-word script names (Old_Italic, SignWriting, ...).
+			if n == "Any" || len(n) <= 2 {
+				t.Errorf("Go rejects %s: %v", pattern, err)
+			}
+			goRejected++
+		}
+	}
+	t.Logf("Go rejects %d of the %d RE2 names", goRejected, len(names))
+}

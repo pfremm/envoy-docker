@@ -167,6 +167,28 @@ func TestCheckOversizedRegex(t *testing.T) {
 	}
 }
 
+// TestCheckUnsupportedUnicodeClass: a forwardauth authresponseheaderregex
+// with a \p name Envoy's RE2 does not support (\p{ASCII}) is caught by the
+// control plane. Only the router using it is rejected.
+func TestCheckUnsupportedUnicodeClass(t *testing.T) {
+	r := run(t, nil, "--compose", td("compose-re2-unicode-class.yml"))
+	if r.code != ExitRejected {
+		t.Fatalf("exit %d, want 1:\n%s%s", r.code, r.stdout, r.stderr)
+	}
+	mustContain(t, "report", r.stdout,
+		"Accepted routes (1):", "clean.example.com",
+		"Rejected (2):",
+		"middleware", "fa", "invalid_label",
+		"router", "authapp", "invalid_reference", `references invalid middleware "fa"`,
+		`Unicode class \p{ASCII} is not supported by Envoy's RE2`,
+		"1 routes accepted, 2 rejected",
+	)
+	rejected := r.stdout[strings.Index(r.stdout, "Rejected ("):]
+	if strings.Contains(rejected, " clean ") {
+		t.Errorf("clean router reported as rejected:\n%s", r.stdout)
+	}
+}
+
 // TestCheckLoadErrors: inputs that cannot be loaded, and usage errors,
 // exit 2 with the reason.
 func TestCheckLoadErrors(t *testing.T) {

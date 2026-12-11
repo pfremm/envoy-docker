@@ -1,0 +1,15 @@
+name: demo
+services:
+  app:
+    image: example/app
+    labels:
+      envoy.enable: "true"
+      envoy.http.middlewares.fa.forwardauth.address: "http://auth.internal:9000/check"
+      # \\ is one backslash in a list label, $$ one dollar in Compose: the
+      # regex is ^x-\p{ASCII}+$, which Go accepts and Envoy's RE2 rejects.
+      envoy.http.middlewares.fa.forwardauth.authresponseheaderregex: '^x-\\p{ASCII}+$$'
+      envoy.http.routers.authapp.subdomain: authapp
+      envoy.http.routers.authapp.port: "80"
+      envoy.http.routers.authapp.middlewares: fa
+      envoy.http.routers.clean.subdomain: clean
+      envoy.http.routers.clean.port: "80"

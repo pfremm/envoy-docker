@@ -199,3 +199,33 @@ func TestBuildRejectsOversizedRegex(t *testing.T) {
 		t.Fatalf("build with invalid named middleware: err = %v", err)
 	}
 }
+
+// TestBuildRejectsUnsupportedUnicodeClass: a forwardauth
+// authresponseheaderregex with a \p name Envoy's RE2 does not support
+// (\p{ASCII}, accepted by Go 1.25+) is not compiled by `envoy --mode
+// validate` but crashes a live Envoy on the first request through the
+// route, so the build rejects only the router using it.
+func TestBuildRejectsUnsupportedUnicodeClass(t *testing.T) {
+	auth := model.Middleware{Name: "fa", ForwardAuth: &model.ForwardAuthMiddleware{Address: "http://auth.internal:9000/check", AuthResponseHeaderRegex: []string{`^x-\p{ASCII}+$`}}}
+	httpCfg := model.HTTPConfiguration{Routes: map[string]model.Route{
+		"authapp": legacyRoute("authapp", "10.0.0.1", auth),
+		"sibling": legacyRoute("sibling", "10.0.0.2"),
+	}}
+	cfg, logs := rejectTestConfig()
+	obs := &recordingRouters{RouterCounts: &metrics.RouterCounts{}}
+	cfg.Routers = obs
+	snap, err := BuildSnapshotForConfig("1", httpCfg, cfg)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	assertRouters(t, snap, []string{"sibling"}, []string{"authapp"})
+	assertRejectionLogged(t, logs, "authapp", "is not supported by Envoy's RE2")
+	if got, want := rejectionRows(obs.records), "docker|router|authapp|invalid_label\n"; got != want {
+		t.Errorf("records:\n%s\nwant:\n%s", got, want)
+	}
+	for _, r := range obs.records {
+		if !strings.Contains(r.Message, `Unicode class \p{ASCII} is not supported by Envoy's RE2`) {
+			t.Errorf("%s message = %q, want it to name the Unicode class", r.Name, r.Message)
+		}
+	}
+}

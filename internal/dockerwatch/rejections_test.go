@@ -311,3 +311,51 @@ func TestDiscoveryOversizedRegexRejectsOnlyItsRouters(t *testing.T) {
 		}
 	}
 }
+
+// TestDiscoveryUnsupportedUnicodeClassRejectsOnlyItsRouters: a forwardauth
+// authresponseheaderregex using a \p name Go accepts but Envoy's RE2 does not
+// (\p{ASCII}) would crash Envoy on the first request through the route, so
+// the middleware is discarded and only the router using it is rejected.
+func TestDiscoveryUnsupportedUnicodeClassRejectsOnlyItsRouters(t *testing.T) {
+	containers := []container.Summary{
+		e2eContainer("0000000000000000aaaa", "10.0.0.1", map[string]string{
+			"envoy.enable":                                  "true",
+			"envoy.http.routers.authapp.subdomain":          "authapp",
+			"envoy.http.routers.authapp.port":               "80",
+			"envoy.http.routers.authapp.middlewares":        "fa",
+			"envoy.http.routers.sibling.subdomain":          "sibling",
+			"envoy.http.routers.sibling.port":               "80",
+			"envoy.http.middlewares.fa.forwardauth.address": "http://auth.internal:9000/check",
+			// List labels escape a backslash as \\.
+			"envoy.http.middlewares.fa.forwardauth.authresponseheaderregex": `^x-\\p{ASCII}+$`,
+		}),
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	log := &rejectLog{counts: map[string]int{}}
+	httpCfg := discoverCounted(containers, "proxy", logger, log)
+	if _, ok := httpCfg.Routes["authapp"]; ok {
+		t.Error("router authapp using the unsupported regex was published")
+	}
+	if _, ok := httpCfg.Routes["sibling"]; !ok {
+		t.Errorf("unrelated router sibling was rejected; routes = %v", httpCfg.Routes)
+	}
+
+	a := "0000000000000000aaaa (000000000000)"
+	type row struct{ kind, name, reason string }
+	want := []row{
+		{model.KindMiddleware, "fa", "invalid_label"},
+		{model.KindRouter, "authapp", "invalid_reference"},
+	}
+	got := log.sorted()
+	if len(got) != len(want) {
+		t.Fatalf("got %d records, want %d:\n%s", len(got), len(want), dumpRejections(got))
+	}
+	for i, w := range want {
+		g := got[i]
+		if g.Source != "docker" || g.Origin != a || g.Kind != w.kind || g.Name != w.name || g.Reason != w.reason ||
+			!strings.Contains(g.Message, `"fa"`) || !strings.Contains(g.Message, "forwardauth.authresponseheaderregex") ||
+			!strings.Contains(g.Message, `Unicode class \p{ASCII} is not supported by Envoy's RE2`) {
+			t.Errorf("record %d = %+v, want %+v naming the middleware, field and Unicode class", i, g, w)
+		}
+	}
+}

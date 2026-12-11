@@ -396,11 +396,11 @@ func (m Middleware) Validate() error {
 			return fmt.Errorf("middleware %q redirectscheme.port is out of range", m.Name)
 		}
 	case "redirectregex":
-		if err := ValidateEnvoyRegex(m.RedirectRegex.Regex); err != nil {
-			return fmt.Errorf("middleware %q redirectregex.regex: %w", m.Name, err)
-		}
 		if m.RedirectRegex.Regex == "" || m.RedirectRegex.Replacement == "" {
 			return fmt.Errorf("middleware %q redirectregex requires regex and replacement", m.Name)
+		}
+		if err := ValidateEnvoyRegex(m.RedirectRegex.Regex); err != nil {
+			return fmt.Errorf("middleware %q redirectregex.regex: %w", m.Name, err)
 		}
 	case "stripprefix":
 		if len(m.StripPrefix.Prefixes) == 0 {
@@ -416,11 +416,11 @@ func (m Middleware) Validate() error {
 	case "replacepath":
 		return requiredPath("replacepath.path", m.ReplacePath.Path)
 	case "replacepathregex":
-		if err := ValidateEnvoyRegex(m.ReplacePathRegex.Regex); err != nil {
-			return fmt.Errorf("middleware %q replacepathregex.regex: %w", m.Name, err)
-		}
 		if m.ReplacePathRegex.Regex == "" || m.ReplacePathRegex.Replacement == "" {
 			return fmt.Errorf("middleware %q replacepathregex requires regex and replacement", m.Name)
+		}
+		if err := ValidateEnvoyRegex(m.ReplacePathRegex.Regex); err != nil {
+			return fmt.Errorf("middleware %q replacepathregex.regex: %w", m.Name, err)
 		}
 	case "headers":
 		if !m.Headers.HasMutations() && m.Headers.STSSeconds == 0 && !m.Headers.STSIncludeSubdomains && !m.Headers.STSPreload {

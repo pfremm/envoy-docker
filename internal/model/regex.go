@@ -1,9 +1,12 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"regexp/syntax"
+	"sort"
+	"strings"
 	"unicode"
 	"unicode/utf8"
 )
@@ -19,11 +22,19 @@ const EnvoyRE2MaxProgramSize = 100
 const maxEstimateInsts = 4096
 
 // ValidateEnvoyRegex checks a user regex that is sent to Envoy as a
-// safe_regex (GoogleRE2): it must compile with Go's regexp (the error is
-// returned unchanged) and its estimated RE2 program size must not exceed
-// EnvoyRE2MaxProgramSize, otherwise Envoy would NACK the whole update.
+// safe_regex (GoogleRE2): it must be non-empty (Envoy's proto validation
+// requires it), compile with Go's regexp (the error is returned unchanged),
+// use only Unicode class names RE2 supports (see checkRE2UnicodeClasses),
+// and its estimated RE2 program size must not exceed EnvoyRE2MaxProgramSize,
+// otherwise Envoy would NACK the whole update.
 func ValidateEnvoyRegex(pattern string) error {
+	if pattern == "" {
+		return errors.New("regex must not be empty")
+	}
 	if _, err := regexp.Compile(pattern); err != nil {
+		return err
+	}
+	if err := checkRE2UnicodeClasses(pattern); err != nil {
 		return err
 	}
 	re, err := syntax.Parse(pattern, syntax.Perl)
@@ -32,6 +43,124 @@ func ValidateEnvoyRegex(pattern string) error {
 	}
 	if n := estimateRE2ProgramSize(re); n > EnvoyRE2MaxProgramSize {
 		return fmt.Errorf("RE2 program size estimate %d exceeds Envoy's max program size of %d", n, EnvoyRE2MaxProgramSize)
+	}
+	return nil
+}
+
+// re2UnicodeClassNames are the \p{...} / \P{...} names Envoy 1.37's RE2
+// accepts (case-sensitive), each also accepted negated as \p{^Name}. The
+// one-letter categories are also accepted unbraced (\pL).
+//
+// Measured against Envoy 1.37 (route regex_rewrite, which `envoy --mode
+// validate` compiles) over 864 candidate regexes, comparing Go 1.26.5's
+// regexp with RE2: the \p names are the only construct Go accepts and RE2
+// rejects (besides the empty pattern). Nesting depth, repeat counts, named
+// groups, flags, \Q...\E, octal and POSIX classes agree or Go is stricter.
+// Since Go 1.25, Go also accepts \p{ASCII}, \p{Assigned}, \p{Cn}, \p{LC},
+// long category aliases (\p{Letter}, \p{Control}, ...) and looks names up
+// ignoring case, spaces, underscores and hyphens (\p{greek}, \pl); RE2
+// rejects all of those with "invalid character class range", which for a
+// forwardauth authresponseheaderregex (compiled on the first request, not
+// by validate) terminates Envoy.
+//
+// The list is frozen rather than derived from Go's unicode tables so that a
+// Go Unicode upgrade cannot silently diverge from Envoy's RE2 (Unicode 15.0
+// in Envoy 1.37). internal/xds/envoy_regex_test.go checks it against a real
+// Envoy.
+var re2UnicodeClassNames = []string{
+	// Any character.
+	"Any",
+	// The general categories (not Cn or LC).
+	"C", "Cc", "Cf", "Co", "Cs", "L", "Ll", "Lm", "Lo", "Lt", "Lu", "M",
+	"Mc", "Me", "Mn", "N", "Nd", "Nl", "No", "P", "Pc", "Pd", "Pe", "Pf",
+	"Pi", "Po", "Ps", "S", "Sc", "Sk", "Sm", "So", "Z", "Zl", "Zp", "Zs",
+	// The Unicode 15.0 scripts.
+	"Adlam", "Ahom", "Anatolian_Hieroglyphs", "Arabic", "Armenian",
+	"Avestan", "Balinese", "Bamum", "Bassa_Vah", "Batak", "Bengali",
+	"Bhaiksuki", "Bopomofo", "Brahmi", "Braille", "Buginese", "Buhid",
+	"Canadian_Aboriginal", "Carian", "Caucasian_Albanian", "Chakma",
+	"Cham", "Cherokee", "Chorasmian", "Common", "Coptic", "Cuneiform",
+	"Cypriot", "Cypro_Minoan", "Cyrillic", "Deseret", "Devanagari",
+	"Dives_Akuru", "Dogra", "Duployan", "Egyptian_Hieroglyphs", "Elbasan",
+	"Elymaic", "Ethiopic", "Georgian", "Glagolitic", "Gothic", "Grantha",
+	"Greek", "Gujarati", "Gunjala_Gondi", "Gurmukhi", "Han", "Hangul",
+	"Hanifi_Rohingya", "Hanunoo", "Hatran", "Hebrew", "Hiragana",
+	"Imperial_Aramaic", "Inherited", "Inscriptional_Pahlavi",
+	"Inscriptional_Parthian", "Javanese", "Kaithi", "Kannada", "Katakana",
+	"Kawi", "Kayah_Li", "Kharoshthi", "Khitan_Small_Script", "Khmer",
+	"Khojki", "Khudawadi", "Lao", "Latin", "Lepcha", "Limbu", "Linear_A",
+	"Linear_B", "Lisu", "Lycian", "Lydian", "Mahajani", "Makasar",
+	"Malayalam", "Mandaic", "Manichaean", "Marchen", "Masaram_Gondi",
+	"Medefaidrin", "Meetei_Mayek", "Mende_Kikakui", "Meroitic_Cursive",
+	"Meroitic_Hieroglyphs", "Miao", "Modi", "Mongolian", "Mro", "Multani",
+	"Myanmar", "Nabataean", "Nag_Mundari", "Nandinagari", "New_Tai_Lue",
+	"Newa", "Nko", "Nushu", "Nyiakeng_Puachue_Hmong", "Ogham", "Ol_Chiki",
+	"Old_Hungarian", "Old_Italic", "Old_North_Arabian", "Old_Permic",
+	"Old_Persian", "Old_Sogdian", "Old_South_Arabian", "Old_Turkic",
+	"Old_Uyghur", "Oriya", "Osage", "Osmanya", "Pahawh_Hmong",
+	"Palmyrene", "Pau_Cin_Hau", "Phags_Pa", "Phoenician",
+	"Psalter_Pahlavi", "Rejang", "Runic", "Samaritan", "Saurashtra",
+	"Sharada", "Shavian", "Siddham", "SignWriting", "Sinhala", "Sogdian",
+	"Sora_Sompeng", "Soyombo", "Sundanese", "Syloti_Nagri", "Syriac",
+	"Tagalog", "Tagbanwa", "Tai_Le", "Tai_Tham", "Tai_Viet", "Takri",
+	"Tamil", "Tangsa", "Tangut", "Telugu", "Thaana", "Thai", "Tibetan",
+	"Tifinagh", "Tirhuta", "Toto", "Ugaritic", "Vai", "Vithkuqi",
+	"Wancho", "Warang_Citi", "Yezidi", "Yi", "Zanabazar_Square",
+}
+
+var re2UnicodeClasses = func() map[string]bool {
+	m := make(map[string]bool, len(re2UnicodeClassNames))
+	for _, n := range re2UnicodeClassNames {
+		m[n] = true
+	}
+	return m
+}()
+
+// EnvoyRE2UnicodeClassNames returns the sorted Unicode class names Envoy's
+// RE2 accepts in \p{...}.
+func EnvoyRE2UnicodeClassNames() []string {
+	names := append([]string(nil), re2UnicodeClassNames...)
+	sort.Strings(names)
+	return names
+}
+
+// checkRE2UnicodeClasses rejects \p and \P classes, inside or outside
+// character classes, whose name RE2 does not support. pattern has already
+// been accepted by Go's regexp, so its syntax is valid: escapes are two
+// characters, except \Q...\E (or \Q to the end), which is literal, and
+// \p{name}.
+func checkRE2UnicodeClasses(pattern string) error {
+	for i := 0; i+1 < len(pattern); i++ {
+		if pattern[i] != '\\' {
+			continue
+		}
+		switch pattern[i+1] {
+		case 'Q':
+			end := strings.Index(pattern[i+2:], `\E`)
+			if end < 0 {
+				return nil
+			}
+			i += 2 + end + 1
+		case 'p', 'P':
+			j := i + 2
+			var name string
+			if j < len(pattern) && pattern[j] == '{' {
+				end := strings.IndexByte(pattern[j:], '}')
+				if end < 0 {
+					return nil
+				}
+				name, j = pattern[j+1:j+end], j+end+1
+			} else {
+				_, size := utf8.DecodeRuneInString(pattern[j:])
+				name, j = pattern[j:j+size], j+size
+			}
+			if !re2UnicodeClasses[strings.TrimPrefix(name, "^")] {
+				return fmt.Errorf(`Unicode class %s is not supported by Envoy's RE2 (names are case-sensitive: use a category such as \p{Lu} or a script such as \p{Greek})`, pattern[i:j])
+			}
+			i = j - 1
+		default:
+			i++
+		}
 	}
 	return nil
 }

@@ -3,15 +3,18 @@ package xds_test
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 
 	bootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	extauthzv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_authz/v3"
 	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 	"github.com/bryanpfremm/envoy-control-plane/internal/xds"
@@ -178,4 +181,132 @@ func hoistAuthResponseMatchers(t *testing.T, b *bootstrapv3.Bootstrap) {
 	if hoisted == 0 {
 		t.Fatal("no ext_authz authorization_response to hoist")
 	}
+}
+
+// TestEnvoyRE2UnicodeClassNames checks model.ValidateEnvoyRegex's frozen
+// list of \p{...} names against a real Envoy: every listed name, plain and
+// negated, compiles in a route regex_rewrite (which `envoy --mode validate`
+// compiles), in a single run; and each sample the helper rejects for its
+// Unicode class name, all accepted by Go's regexp, fails there with RE2's
+// "invalid character class range". The program size limit is lifted so only
+// the class name decides. Same environment as
+// TestEnvoyValidatesForwardAuthHeaders.
+func TestEnvoyRE2UnicodeClassNames(t *testing.T) {
+	envoyBin := os.Getenv("ENVOY_BIN")
+	if envoyBin == "" {
+		t.Skip("ENVOY_BIN not set")
+	}
+	dir := os.Getenv("ENVOY_VALIDATE_DIR")
+	if dir == "" {
+		dir = t.TempDir()
+	} else if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mw := model.Middleware{Name: "rx", ReplacePathRegex: &model.ReplacePathRegexMiddleware{Regex: `^/old/(.*)$`, Replacement: "/new/$1"}}
+	route := model.Route{
+		Subdomain: "app", RouterName: "app", Source: model.SourceDocker,
+		Endpoints:       []model.Endpoint{{Address: "127.0.0.1", Port: envPort(t, "ENVOY_VALIDATE_UPSTREAM_PORT", 1)}},
+		MiddlewareNames: []string{mw.Name}, Middlewares: []model.Middleware{mw},
+	}
+	snap, err := xds.BuildSnapshotForConfig("1", model.HTTPConfiguration{
+		Routes:      map[string]model.Route{"app": route},
+		Middlewares: map[string]model.Middleware{mw.Name: mw},
+	}, xds.Config{
+		BaseDomain: "example.com", HTTPPort: envPort(t, "ENVOY_VALIDATE_HTTP_PORT", 18080), HTTPSPort: envPort(t, "ENVOY_VALIDATE_HTTPS_PORT", 18443),
+		CertSecretName: "cert", ACMESDSClusterName: "acme",
+	})
+	if err != nil {
+		t.Fatalf("BuildSnapshotForConfig: %v", err)
+	}
+
+	// Samples from internal/model/regex_test.go.
+	accepted := []string{
+		`\p{Greek}`, `\P{Greek}`, `\p{^Greek}`, `\pL`, `\PL`, `[\p{Lu}\d]`, `[^\pN]`,
+		`\p{Any}`, `\p{Kawi}`, `\p{Zl}`, `\\p{ASCII}`, `\Q\p{ASCII}\E`, `^x-[a-z]+$`,
+	}
+	rejected := []string{
+		`\p{ASCII}`, `\P{ASCII}`, `[\p{ASCII}]`, `\p{Assigned}`, `\p{Cn}`, `\p{LC}`,
+		`\p{Letter}`, `\p{Control}`, `\p{Line_Separator}`, `\p{greek}`, `\p{GREEK}`,
+		`\p{^greek}`, `\p{lu}`, `\pl`, `\p{L }`, `^x-\p{ASCII}+$`,
+	}
+
+	names := model.EnvoyRE2UnicodeClassNames()
+	if len(names) != 200 {
+		t.Fatalf("%d names, want 200", len(names))
+	}
+	patterns := append([]string(nil), accepted...)
+	for _, n := range names {
+		patterns = append(patterns, `\p{`+n+`}`, `\P{^`+n+`}`)
+	}
+	if out, err := envoyValidate(t, envoyBin, dir, snap, func(b *bootstrapv3.Bootstrap) { setRewriteRegexes(t, b, patterns) }); err != nil {
+		t.Fatalf("envoy rejected an allowed Unicode class: %v\n%s", err, out)
+	}
+
+	for _, pattern := range rejected {
+		t.Run(pattern, func(t *testing.T) {
+			if _, err := regexp.Compile(pattern); err != nil {
+				t.Fatalf("Go rejects %q: %v", pattern, err)
+			}
+			if err := model.ValidateEnvoyRegex(pattern); err == nil || !strings.Contains(err.Error(), "is not supported by Envoy's RE2") {
+				t.Fatalf("ValidateEnvoyRegex(%q) = %v, want the Unicode class error", pattern, err)
+			}
+			out, err := envoyValidate(t, envoyBin, dir, snap, func(b *bootstrapv3.Bootstrap) { setRewriteRegexes(t, b, []string{pattern}) })
+			if err == nil {
+				t.Fatalf("envoy accepted %q", pattern)
+			}
+			if want := "invalid character class range"; !strings.Contains(string(out), want) {
+				t.Errorf("envoy output does not contain %q:\n%s", want, out)
+			}
+		})
+	}
+}
+
+// setRewriteRegexes replaces every HTTPS route with a regex_rewrite by one
+// copy per pattern, using it as the rewrite regex, and lifts RE2's program
+// size limit (re2.max_program_size.error_level).
+func setRewriteRegexes(t *testing.T, b *bootstrapv3.Bootstrap, patterns []string) {
+	t.Helper()
+	replaced := 0
+	for _, l := range b.GetStaticResources().GetListeners() {
+		for _, fc := range l.GetFilterChains() {
+			for _, f := range fc.GetFilters() {
+				if !f.GetTypedConfig().MessageIs(&hcmv3.HttpConnectionManager{}) {
+					continue
+				}
+				hcm := &hcmv3.HttpConnectionManager{}
+				mustUnmarshal(t, f.GetTypedConfig(), hcm)
+				for _, vh := range hcm.GetRouteConfig().GetVirtualHosts() {
+					var routes []*routev3.Route
+					for _, r := range vh.GetRoutes() {
+						if r.GetRoute().GetRegexRewrite() == nil {
+							routes = append(routes, r)
+							continue
+						}
+						for i, p := range patterns {
+							c := proto.Clone(r).(*routev3.Route)
+							c.Name = fmt.Sprintf("%s-%d", r.GetName(), i)
+							c.GetRoute().GetRegexRewrite().GetPattern().Regex = p
+							routes = append(routes, c)
+						}
+						replaced++
+					}
+					vh.Routes = routes
+				}
+				f.ConfigType = &listenerv3.Filter_TypedConfig{TypedConfig: mustMarshal(t, hcm)}
+			}
+		}
+	}
+	if replaced == 0 {
+		t.Fatal("no route with a regex_rewrite")
+	}
+	layer, err := structpb.NewStruct(map[string]any{"re2.max_program_size.error_level": 1000000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.LayeredRuntime == nil {
+		b.LayeredRuntime = &bootstrapv3.LayeredRuntime{}
+	}
+	b.LayeredRuntime.Layers = append(b.LayeredRuntime.Layers, &bootstrapv3.RuntimeLayer{
+		Name: "re2", LayerSpecifier: &bootstrapv3.RuntimeLayer_StaticLayer{StaticLayer: layer},
+	})
 }
