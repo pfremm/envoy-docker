@@ -2,6 +2,7 @@ package xds
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"strings"
 
@@ -85,8 +86,9 @@ func browserProfiles(profiles []sso.Profile) []sso.Profile {
 // generates terminates TLS (see LABELS.md "HTTP entrypoints"), so any router
 // that reaches this point qualifies. If a plain-HTTP entrypoint is ever
 // added, sso routers on it must be rejected here.
-func filterSSORoutes(routes map[string]model.Route, cfg Config, logger *slog.Logger) map[string]model.Route {
+func filterSSORoutes(routes map[string]model.Route, cfg Config, logger *slog.Logger) (map[string]model.Route, map[string]error) {
 	out := make(map[string]model.Route, len(routes))
+	why := map[string]error{}
 	for _, key := range sortedSubdomains(routes) {
 		route := routes[key]
 		if route.SSOProfile != "" {
@@ -96,12 +98,13 @@ func filterSSORoutes(routes map[string]model.Route, cfg Config, logger *slog.Log
 						"source", route.Source, "router", route.RouterName, "subdomain", route.Subdomain, "origin", route.Origin,
 						"sso", route.SSOProfile, "error", err)
 				}
+				why[key] = fmt.Errorf("sso profile %q cannot be applied: %w", route.SSOProfile, err)
 				continue
 			}
 		}
 		out[key] = route
 	}
-	return out
+	return out, why
 }
 
 // ssoPlan is the snapshot-wide SSO configuration: the profiles whose

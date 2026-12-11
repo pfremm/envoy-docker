@@ -21,7 +21,6 @@ import (
 	xffv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/http/original_ip_detection/xff/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	matcher "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
-	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	cachetypes "github.com/envoyproxy/go-control-plane/pkg/cache/types"
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
 	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
@@ -34,8 +33,10 @@ import (
 
 	"github.com/bryanpfremm/envoy-control-plane/internal/accesslog"
 	"github.com/bryanpfremm/envoy-control-plane/internal/frontdoor"
+	"github.com/bryanpfremm/envoy-control-plane/internal/metrics"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 	"github.com/bryanpfremm/envoy-control-plane/internal/sso"
+	"github.com/bryanpfremm/envoy-control-plane/internal/tracing"
 )
 
 const (
@@ -105,6 +106,16 @@ type Config struct {
 	// connection manager (mode, destination, format). Nil means
 	// accesslog.Defaults().
 	AccessLog *accesslog.Settings
+
+	// Tracing is the operator's OpenTelemetry tracing of every generated
+	// HTTPS connection manager (collector, service name, default
+	// sampling). Nil means tracing.Defaults(): tracing off.
+	Tracing *tracing.Settings
+
+	// Routers, when non-nil, receives the build's router accounting (routers
+	// served per protocol, routers dropped per source and reason class)
+	// once the build has succeeded. It never influences the snapshot.
+	Routers RouterObserver
 }
 
 // Merge combines docker-derived and static routes into one map keyed by
@@ -112,7 +123,15 @@ type Config struct {
 // deliberate configuration for non-docker backends rather than incidental
 // container labeling.
 func Merge(dockerRoutes, staticRoutes map[string]model.Route, logger *slog.Logger) map[string]model.Route {
+	return MergeObserved(dockerRoutes, staticRoutes, logger, nil)
+}
+
+// MergeObserved is Merge that also reports every docker route skipped for a
+// subdomain collision to obs (as a docker conflict rejection, plus a
+// record when obs is a RejectionObserver); a nil obs skips the reporting.
+func MergeObserved(dockerRoutes, staticRoutes map[string]model.Route, logger *slog.Logger, obs RouterObserver) map[string]model.Route {
 	merged := make(map[string]model.Route, len(dockerRoutes)+len(staticRoutes))
+	var collisions []model.Rejection
 	for subdomain, route := range staticRoutes {
 		merged[subdomain] = route
 	}
@@ -121,9 +140,20 @@ func Merge(dockerRoutes, staticRoutes map[string]model.Route, logger *slog.Logge
 			logger.Warn("subdomain collision, keeping the static/first entry",
 				"subdomain", subdomain, "kept_source", existing.Source, "kept_origin", existing.Origin,
 				"skipped_source", route.Source, "skipped_origin", route.Origin)
+			if obs != nil {
+				obs.RoutersRejected(routeSource(route), metrics.ReasonConflict, 1)
+				collisions = append(collisions, routeRejection(route, metrics.ReasonConflict,
+					fmt.Errorf("subdomain %q is already served by the %s route from %s", subdomain, existing.Source, existing.Origin)))
+			}
 			continue
 		}
 		merged[subdomain] = route
+	}
+	if ro, ok := obs.(RejectionObserver); ok {
+		model.SortRejections(collisions)
+		for _, rec := range collisions {
+			ro.RouterRejectedRecord(rec)
+		}
 	}
 	return merged
 }
@@ -156,6 +186,10 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 	if err != nil {
 		return nil, err
 	}
+	tr, err := cfg.tracing()
+	if err != nil {
+		return nil, err
+	}
 
 	// Group the routes by HTTP entrypoint. The default entrypoint (the
 	// legacy HTTP/HTTPS pair) always exists and carries every router that
@@ -169,9 +203,15 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 	if logger == nil {
 		logger = cfg.Logger
 	}
-	routes = dedupeRouteNames(routes, logger)
-	routes = filterSSORoutes(routes, cfg, logger)
-	routes = rejectConflictingRoutes(routes, false, logger)
+	report := newRouterReport()
+	kept, why := reserveCollectorCluster(routes, tr, logger)
+	routes = report.dropped(routes, kept, why, metrics.ReasonConflict)
+	kept, why = dedupeRouteNames(routes, logger)
+	routes = report.dropped(routes, kept, why, metrics.ReasonConflict)
+	kept, why = filterSSORoutes(routes, cfg, logger)
+	routes = report.dropped(routes, kept, why, metrics.ReasonSSO)
+	kept, why = rejectConflictingRoutes(routes, false, logger)
+	routes = report.dropped(routes, kept, why, metrics.ReasonConflict)
 	byEntrypoint, entrypointNames := groupRoutesByEntrypoint(routes, cfg, logger)
 
 	// One RDS route configuration per entrypoint. The default entrypoint
@@ -198,6 +238,7 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 			published[subdomain] = route
 		}
 	}
+	report.unpublished(routes, byEntrypoint, published)
 
 	plan, err := planSecurity(published)
 	if err != nil {
@@ -300,13 +341,14 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 		clusterOwners[c.Name] = "SSO profile IdP cluster"
 		clusters = append(clusters, c)
 	}
+	inheritRouteSampling(routeConfigs, tr)
 	// The default entrypoint's listeners are the legacy http_listener (plain
 	// HTTP -> HTTPS redirect) and https_listener (TLS, RDS). Each extra
 	// entrypoint gets its own TLS listener on its configured port, serving
 	// its own RDS route config.
 	listeners := []cachetypes.Resource{
 		buildHTTPListener(cfg.HTTPPort, cfg.HTTPSPort, fd, al),
-		buildHTTPSListener(httpsListenerName, cfg.HTTPSPort, httpsRouteConfigName, cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd, al),
+		buildHTTPSListener(httpsListenerName, cfg.HTTPSPort, httpsRouteConfigName, cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd, al, tr),
 	}
 	for _, ep := range entrypointNames {
 		if ep == defaultEntrypointName {
@@ -318,10 +360,10 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 		}
 		listeners = append(listeners, buildHTTPSListener(
 			httpsListenerName+"__"+ep, port, httpsRouteConfigName+"__"+ep,
-			cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd, al))
+			cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd, al, tr))
 	}
 
-	tcpListeners, tcpClusters, tcpEndpoints, err := buildTCPResources(tcpCfg, cfg, logger)
+	tcpListeners, tcpClusters, tcpEndpoints, err := buildTCPResources(tcpCfg, cfg, logger, report)
 	if err != nil {
 		return nil, fmt.Errorf("building tcp resources: %w", err)
 	}
@@ -334,6 +376,13 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 	}
 	clusters = append(clusters, tcpClusters...)
 	endpoints = append(endpoints, tcpEndpoints...)
+	// The tracing collector cluster, when generated, always comes last.
+	if c := collectorCluster(tr); c != nil {
+		if owner, exists := clusterOwners[c.Name]; exists {
+			return nil, fmt.Errorf("xDS cluster name %q collides between %s and the tracing collector", c.Name, owner)
+		}
+		clusters = append(clusters, c)
+	}
 	listeners = append(listeners, tcpListeners...)
 
 	routeConfigResources := make([]cachetypes.Resource, 0, len(routeConfigs))
@@ -352,6 +401,7 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 	if err != nil {
 		return nil, fmt.Errorf("building snapshot: %w", err)
 	}
+	report.flush(cfg.Routers)
 	return snap, nil
 }
 
@@ -456,9 +506,12 @@ func groupRoutesByEntrypoint(routes map[string]model.Route, cfg Config, logger *
 // layer has the same guard, this one also covers the static-config path).
 // The first claimant in sorted-subdomain order wins (deterministic); later
 // routers are skipped with a warning.
-func dedupeRouteNames(routes map[string]model.Route, logger *slog.Logger) map[string]model.Route {
+//
+// It also returns why each skipped route (by key) was dropped.
+func dedupeRouteNames(routes map[string]model.Route, logger *slog.Logger) (map[string]model.Route, map[string]error) {
 	byName := map[string]string{}
 	out := make(map[string]model.Route, len(routes))
+	why := map[string]error{}
 	for _, subdomain := range sortedSubdomains(routes) {
 		route := routes[subdomain]
 		name := routeResourceName(route)
@@ -468,12 +521,13 @@ func dedupeRouteNames(routes map[string]model.Route, logger *slog.Logger) map[st
 					"router", name, "subdomain", subdomain, "origin", route.Origin,
 					"claimed_by_subdomain", prior)
 			}
+			why[subdomain] = fmt.Errorf("duplicate router name: %q is already used by subdomain %q", name, prior)
 			continue
 		}
 		byName[name] = subdomain
 		out[subdomain] = route
 	}
-	return out
+	return out, why
 }
 
 // redirectRouteClusters rewrites RouteAction.Cluster for every route whose
@@ -906,32 +960,19 @@ const (
 //   - .tracing.operationname -> Route.Tracing.Operation: the per-route span
 //     name (the pinned API's per-route tracing field; it takes precedence over
 //     the route decorator and the HCM tracing operation).
-//   - .tracing=true|false -> Route.Tracing sampling: true forces 100% sampling,
-//     false disables tracing for the route's traffic (0% sampling).
+//   - .tracing=true|false -> Route.Tracing sampling: true forces 100% client,
+//     random and overall sampling, false sets all three to 0% (routeTracing;
+//     a route-level sampling field replaces the connection manager's).
 //   - .accesslog=true|false -> route metadata under the observability
 //     namespace, which the access log's CEL filter (accessLogs) reads: true
 //     opts the route in (mode opt-in), false opts it out (mode all).
 //
-// A nil route.Tracing leaves tracing at the listener/HCM default. Only the
-// fields the operator set are emitted, so an unset hook never overrides the
-// listener-level configuration.
+// A nil route.Tracing leaves tracing at the listener/HCM default. The
+// tracing hooks only take effect when the operator configured a tracing
+// provider (TRACING_OTLP_*, hcmTracing); without one they are a harmless
+// no-op.
 func applyRouteObservability(er *routev3.Route, route model.Route) {
-	if route.Tracing != nil {
-		tr := &routev3.Tracing{}
-		if route.Tracing.OperationName != "" {
-			tr.Operation = route.Tracing.OperationName
-		}
-		if route.Tracing.Enabled {
-			tr.OverallSampling = &typev3.FractionalPercent{
-				Numerator:   100,
-				Denominator: typev3.FractionalPercent_HUNDRED,
-			}
-		} else {
-			tr.OverallSampling = &typev3.FractionalPercent{
-				Numerator:   0,
-				Denominator: typev3.FractionalPercent_HUNDRED,
-			}
-		}
+	if tr := routeTracing(route.Tracing); tr != nil {
 		er.Tracing = tr
 	}
 	if route.AccessLog != nil {
@@ -1180,8 +1221,10 @@ func buildHTTPListener(port, httpsPort uint32, fd frontdoor.Settings, al accessl
 // is the operator's front-door hardening (hardenHCM, downstreamTLSParams,
 // the global HSTS policy); al is the operator's access logging (accessLogs),
 // which selects routers per request from route metadata, so a router's
-// .accesslog label never changes the listener.
-func buildHTTPSListener(listenerName string, port uint32, routeConfigName, certSecretName, acmeSDSClusterName string, plan *securityPlan, ssoProfiles []sso.Profile, fd frontdoor.Settings, al accesslog.Settings) *listenerv3.Listener {
+// .accesslog label never changes the listener; tr is the operator's tracing
+// (hcmTracing), which a router's .tracing labels override per route in RDS
+// only.
+func buildHTTPSListener(listenerName string, port uint32, routeConfigName, certSecretName, acmeSDSClusterName string, plan *securityPlan, ssoProfiles []sso.Profile, fd frontdoor.Settings, al accesslog.Settings, tr tracing.Settings) *listenerv3.Listener {
 	filters := buildHTTPSFilters(plan, ssoProfiles, listenerHSTS(fd, ssoProfiles))
 
 	hcm := &hcmv3.HttpConnectionManager{
@@ -1202,6 +1245,7 @@ func buildHTTPSListener(listenerName string, port uint32, routeConfigName, certS
 	}
 	hardenHCM(hcm, fd)
 	hcm.AccessLog = accessLogs(al)
+	hcm.Tracing = hcmTracing(tr)
 	if plan.xffNumTrustedHops > 0 {
 		// Honor the ipstrategy.depth of the IP allow/deny middleware: trust
 		// that many X-Forwarded-For hops so RemoteIp-based RBAC principals

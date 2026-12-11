@@ -232,7 +232,7 @@ standard middleware stack. Unsupported orderings reject only that router.
 | `ipdenylist` | `sourcerange` (required CIDR/IP list), `ipstrategy.depth`, `ipstrategy.excludedips` |
 | `ratelimit` | `average`, `burst`, `period` (all required; `period` must be at least `50ms`) |
 | `compress` | `minresponsebytes`, `contenttypes` (list), `excludedcontenttypes` (list), `disableonetagheader` |
-| `retry` | `attempts` (required positive integer), `pertrytimeout` (required duration), `retryon` (required Envoy retry conditions) |
+| `retry` | `attempts` (required positive integer), `pertrytimeout` (required positive duration, e.g. `500ms` or `10s`; zero and negative values are rejected), `retryon` (required Envoy retry conditions) |
 | `circuitbreaker` | `maxconnections`, `maxpendingrequests`, `maxrequests`, `maxretries` (at least one required) |
 | `buffering` | `maxrequestbytes` (required); `maxresponsebytes`, `memrequestbytes`, `memresponsebytes` and `retryexpression` are rejected |
 | `errors` | `status` (required list of codes/ranges like `404,500-599`), `service` (required), `query` (path, optional) |
@@ -345,10 +345,24 @@ Buffered routes also have WebSocket upgrades turned off (see "WebSockets and
 middleware" below).
 
 Regexes are validated when labels are parsed. Invalid expressions never reach
-xDS. Replacements accept Go/Traefik capture references (`$1` or `${1}`), which
-are translated to Envoy's RE2 substitution form; `$$` emits a literal dollar.
-In Docker Compose YAML, double the dollar again (`$$1` in the Compose source)
-so interpolation delivers `$1` to the container label. Header names are
+xDS. Regexes (`redirectregex.regex`, `replacepathregex.regex`,
+`forwardauth.authresponseheaderregex`) must also stay within Envoy's RE2
+program size limit of 100 (the default `re2.max_program_size.error_level`);
+larger ones, such as long counted repetitions like `(abc|def){40}`, are
+rejected at validation using a conservative size estimate, and only the
+routers using that middleware are rejected. Unicode classes (`\p{...}`,
+`\P{...}`, `\pL`) must use RE2's case-sensitive names: the one- and
+two-letter general categories (`\p{L}`, `\p{Lu}`, `\pN`), script names
+(`\p{Greek}`, `\p{Han}`) or `\p{Any}`, optionally negated as `\p{^Greek}`.
+Aliases newer Go versions accept, such as `\p{Letter}`, `\p{ASCII}`,
+`\p{Cn}`, `\p{LC}` or lowercase `\p{greek}`, are rejected at validation
+because Envoy's RE2 does not support them; in a forwardauth regex, which
+`envoy --mode validate` does not compile, such a class would otherwise crash
+Envoy on the first request through the route. Replacements accept Go/Traefik
+capture references (`$1` or `${1}`), which are translated to Envoy's RE2
+substitution form; `$$` emits a literal dollar. In Docker Compose YAML,
+double the dollar again (`$$1` in the Compose source) so interpolation
+delivers `$1` to the container label. Header names are
 case-insensitive and canonicalized to lowercase.
 Pseudo-headers such as `:authority`, and syntactically invalid HTTP field
 names, are rejected rather than mutated.
@@ -671,8 +685,10 @@ loaded at startup, plus the SSO profiles, which are re-read on each build):
   [Docker HEALTHCHECK status](#docker-healthcheck-status)). Other events,
   notably the `exec_create`/`exec_start`/`exec_die` events every healthcheck emits, are
   ignored (logged at debug level only);
-- **every `RESYNC_INTERVAL`** (default `30s`), as a fallback for missed
-  events.
+- **every `RESYNC_INTERVAL`** (a Go duration, default `30s`), as a fallback
+  for missed events. It must be positive: the periodic resync cannot be
+  turned off, and `0`, negative or unparseable values are rejected at
+  startup.
 
 Relevant events are coalesced by a trailing debounce of
 `DOCKER_EVENT_DEBOUNCE` (a Go duration, default `300ms`): the first event
@@ -696,9 +712,41 @@ successful build.
 ## Static YAML config
 
 For non-Docker backends, routes can be declared in a YAML file (path from
-the `STATIC_CONFIG_PATH` environment variable; empty means none). The file
-is read once at startup. On a subdomain collision, a static route wins over a
-Docker-discovered one.
+the `STATIC_CONFIG_PATH` environment variable; empty means none). On a
+subdomain collision, a static route wins over a Docker-discovered one.
+
+**Hot reload.** Edits apply without a restart. The control plane watches the
+file's parent directory (not the file itself), so an in-place write, an
+atomic replace (write a temp file, rename it over), an editor's save dance
+and a Kubernetes ConfigMap `..data` symlink swap are all seen; when the path
+is a symlink into another directory, that directory is watched too. Bursts
+of events are debounced (250ms). As a fallback the file is also re-checked
+on every docker scan (each docker event and every `RESYNC_INTERVAL`), which
+covers mounts where file system notifications never fire. A change triggers
+a normal snapshot rebuild; unchanged content (same bytes) is a no-op, and a
+rebuild that produces the same resources is not re-pushed to Envoy.
+
+- A broken file **at startup** is still fatal: the control plane exits
+  (see [Static config validation](#static-config-validation)).
+- A broken, unreadable or deleted file **on reload** keeps the last good
+  routes. It logs `static config reload failed, keeping last good config`
+  at error level (once per distinct error, not on every resync), sets
+  `envoy_cp_static_config_last_reload_success` to `0`, and adds a `file`
+  kind row to the info page / [`/api/state`](#info-state) rejections
+  (origin: the path; message:
+  `reload failed, keeping last good config: <error>`). Once the file is
+  fixed it reloads automatically and the row disappears.
+- Per-router rejections (`rejecting static router`) are re-evaluated on
+  every successful reload.
+
+**Docker single-file bind mounts.** A bind mount of a single file
+(`./static.yaml:/etc/envoy-cp/static.yaml:ro`) pins the file's inode: an
+editor or tool that saves by renaming a new file over it on the host leaves
+the container seeing the old content until a restart. Mount the directory
+instead (`./static:/etc/envoy-cp/static:ro`, with
+`STATIC_CONFIG_PATH=/etc/envoy-cp/static/routes.yaml`) for reliable reloads.
+In-place writes to a single-file mount are picked up, at worst on the next
+resync.
 
 ```yaml
 routers:
@@ -825,7 +873,9 @@ Errors are either per-router or fatal for the whole file:
   not a boolean, and an `sso` that is a mapping or a list. The router is left out and logged at error level
   (`rejecting static router`, with its `origin` as `<path>[<index>]`, its
   `subdomain` and the reason). The other routers in the file still load.
-- **Fatal for the whole file** (the control plane does not start): an
+- **Fatal for the whole file** (at startup the control plane does not
+  start; on a reload the last good routes are kept, see
+  [Hot reload](#static-yaml-config)): an
   unreadable file, a YAML syntax error, a router that is not a mapping, a
   missing `subdomain`, a missing `port` or one of the wrong type, missing or
   empty `addresses`, and duplicate subdomains. A rejected router still claims
@@ -964,7 +1014,12 @@ resources, so Envoy drains open connections on the affected listeners.
 The same connection managers' access log is configured the same way, from
 `ACCESS_LOG_MODE` (default `opt-in`), `ACCESS_LOG_PATH` (default `stdout`)
 and `ACCESS_LOG_FORMAT` (default `text`); see
-[Access logging](#access-logging).
+[Access logging](#access-logging). Their HTTPS connection managers' tracing
+comes from `TRACING_OTLP_ENDPOINT` / `TRACING_OTLP_CLUSTER` (default unset:
+off), `TRACING_SERVICE_NAME` (default `envoy`) and `TRACING_SAMPLING`
+(default `100`); see [Tracing](#tracing). The control plane's own Prometheus endpoint
+(`METRICS_ENABLED`, `METRICS_PORT`) is described in
+[Control-plane metrics](#metrics).
 
 ### Path normalization
 
@@ -1681,13 +1736,120 @@ logging:
 
 | Label | Meaning |
 | --- | --- |
-| `envoy.http.routers.<name>.tracing` | `true` forces 100% trace sampling for this route's traffic; `false` disables tracing for it (0% sampling), overriding whatever the listener/HCM default would otherwise select. Omitted leaves the route at the listener default. |
-| `envoy.http.routers.<name>.tracing.operationname` | Sets the route's per-route span name (`Route.Tracing.Operation`), which takes precedence over the HCM's default operation name. Can be set with or without `.tracing`; setting it alone does not change the sampling decision. |
+| `envoy.http.routers.<name>.tracing` | `true`\|`false`. `true` forces tracing of this route's traffic (100% sampling) whatever `TRACING_SAMPLING` is; `false` disables it (0% sampling). Omitted follows `TRACING_SAMPLING`. Needs [tracing](#tracing) to be configured; otherwise a no-op. |
+| `envoy.http.routers.<name>.tracing.operationname` | Sets the route's span name (`Route.Tracing.Operation`), which takes precedence over the HCM's default operation name. Can be set with or without `.tracing`; set alone, the route keeps `TRACING_SAMPLING`. Needs [tracing](#tracing) to be configured; otherwise a no-op. |
 | `envoy.http.routers.<name>.accesslog` | `true`\|`false`. Turns access logging on (`true`) or off (`false`) for this router's requests; omitted follows the [access-log mode](#access-logging). Any other value rejects only that router. |
 
-`.tracing`/`.tracing.operationname` are per-route Envoy semantics
-(`Route.Tracing.overall_sampling` and `Route.Tracing.operation`) and directly
-change whether/how a request is traced.
+`.tracing`/`.tracing.operationname` become Envoy's per-route `Route.Tracing`
+(sampling and `operation`). They only change whether and how a request is
+traced once the operator has configured a tracing provider (see
+[Tracing](#tracing)); without one they are accepted and do nothing.
+
+### Tracing
+
+Envoy can trace every request served by an HTTPS listener with its
+OpenTelemetry tracer and export the spans over OTLP/gRPC to a collector.
+Like access logging, this is **operator configuration** from the control
+plane's environment, and an invalid value is a startup error (in `check`
+mode too). Tracing is **off by default**: it is on when exactly one of the
+first two variables is set; setting both is an error.
+
+| Variable | Default | Values |
+| --- | --- | --- |
+| `TRACING_OTLP_ENDPOINT` | unset | `host:port` of an OTLP/gRPC collector (plaintext), e.g. `otel-collector:4317`, `10.0.0.5:4317`, `[::1]:4317`. The control plane generates the collector cluster. The host is an IP address or a DNS name; the port is `1`-`65535`. |
+| `TRACING_OTLP_CLUSTER` | unset | Name of a collector cluster the **Envoy bootstrap** already defines (e.g. to reach the collector over TLS or with authentication). Nothing is generated; the tracer uses the cluster as is. No whitespace. |
+| `TRACING_SERVICE_NAME` | `envoy` | The `service.name` of Envoy's spans. |
+| `TRACING_SAMPLING` | `100` | Default random sampling, a decimal percentage `0`-`100` (e.g. `5`, `0.5`; precision 0.01%). |
+
+When tracing is on, **every HTTPS HTTP connection manager** (the default
+HTTPS listener and every named [HTTP entrypoint](#http-entrypoints), SSO
+filters or not) gets an HCM `tracing` block:
+`envoy.tracers.opentelemetry` with `grpc_service.envoy_grpc.cluster_name`
+the collector cluster, `service_name` from `TRACING_SERVICE_NAME`, and
+`random_sampling` from `TRACING_SAMPLING`. The plain-HTTP redirect listener
+is not traced (it only redirects) and TCP routers are unaffected. With
+tracing off nothing changes: no `tracing` block, no cluster.
+
+**Generated cluster.** `TRACING_OTLP_ENDPOINT` generates the CDS cluster
+`envoy-control-plane/otel-collector`: plaintext HTTP/2 (gRPC, set through
+`typed_extension_protocol_options`), `connect_timeout` 1s, `STATIC` when the
+host is an IP literal and `STRICT_DNS` otherwise. The name is reserved: no
+generated cluster naming scheme produces it (named services are
+`http-service/<name>`, TCP services `tcp-service/<name>`, and a valid host
+name cannot contain `/`), and since a subdomain is not otherwise checked,
+while the cluster is generated a router whose cluster would carry the same
+name is rejected (`conflict`) instead of colliding with it. `TRACING_OTLP_CLUSTER`
+cannot be set to it either. For TLS to the collector, define the cluster
+in the Envoy bootstrap and set `TRACING_OTLP_CLUSTER` instead.
+
+**Sampling and per-route overrides.** For a request that starts a new
+trace, Envoy samples `TRACING_SAMPLING` percent. A router's labels override
+that per route, because a route-level `Route.Tracing` sampling field
+replaces the HCM's (and Envoy treats a field the route leaves unset as
+100%, not as the HCM's value):
+
+| Router labels | Generated `Route.Tracing` | Effect |
+| --- | --- | --- |
+| none | none | `TRACING_SAMPLING` |
+| `.tracing=true` | client, random and overall sampling 100% | always traced |
+| `.tracing=false` | client, random and overall sampling 0% | never starts a trace |
+| `.tracing.operationname` only | `operation`, random sampling = `TRACING_SAMPLING` | `TRACING_SAMPLING`, span renamed |
+
+Changing a router's tracing labels changes only RDS; changing a `TRACING_*`
+variable changes every HTTPS listener (and the snapshot version).
+
+**Request IDs and trace context.** The connection managers keep Envoy's
+default `generate_request_id`, so every request carries an `x-request-id`
+upstream (and in the access log's `request_id`). The OpenTelemetry tracer
+injects a W3C `traceparent` into the upstream request, so applications can
+join the trace, and continues a client's incoming `traceparent`: Envoy's
+span becomes a child of the client's span and **keeps the client's sampled
+flag**. A request arriving with a sampled `traceparent` (`...-01`) is
+therefore exported even on a `.tracing=false` route or with
+`TRACING_SAMPLING=0`, and one arriving unsampled (`...-00`) is not exported
+even on a `.tracing=true` route. Sampling (and the per-route overrides)
+decide only requests without a `traceparent`. There are no further knobs.
+
+**Pointing it at a collector.** Run an OpenTelemetry Collector with an OTLP
+gRPC receiver on the network Envoy uses and set `TRACING_OTLP_ENDPOINT` on
+the control plane:
+
+```yaml
+services:
+  control-plane:
+    environment:
+      TRACING_OTLP_ENDPOINT: otel-collector:4317
+      TRACING_SERVICE_NAME: edge-envoy
+      TRACING_SAMPLING: "10"
+  otel-collector:
+    image: otel/opentelemetry-collector:latest
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./otelcol.yaml:/etc/otelcol/config.yaml:ro
+    networks: [proxy]
+```
+
+```yaml
+# otelcol.yaml: receive OTLP/gRPC from Envoy, print the spans; replace the
+# debug exporter with your backend (otlp to Tempo/Jaeger, ...).
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+exporters:
+  debug:
+    verbosity: basic
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [debug]
+```
+
+Envoy resolves `otel-collector` through Docker's DNS (`STRICT_DNS`), so the
+collector must be reachable from the **Envoy** container. The settings are
+shown on the info page and under `settings.tracing` in `GET /api/state`.
 
 ### Access logging
 
@@ -1777,16 +1939,310 @@ appear up to ~10 s after the request. If near-real-time logs matter, lower
 the interval with Envoy's `--file-flush-interval-msec` command-line flag
 (e.g. `--file-flush-interval-msec 1000`) in the Envoy container's command.
 
+### Control-plane metrics {#metrics}
+
+The control plane can expose its own Prometheus metrics (these describe the
+control plane, not Envoy's traffic; scrape Envoy's admin `/stats/prometheus`
+for that). Like access logging, this is **operator configuration** from the
+control plane's environment, and an invalid value is a startup error:
+
+| Variable | Default | Values |
+| --- | --- | --- |
+| `METRICS_ENABLED` | `false` | bool. Off by default, so no extra port opens unless asked for. |
+| `METRICS_PORT` | `9903` | port. `/metrics` is served on `:METRICS_PORT`. |
+
+**Port sharing:** when the info page is enabled too (`INFO_ENDPOINT_ENABLED`)
+and `METRICS_PORT` equals `INFO_PORT`, `/metrics` is mounted on the info
+page's server and only one listener opens. Otherwise `/metrics` gets its own
+HTTP listener (the only path it serves). Either listener failing to bind
+stops the control plane, and both shut down gracefully on SIGTERM.
+
+The endpoint is unauthenticated: keep it on a trusted network like the info
+page. It exposes no secrets — **every label value comes from a fixed set**
+(the tables below); router, container, host and service names, label values
+and error messages never appear, so the series count stays bounded no matter
+what containers run. The exact problem behind a rejection is in the control
+plane's log line for it.
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `envoy_cp_snapshot_builds_total` | counter | — | Snapshot build attempts: the startup static-only build plus one per docker scan (event-driven or `RESYNC_INTERVAL`) and one per static routes file change. |
+| `envoy_cp_snapshot_build_failures_total` | counter | — | Build attempts that failed to build or publish (the previous snapshot stays live). |
+| `envoy_cp_snapshot_build_duration_seconds` | histogram | — | Time to build and publish one update (buckets 1 ms – 10 s). |
+| `envoy_cp_snapshot_publishes_total` | counter | `result`: `published`, `unchanged` | Successful builds: `published` pushed a changed snapshot to Envoy; `unchanged` had the same content hash and was not re-pushed (see snapshot versioning). |
+| `envoy_cp_snapshot_info` | gauge | `version` | Always `1`; `version` is the current snapshot's content-hash version (exactly one series). |
+| `envoy_cp_snapshot_last_publish_timestamp_seconds` | gauge | — | Unix time the last changed snapshot was published. |
+| `envoy_cp_snapshot_resources` | gauge | `type`: `cluster`, `endpoint`, `listener`, `route`, `scoped_route`, `virtual_host`, `secret`, `runtime`, `extension_config`, `rate_limit_config` | Resources per xDS type in the current snapshot (`0` for types it has none of). |
+| `envoy_cp_routers_accepted` | gauge | `protocol`: `http`, `tcp` | Routers served by the latest successful build. |
+| `envoy_cp_routers_rejected` | gauge | `source`: `docker`, `static`; `reason`: see below | Routers dropped by the latest successful build. A series exists only for the (source, reason) pairs that build saw, so an absent series means 0. |
+| `envoy_cp_xds_streams` | gauge | `type`: `ads`, `cds`, `eds`, `lds`, `rds`, `srds`, `vhds`, `sds`, `rtds`, `ecds`, `other`, and `delta_`-prefixed variants for incremental xDS | Currently open Envoy xDS streams (Envoy with the example bootstrap opens one `ads` stream). |
+| `envoy_cp_xds_ack_total` | counter | `type`: `cluster`, `endpoint`, `listener`, `route`, `scoped_route`, `virtual_host`, `secret`, `runtime`, `extension_config`, `rate_limit_config`, `other` | Responses Envoy accepted (ACKed). See [Envoy NACK detection](#nacks). |
+| `envoy_cp_xds_nack_total` | counter | `type`: as above | Responses Envoy rejected (NACKed): the config of that type was **not** applied. |
+| `envoy_cp_xds_nacked` | gauge | `type`: as above | Envoy nodes whose latest response of that type was NACKed and not yet superseded by an ACK, i.e. nodes still running an older config. |
+| `envoy_cp_docker_last_successful_scan_timestamp_seconds` | gauge | — | Unix time of the last successful full container list. Alert when it falls far behind `RESYNC_INTERVAL`. |
+| `envoy_cp_docker_events_total` | counter | `action` | Docker events received, by action: `start`, `stop`, `die`, `kill`, `restart`, `pause`, `unpause`, `create`, `destroy`, `rename`, `update`, `health_status`, `attach`, `detach`, `commit`, `copy`, `export`, `oom`, `resize`, `top`, `connect`, `disconnect`, `exec_create`, `exec_start`, `exec_die`, `exec_detach`; the `: <detail>` suffix is dropped (`health_status: unhealthy` counts as `health_status`) and anything else is `other`. |
+| `envoy_cp_static_config_reloads_total` | counter | `result`: `success`, `failure` | Static routes file reloads: `success` re-parsed changed content (or recovered from a failure); `failure` is a new reload error, the last good routes stay live. Unchanged content and a repeat of the pending error are not counted. |
+| `envoy_cp_static_config_last_reload_success` | gauge | — | `1` when the latest static routes file (re)load succeeded (also with no `STATIC_CONFIG_PATH`), `0` while a failed reload keeps the last good routes. |
+
+The Go runtime (`go_*`) and process (`process_*`) collectors are exported
+too. The routers gauges are gauges, not counters, because every rebuild
+re-evaluates every router: they always describe the latest successful build.
+A router dropped on one entrypoint but still served on another counts as
+accepted, not rejected.
+
+Rejection reason classes:
+
+| `reason` | Code paths |
+| --- | --- |
+| `invalid_label` | Router labels that do not parse/validate (bad port, priority, duration, bool, retries, entrypoints list, missing subdomain/port/service; TCP router validation); a container skipped whole because its router, middleware or service labels are structurally broken (each of its routers counts, or 1 when its router labels themselves are broken); an invalid middleware chain; xDS-side router validation (negative timeouts, incomplete retry policy, circuitbreaker on a weighted service). |
+| `invalid_reference` | A router referencing an unknown or invalid named service or middleware (discovery or snapshot build), or an `errors` middleware whose service is not a named HTTP service. |
+| `invalid_rule` | A `.rule` expression that does not parse, or one (or its middleware chain) that cannot be translated to an Envoy route match (e.g. `ClientIP`). |
+| `conflict` | A duplicate router name across containers (HTTP or TCP); a replica of the same router with an incompatible definition; a docker router whose subdomain a static route already claims; conflicting forwardauth or `ipstrategy` settings; a recursive `errors` middleware; a TCP router whose SNI match overlaps a higher-precedence router's on every entrypoint it selects. |
+| `sso` | An `.sso` / static `sso` profile that cannot be applied (no `SSO_CONFIG_PATH`, the file failed to load, or the profile is unknown or invalid). |
+| `unknown_entrypoint` | A router whose `.entrypoints` select no configured HTTP/TCP entrypoint (or a TCP router with no `.entrypoints` and no `TCP_DEFAULT_ENTRYPOINT`). |
+| `static_config` | A static-config router rejected when the file (re)loads (invalid `protocol`, `tls` block or wrongly typed `sso`); counted on every build. A failed reload of the whole file also shows on the info page with this reason (kind `file`), but it is not a router and is not counted here. |
+| `other` | Anything else; today a router whose container has no IP on its network yet. |
+
+Example Prometheus scrape config (with the example compose, add
+`METRICS_ENABLED: "true"` and put Prometheus on the control plane's network):
+
+```yaml
+scrape_configs:
+  - job_name: envoy-control-plane
+    static_configs:
+      - targets: ["envoy-control-plane:9903"]
+```
+
+Three example alerts: `increase(envoy_cp_snapshot_build_failures_total[15m]) > 0`,
+`sum(envoy_cp_routers_rejected) > 0` (a label typo is silently skipped
+otherwise, by design: one bad label never wedges everyone else's routes) and
+`sum(envoy_cp_xds_nacked) > 0` (Envoy rejected a pushed snapshot and keeps
+serving the previous one).
+
+The metric only says how many routers were rejected and why, by class; the
+info page's [Rejected table and `/api/state`](#info-state) say which ones.
+
+### Envoy NACK detection {#nacks}
+
+"published snapshot" in the control plane's log only means the snapshot was
+handed to the xDS server. Envoy then validates every response and answers it
+with an **ACK** (applied) or a **NACK** (rejected: Envoy keeps running the
+previous config of that resource type). The control plane classifies every
+discovery request Envoy sends, with or without metrics enabled:
+
+- a request carrying an `error_detail` NACKs the response named by its
+  `response_nonce`;
+- a request with a `response_nonce` and no error ACKs that response;
+- a stream's initial request (no nonce) is neither.
+
+The control plane remembers the nonce and version of the last few responses
+sent per stream and type, so a NACK reports the **rejected** version (a
+state-of-the-world NACK's `version_info` is the last *accepted* one). The
+node is the `node.id` from the stream's first request.
+
+**Logs.** Every NACK is logged at `ERROR`:
+
+```
+level=ERROR msg="envoy rejected xds config (NACK)" node=envoy type=type.googleapis.com/envoy.config.listener.v3.Listener rejected_version=6c1f… nonce=12 accepted_version=a83d… error="…Envoy's validation message…" held_until_next_snapshot=true
+```
+
+**After a NACK.** Envoy keeps serving its last accepted config of that type.
+The control plane does **not** re-send the rejected snapshot: it holds that
+type for that node until the next snapshot is published, then sends it at
+once (if a newer snapshot was already published by the time the NACK
+arrives, it is sent immediately). `held_until_next_snapshot=true` on the
+`ERROR` line says so. (A state-of-the-world NACK carries the last accepted
+version, which go-control-plane's snapshot cache would otherwise treat as
+"out of date" and answer with the same rejected snapshot, in a loop of
+thousands of NACKs per second.) The hold needs the rejected version, i.e.
+a nonce the control plane still remembers; for an unknown nonce
+(`held_until_next_snapshot=false`, rare) the cache re-sends the current
+snapshot as before. Delta xDS needs no hold: its server treats what it sent
+as delivered, so a NACK gets no re-send. The bundled bootstraps use
+state-of-the-world ADS.
+
+Envoy NACKs the same version again only when it is sent again (e.g. after a
+reconnect): a NACK identical to the previous one for that node and type
+(same rejected version and error) logs at `DEBUG`. `envoy_cp_xds_nack_total`
+counts one per NACK received, repeats included. The first ACK of
+that node and type after a NACK logs `INFO` `envoy accepted xds config after
+NACK`; other ACKs log only at `DEBUG`. Envoy's
+error message is the place to look for the offending field. A NACK's cause
+is usually config the control plane generated from labels that pass its own
+validation but not Envoy's: fix the label, and the next snapshot (a new
+version) is ACKed.
+
+**Metrics.** `envoy_cp_xds_ack_total`, `envoy_cp_xds_nack_total` and
+`envoy_cp_xds_nacked` (see [the metrics table](#metrics)). The `type` label
+is the short resource type, never the node ID or error text.
+
+**Info page.** With `INFO_ENDPOINT_ENABLED`, the info page has an "Envoy
+config status" table with one row per node and resource type: the node
+(and whether it is connected), the last ACKed version and time, and the last
+NACK (rejected version, nonce, time and Envoy's error message, with secrets
+redacted as described in [Rejected routers](#info-state)). Rows whose
+latest response was NACKed are highlighted and marked `NACKED`. All values
+are HTML-escaped. The table is read live on every page load, and is also
+the `xds_status` list of [`/api/state`](#info-state).
+
+State survives Envoy reconnects (rows of a disconnected node stay, marked
+disconnected). It is kept for at most 64 nodes (the least recently seen node
+without an open stream is forgotten first) and 32 types per node, and
+error messages are truncated to 2 KiB. Nothing is persisted: a control-plane
+restart starts empty, and Envoy reconnecting re-ACKs (or re-NACKs) the
+current snapshot.
+
+### Rejected routers and `/api/state` {#info-state}
+
+With `INFO_ENDPOINT_ENABLED`, the info page (on `INFO_PORT`) has a
+**Rejected** table next to the routes and the Envoy config status: one row
+per router, middleware, service or container that was dropped, with
+
+| Column | Meaning |
+| --- | --- |
+| Source | `docker` or `static`. |
+| Origin | Docker: the container name and short ID (`web-1 (0123456789ab)`), or `container/router` for a router dropped by the snapshot build; static: `path[index]` of the router in the static file, or the path itself for a `file` row. |
+| Kind | `router`, `middleware`, `service`, `tcp_router`, `tcp_service`, `container` (a container whose router labels are too broken to attribute), or `file` (the static routes file failed to reload; the last good routes are kept). |
+| Name | The router, middleware or service name (a static router: its subdomain; a `file` row: the file's base name). |
+| Reason | The reason class, the same values as the `reason` label of `envoy_cp_routers_rejected` (see [the reason classes](#metrics)). |
+| Message | The human-readable reason, the error that is also logged, with secrets redacted (below). |
+
+Rows come from every place a definition is rejected: Docker discovery
+(invalid labels, invalid rules, unknown/invalid service or middleware
+references, duplicate router names, conflicting replicas, unresolvable
+container IPs; invalid or conflicting middlewares and services), the static
+config file (invalid `protocol`/`tls`/`sso`), merging (a docker router whose
+subdomain a static route claims) and the snapshot build (duplicate router
+names, SSO profiles that cannot be applied, conflicting forwardauth or
+`ipstrategy` settings, recursive `errors` middlewares, unknown entrypoints,
+untranslatable rules, overlapping TCP SNI matches). The table shows the
+latest **successful** build, like the routes; a failed build leaves the
+previous one in place. Rows are sorted by source, origin, kind, name and
+reason. When nothing was rejected the page says so explicitly ("None").
+
+Router rows are exactly what `envoy_cp_routers_rejected` counts. Middleware,
+service, container and file rows are extra detail: a rejected middleware or service
+is not counted itself, only the routers referencing it are (as
+`invalid_reference`), and those appear as rows too.
+
+**`GET /api/state`** returns the same state as JSON, on the same listener
+and only when the info page is enabled. Field names are a stable API:
+snake_case, every field always present, lists never `null` (empty `[]`),
+unset times `null`, times in RFC 3339. Lists keep the page's order (routes
+by subdomain key, rejections as above, `xds_status` by node then type), so
+the same state always serializes identically. Any method other than `GET`
+answers `405 Method Not Allowed`.
+
+```json
+{
+  "version": "6c1f0e8a9b2d4c37",
+  "updated_at": "2026-12-11T10:00:00Z",
+  "settings": {
+    "base_domain": "example.com",
+    "http_port": 80,
+    "https_port": 443,
+    "xds_port": 18000,
+    "docker_network": "proxy",
+    "cert_secret_name": "wildcard-cert",
+    "acme_sds_cluster_name": "acme_sds_cluster",
+    "static_config_path": "/config/static.yaml",
+    "tracing": {
+      "enabled": true,
+      "otlp_endpoint": "otel-collector:4317",
+      "otlp_cluster": "",
+      "service_name": "envoy",
+      "sampling": 100
+    }
+  },
+  "routes": [
+    {
+      "subdomain": "app",
+      "host": "app.example.com",
+      "source": "docker",
+      "endpoints": ["172.20.0.5:8080"],
+      "origin": "app-1/web"
+    }
+  ],
+  "rejections": [
+    {
+      "source": "docker",
+      "origin": "app-1 (0123456789ab)",
+      "kind": "middleware",
+      "name": "auth",
+      "reason": "invalid_label",
+      "message": "middleware \"auth\" basicauth.users contains an htpasswd hash unsupported by this Envoy build; use {SHA}"
+    },
+    {
+      "source": "docker",
+      "origin": "app-1 (0123456789ab)",
+      "kind": "router",
+      "name": "admin",
+      "reason": "invalid_reference",
+      "message": "references invalid middleware \"auth\": middleware \"auth\" basicauth.users contains an htpasswd hash unsupported by this Envoy build; use {SHA}"
+    },
+    {
+      "source": "static",
+      "origin": "/config/static.yaml[2]",
+      "kind": "router",
+      "name": "nas",
+      "reason": "static_config",
+      "message": "unsupported protocol \"ftp\" (want http or https)"
+    }
+  ],
+  "xds_status": [
+    {
+      "node": "envoy",
+      "connected": true,
+      "type": "cluster",
+      "type_url": "type.googleapis.com/envoy.config.cluster.v3.Cluster",
+      "nacked": false,
+      "acked_version": "6c1f0e8a9b2d4c37",
+      "acked_at": "2026-12-11T10:00:01Z",
+      "nacked_version": "",
+      "nack_nonce": "",
+      "nack_error": "",
+      "nacked_at": null
+    }
+  ]
+}
+```
+
+`xds_status` is `[]` until an Envoy ACKs or NACKs; `version` is `""` and
+`updated_at` `null` before the first successful build.
+
+**Redaction.** The control plane's own messages never quote secret label
+values (basicauth errors name the field, not the `user:hash`), but messages
+can quote other label values and Envoy's NACK messages can echo config. As
+defense in depth, every rejection and NACK message is passed through one
+redaction function before it reaches the page or the JSON, replacing
+secret material with `[REDACTED]`:
+
+- once a secret-bearing word appears (case-insensitive `secret`, `passw`,
+  `token`, `key`, `users` (so basicauth `users`/`usersfile`), `credential`,
+  `authorization`, `cookie`), every later double-quoted value in the
+  message, e.g. `basicauth.users has invalid value "[REDACTED]"`;
+- unquoted `key=value` / `key: value` pairs whose key contains such a word
+  (`client_secret=[REDACTED]`);
+- `Bearer`/`Basic` credentials and the `user:password@` part of URLs.
+
+It deliberately over-redacts. Names, origins and reason classes are shown
+as is; logs are not redacted by this (they never print basicauth users).
+Everything on the page is HTML-escaped.
+
 ### Observability limitations {#observability-limitations}
 
 - TCP routers (`envoy.tcp.*`, `tcp_proxy` filter chains) have no access log;
   only the HTTP connection managers above do.
 - The log format and the set of fields are fixed (see [Access
   logging](#access-logging)); per-router formats or sinks are not supported.
-- `.tracing`/`.tracing.operationname` require the listener to actually have
-  tracing configured (an HCM `tracing` provider) to have any effect; on a
-  listener with tracing disabled entirely, a per-route override has nothing
-  to override.
+- `.tracing`/`.tracing.operationname` only take effect when tracing is
+  configured (`TRACING_OTLP_ENDPOINT` or `TRACING_OTLP_CLUSTER`, see
+  [Tracing](#tracing)); otherwise they are accepted and are a harmless
+  no-op.
+- Per-route sampling does not override an incoming W3C `traceparent`: the
+  OpenTelemetry tracer keeps the client's sampled flag.
+- Only the OpenTelemetry tracer over OTLP/gRPC is supported; the generated
+  collector cluster is plaintext (use `TRACING_OTLP_CLUSTER` for TLS).
 
 ## TCP routers, raw TCP, and TLS passthrough
 
@@ -1972,6 +2428,326 @@ listener with no TLS inspection since it is not TLS passthrough.
   here).
 - `HostSNI` is the only TCP matcher; there is no TCP equivalent of
   `Path`/`Headers`/`Method`/etc., since those are HTTP-layer concepts.
+
+## Validating configuration before deploying (`check`) {#check}
+
+`envoy-control-plane check` validates labels, static routes and SSO profiles
+**without running the control plane**: no xDS, info or metrics listener is
+opened, no docker event watch is started, and the xDS mTLS files are not
+needed. It runs the inputs through the same docker discovery and the same
+snapshot build as the running control plane, so what it accepts and rejects
+is exactly what a deployment would. `envoy-control-plane --check` is an alias;
+with no arguments the binary runs the control plane as before.
+
+```sh
+envoy-control-plane check [flags]
+envoy-control-plane --check [flags]
+```
+
+### Inputs and flags
+
+Settings come from the **same environment variables** as the running control
+plane (`BASE_DOMAIN`, `HTTP_PORT`/`HTTPS_PORT`, `HTTP_ENTRYPOINTS`,
+`TCP_ENTRYPOINTS`, the front-door, `ACCESS_LOG_*` and `TRACING_*` settings,
+`STATIC_CONFIG_PATH`, `SSO_CONFIG_PATH`, `DOCKER_NETWORK`, `DOCKER_HOST`, ...),
+validated the same way; set them as in your deployment so the result matches.
+Settings only the server uses are ignored: `XDS_PORT`, `XDS_TLS_*`,
+`INFO_ENDPOINT_ENABLED`, `INFO_PORT`, `METRICS_ENABLED`, `METRICS_PORT`,
+`RESYNC_INTERVAL`, `DOCKER_EVENT_DEBOUNCE`. Flags override the environment:
+
+| Flag | Meaning |
+| --- | --- |
+| `--static PATH` | Static routes YAML (overrides `STATIC_CONFIG_PATH`). A file-level error (bad YAML, duplicate subdomain, missing port, ...) is a load error: exit 2. |
+| `--sso PATH` | SSO profiles YAML (overrides `SSO_CONFIG_PATH`). Loaded like the runtime does: a file that fails to load rejects every sso-labeled router and is listed under Errors (exit 1); an invalid profile is listed too. |
+| `--compose PATH` | A docker-compose file. Repeat to merge files like `docker compose -f a.yml -f b.yml`: per service, a later file replaces `container_name`, merges `labels` per key and adds `networks`. |
+| `--compose-project NAME` | Project name for generated container names (default: the files' top-level `name:`, else the first file's directory name). |
+| `--docker` | Also list the live daemon's running containers once (`DOCKER_HOST` as usual). Compose services and live containers go through **one** discovery pass, so conflicts between them are found as at runtime. A live container with the same name as a compose service is left out: deploying the compose file replaces it. |
+| `--dump json\|yaml` | Dump the generated xDS resources. |
+| `--dump-file PATH` | Where the dump goes (default `-`, stdout; the report then goes to **stderr** so stdout stays machine-readable). |
+| `--envoy-bin PATH` | Also run `envoy --mode validate` on the generated config (default `$ENVOY_BIN`). |
+| `--envoy-timeout DUR` | Time limit for the Envoy run (default `60s`). |
+| `--report text\|json` | Report format (default `text`). |
+| `-v`, `--verbose` | Log discovery and build details to stderr. |
+| `-h`, `--help` | Usage. |
+
+No input at all is valid: the base listeners are built with no routes.
+
+### Compose files
+
+Only what the control plane reads is taken from a compose file:
+`services.<name>.labels` (map form or list form `- "key=value"`; scalar map
+values such as `true` or `8080` are taken as written), `container_name`,
+`networks` (list or map form) and the top-level `name` and
+`networks.<key>.name`. Everything else (`image`, `profiles`, `deploy`,
+`scale`, `healthcheck`, ...) is ignored, and every service is one container.
+
+Each service becomes a synthetic running container that is fed to the
+discovery code exactly like a live one:
+
+- **Name**: `container_name`, else `<project>-<service>-1`. The container ID
+  is a hash of the project and service name, so rejection origins look like
+  `grafana (fa59714895bf)`.
+- **State**: running, status `Up` with no health status, so it is never
+  excluded by the HEALTHCHECK filter.
+- **Address**: services are numbered in sorted name order and the n-th one
+  gets **`192.0.2.<n>`** (TEST-NET-1, RFC 5737: documentation-only, never a
+  real backend; at most 254 services). Endpoints in the report and dump use
+  these placeholders, not the addresses Docker will assign.
+- **Networks**: the address is attached to every network the service could be
+  reached through: each `networks` key, plus its `name:` (or
+  `<project>_<key>`), `<project>_default` for a service listing none,
+  `DOCKER_NETWORK`, and every network a `envoy.http.routers.<r>.network` /
+  `envoy.tcp.routers.<r>.network` label selects. Check mode therefore does
+  not catch a router selecting a network the service is not actually
+  attached to.
+
+**Variable interpolation** follows compose, using the process environment
+only: **`.env` files are not read** (export them first, e.g.
+`set -a; . ./.env; set +a`). It applies to label values (list-form labels are
+interpolated as a whole `key=value` string), `container_name`, `name` and
+network `name`s:
+
+| Syntax | Result |
+| --- | --- |
+| `$$` | a literal `$` |
+| `$VAR`, `${VAR}` | the value; empty when unset |
+| `${VAR:-default}` / `${VAR-default}` | `default` when unset or empty / when unset |
+| `${VAR:?message}` / `${VAR?message}` | error (exit 2) when unset or empty / when unset |
+| `${VAR:+other}` / `${VAR+other}` | `other` when set and non-empty / when set, else empty |
+
+Defaults nest (`${A:-${B}}`). Any other `$` (e.g. `$1`, a trailing `$`) is an
+error: write `$$`.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | The snapshot built and nothing was rejected (and Envoy accepted it, with `--envoy-bin`). |
+| `1` | One or more routers, middlewares or services were rejected, the SSO config has errors, or Envoy rejected the generated config. |
+| `2` | Usage error, or an input could not be loaded (missing/unreadable file, bad YAML, a static-config file error, a compose parse or interpolation error, invalid environment settings, docker unreachable with `--docker`, an Envoy binary that cannot run), or the snapshot build failed. |
+
+### Report
+
+The text report lists the accepted HTTP routes (public host, rule, upstream
+service/cluster and endpoints, entrypoints, middlewares, SSO profile, source
+`static`/`docker`/`compose` and origin), the accepted TCP routers, and every
+rejection (source, origin, kind, name, reason class and message, redacted like
+the [info page](#info-state)), all sorted, then a summary with the snapshot's
+content-hash version (the version the running control plane would publish for
+the same input). Output of the example below, with one typo in a port label:
+
+```yaml
+# docker-compose.yml
+name: homelab
+services:
+  whoami:
+    image: traefik/whoami
+    networks: [proxy]
+    labels:
+      envoy.enable: "true"
+      envoy.http.routers.whoami.subdomain: ${WHOAMI_SUBDOMAIN:-whoami}
+      envoy.http.routers.whoami.port: "80"
+  grafana:
+    image: grafana/grafana
+    container_name: grafana
+    networks: [proxy]
+    labels:
+      - envoy.enable=true
+      - envoy.http.routers.grafana.subdomain=grafana
+      - envoy.http.routers.grafana.port=3000
+      - envoy.http.routers.grafana.middlewares=office-only
+      - envoy.http.middlewares.office-only.ipallowlist.sourcerange=10.0.0.0/8
+      - envoy.http.routers.metrics.subdomain=metrics
+      - envoy.http.routers.metrics.port=30000O
+networks:
+  proxy:
+    external: true
+```
+
+```yaml
+# routes.yaml
+routers:
+  - subdomain: nas
+    port: 5000
+    addresses: [192.168.1.10]
+```
+
+```text
+$ BASE_DOMAIN=example.com DOCKER_NETWORK=proxy envoy-control-plane check --compose docker-compose.yml --static routes.yaml
+Accepted routes (3):
+  HOST                 RULE  UPSTREAM  ENDPOINTS          ENTRYPOINTS  MIDDLEWARES  SSO  SOURCE   ORIGIN
+  grafana.example.com  -     grafana   192.0.2.1:3000     default      office-only  -    compose  grafana/grafana
+  nas.example.com      -     nas       192.168.1.10:5000  default      -            -    static   routes.yaml[0]
+  whoami.example.com   -     whoami    192.0.2.2:80       default      -            -    compose  homelab-whoami-1/whoami
+
+Rejected (1):
+  SOURCE   ORIGIN                  KIND    NAME     REASON         MESSAGE
+  compose  grafana (fa59714895bf)  router  metrics  invalid_label  router "metrics": invalid port "30000O" (must be an integer 1-65535)
+
+3 routes accepted, 1 rejected, snapshot version 8a953608876b1bff
+$ echo $?
+1
+```
+
+Only the broken router is rejected; the container's other router and every
+other service are still accepted. `--report json` prints the same data as one
+object, `{version, routes, tcp_routers, rejections, errors, envoy_validate}`
+(`envoy_validate` is `null` without `--envoy-bin`; routes shortened):
+
+```json
+{
+  "version": "8a953608876b1bff",
+  "routes": [
+    {
+      "host": "grafana.example.com",
+      "rule": "",
+      "router": "grafana",
+      "cluster": "grafana",
+      "endpoints": ["192.0.2.1:3000"],
+      "entrypoints": ["default"],
+      "middlewares": ["office-only"],
+      "source": "compose",
+      "origin": "grafana/grafana"
+    },
+    ...
+  ],
+  "tcp_routers": [],
+  "rejections": [
+    {
+      "source": "compose",
+      "origin": "grafana (fa59714895bf)",
+      "kind": "router",
+      "name": "metrics",
+      "reason": "invalid_label",
+      "message": "router \"metrics\": invalid port \"30000O\" (must be an integer 1-65535)"
+    }
+  ],
+  "errors": [],
+  "envoy_validate": null
+}
+```
+
+A route's `service` is set when it selects a named service (its `cluster` is
+then `http-service/<name>`, or `weighted:<cluster>=<weight>,...`); `rule` is
+empty for a subdomain-only router.
+
+### Dump
+
+`--dump json|yaml` writes the generated xDS resources: an object with the
+`version`, then `listeners`, `clusters`, `routes` and `endpoints` (and any
+other type present, e.g. `secrets`), each sorted by resource name, every
+resource in protojson form with its `@type`. The YAML is the same document
+re-encoded with the key order kept. The dump is byte-identical across runs for
+the same input, so it can be committed and diffed. Inline secret material
+never appears: inline data in a Secret, or in a field named like a secret
+(e.g. basic auth users), is replaced with `<redacted>`; SDS file references
+(the SSO `sds_path`s) are paths and are kept.
+
+```text
+$ envoy-control-plane check --compose docker-compose.yml --static routes.yaml --dump yaml > dump.yaml
+$ sed -n '/^endpoints:/,/portValue/p' dump.yaml
+endpoints:
+  - '@type': type.googleapis.com/envoy.config.endpoint.v3.ClusterLoadAssignment
+    clusterName: grafana
+    endpoints:
+      - lbEndpoints:
+          - endpoint:
+              address:
+                socketAddress:
+                  address: 192.0.2.1
+                  portValue: 3000
+```
+
+### Envoy validation
+
+With `--envoy-bin PATH` (or `ENVOY_BIN`), the snapshot is also rendered into
+a static Envoy bootstrap in a temporary directory and checked with
+`envoy --mode validate`: RDS route configurations are inlined, EDS clusters
+become static with their endpoints, the listener certificate (normally from
+the envoy-acme SDS cluster) is a throwaway self-signed one, and SDS secret
+files that do not exist on this machine (the SSO profiles' `sds_path` files
+live in the Envoy container) are replaced by placeholders, which the report
+lists. Envoy's verdict is printed, with its output on failure (exit 1):
+
+```text
+$ envoy-control-plane check --compose docker-compose.yml --static routes.yaml --envoy-bin ./envoy
+...
+Rejected (0):
+
+Envoy validation (./envoy): passed
+
+4 routes accepted, 0 rejected, snapshot version a9c9e788c30e2aab
+```
+
+Validate mode checks what Envoy can check without traffic (filter configs,
+CEL expressions, cipher names on inline certificates, ...), but it does not
+read SDS secret contents. File paths in the generated config must exist where
+the check runs: an `ACCESS_LOG_PATH` file whose directory only exists in the
+Envoy container fails validation (`unable to open file ...`), so leave
+`ACCESS_LOG_PATH` unset (stdout) or point it at a writable path for this step.
+
+### Running it in CI
+
+The image's entrypoint is the binary, so the check runs straight from it
+(`-w /w` makes the relative paths work). A GitHub Actions workflow, with an
+optional job that also validates with a real Envoy (the binary is built on
+the runner and the `envoy` binary is copied out of the official image):
+
+```yaml
+# .github/workflows/proxy-config.yml
+name: proxy-config
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check labels, static routes and SSO profiles
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w \
+            -e BASE_DOMAIN=example.com -e DOCKER_NETWORK=proxy \
+            ghcr.io/pfremm/envoy-docker:latest \
+            check --compose docker-compose.yml --static routes.yaml --sso sso.yaml
+
+  envoy-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: pfremm/envoy-docker
+          path: .envoy-docker
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: .envoy-docker/go.mod
+          cache-dependency-path: .envoy-docker/go.sum
+      - name: Build envoy-control-plane
+        working-directory: .envoy-docker
+        run: go build -o "$RUNNER_TEMP/envoy-control-plane" ./cmd/envoy-control-plane
+      - name: Copy envoy out of the official image
+        run: |
+          id=$(docker create envoyproxy/envoy:v1.37-latest)
+          docker cp "$id:/usr/local/bin/envoy" "$RUNNER_TEMP/envoy"
+          docker rm "$id"
+      - name: Check and validate with Envoy
+        env:
+          BASE_DOMAIN: example.com
+          DOCKER_NETWORK: proxy
+        run: |
+          "$RUNNER_TEMP/envoy-control-plane" check \
+            --compose docker-compose.yml --static routes.yaml --sso sso.yaml \
+            --envoy-bin "$RUNNER_TEMP/envoy"
+```
+
+Pass the same environment as the deployment (entrypoints, front-door and
+access-log settings) with more `-e` flags / `env:` entries; drop `--sso` or
+`--static` if you have no such file. Add `--dump yaml --dump-file
+xds-dump.yaml` and upload or diff the file to review what a change does to
+the generated config.
 
 ## Migration from legacy `subdomain` labels and Traefik
 

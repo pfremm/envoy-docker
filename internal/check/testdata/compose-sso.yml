@@ -1,0 +1,15 @@
+name: demo
+services:
+  dashboard:
+    image: example/dashboard
+    labels:
+      envoy.enable: "true"
+      envoy.http.routers.dashboard.subdomain: dashboard
+      envoy.http.routers.dashboard.port: "3000"
+      envoy.http.routers.dashboard.sso: nas
+  whoami:
+    image: traefik/whoami
+    labels:
+      envoy.enable: "true"
+      envoy.http.routers.whoami.subdomain: whoami
+      envoy.http.routers.whoami.port: "80"

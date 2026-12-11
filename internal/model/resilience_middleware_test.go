@@ -373,3 +373,35 @@ func TestBufferingMiddlewareRejectsUnsupportedFields(t *testing.T) {
 		})
 	}
 }
+
+// TestRetryMiddlewarePerTryTimeoutMustBePositive: Envoy NACKs a negative
+// per_try_timeout, so validation rejects it (and zero) up front, matching
+// the router-level retries.pertrytimeout label.
+func TestRetryMiddlewarePerTryTimeoutMustBePositive(t *testing.T) {
+	tests := []struct {
+		value   string
+		wantErr bool
+	}{
+		{"-1s", true},
+		{"0s", true},
+		{"garbage", true},
+		{"1s", false},
+		{"250ms", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.value, func(t *testing.T) {
+			mw := Middleware{Name: "flaky", Retry: &RetryMiddleware{Attempts: 2, PerTryTimeout: tt.value, RetryOn: "5xx"}}
+			err := mw.Validate()
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("Validate() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if err == nil {
+				return
+			}
+			want := `middleware "flaky" retry.pertrytimeout "` + tt.value + `" must be a positive duration such as 500ms or 10s`
+			if err.Error() != want {
+				t.Errorf("error = %q, want %q", err, want)
+			}
+		})
+	}
+}

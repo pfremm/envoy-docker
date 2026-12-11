@@ -1,9 +1,12 @@
 package dockerwatch
 
 import (
+	"io"
+	"log/slog"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/network"
@@ -441,5 +444,35 @@ func TestParseRouters_WebSocket(t *testing.T) {
 	}
 	if _, ok := got["bad"]; ok {
 		t.Errorf("router %q should be rejected", "bad")
+	}
+}
+
+// TestNewRejectsInvalidIntervals: a non-positive resync interval would make
+// Run panic in time.NewTicker, so New reports it as an error instead.
+func TestNewRejectsInvalidIntervals(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	for name, tc := range map[string]struct {
+		resync, debounce time.Duration
+		wantErr          string
+	}{
+		"zero resync":       {resync: 0, wantErr: "resync interval must be positive"},
+		"negative resync":   {resync: -5 * time.Second, wantErr: "resync interval must be positive"},
+		"negative debounce": {resync: time.Second, debounce: -time.Second, wantErr: "event debounce must not be negative"},
+		"valid":             {resync: time.Second},
+		"zero debounce":     {resync: time.Second, debounce: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, err := New("unix:///nonexistent.sock", "", tc.resync, tc.debounce, logger)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err=%v, want containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = w.Close()
+		})
 	}
 }

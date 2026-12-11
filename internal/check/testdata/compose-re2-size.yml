@@ -1,0 +1,13 @@
+name: demo
+services:
+  legacy:
+    image: example/legacy
+    labels:
+      envoy.enable: "true"
+      envoy.http.middlewares.bigrewrite.replacepathregex.regex: "^/(abcdef|ghijkl|mnopqr){40}"
+      envoy.http.middlewares.bigrewrite.replacepathregex.replacement: "/new"
+      envoy.http.routers.legacyapp.subdomain: legacyapp
+      envoy.http.routers.legacyapp.port: "80"
+      envoy.http.routers.legacyapp.middlewares: bigrewrite
+      envoy.http.routers.clean.subdomain: clean
+      envoy.http.routers.clean.port: "80"

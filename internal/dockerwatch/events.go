@@ -95,6 +95,9 @@ type eventLoop struct {
 	debounce time.Duration
 	clock    clock
 	logger   *slog.Logger
+	// observer, when non-nil, is told about every event received,
+	// relevant or not.
+	observer Observer
 }
 
 // run blocks until ctx is cancelled or the event stream closes. scan does a
@@ -139,6 +142,9 @@ func (l eventLoop) run(ctx context.Context, evCh <-chan events.Message, errCh <-
 		case msg, ok := <-evCh:
 			if !ok {
 				return fmt.Errorf("docker event stream closed unexpectedly")
+			}
+			if l.observer != nil {
+				l.observer.DockerEvent(string(msg.Action))
 			}
 			if !relevantEvent(msg) {
 				l.logger.Debug("ignoring docker event", "type", msg.Type, "action", msg.Action, "id", msg.Actor.ID)

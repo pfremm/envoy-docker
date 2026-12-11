@@ -396,11 +396,11 @@ func (m Middleware) Validate() error {
 			return fmt.Errorf("middleware %q redirectscheme.port is out of range", m.Name)
 		}
 	case "redirectregex":
-		if _, err := regexp.Compile(m.RedirectRegex.Regex); err != nil {
-			return fmt.Errorf("middleware %q redirectregex.regex: %w", m.Name, err)
-		}
 		if m.RedirectRegex.Regex == "" || m.RedirectRegex.Replacement == "" {
 			return fmt.Errorf("middleware %q redirectregex requires regex and replacement", m.Name)
+		}
+		if err := ValidateEnvoyRegex(m.RedirectRegex.Regex); err != nil {
+			return fmt.Errorf("middleware %q redirectregex.regex: %w", m.Name, err)
 		}
 	case "stripprefix":
 		if len(m.StripPrefix.Prefixes) == 0 {
@@ -416,11 +416,11 @@ func (m Middleware) Validate() error {
 	case "replacepath":
 		return requiredPath("replacepath.path", m.ReplacePath.Path)
 	case "replacepathregex":
-		if _, err := regexp.Compile(m.ReplacePathRegex.Regex); err != nil {
-			return fmt.Errorf("middleware %q replacepathregex.regex: %w", m.Name, err)
-		}
 		if m.ReplacePathRegex.Regex == "" || m.ReplacePathRegex.Replacement == "" {
 			return fmt.Errorf("middleware %q replacepathregex requires regex and replacement", m.Name)
+		}
+		if err := ValidateEnvoyRegex(m.ReplacePathRegex.Regex); err != nil {
+			return fmt.Errorf("middleware %q replacepathregex.regex: %w", m.Name, err)
 		}
 	case "headers":
 		if !m.Headers.HasMutations() && m.Headers.STSSeconds == 0 && !m.Headers.STSIncludeSubdomains && !m.Headers.STSPreload {
@@ -537,7 +537,7 @@ func (m Middleware) Validate() error {
 			}
 		}
 		for _, pattern := range m.ForwardAuth.AuthResponseHeaderRegex {
-			if _, err := regexp.Compile(pattern); err != nil {
+			if err := ValidateEnvoyRegex(pattern); err != nil {
 				return fmt.Errorf("middleware %q forwardauth.authresponseheaderregex %q: %w", m.Name, pattern, err)
 			}
 		}
@@ -593,8 +593,11 @@ func (m Middleware) Validate() error {
 		if m.Retry.PerTryTimeout == "" {
 			return fmt.Errorf("middleware %q retry.pertrytimeout is required", m.Name)
 		}
-		if _, err := time.ParseDuration(m.Retry.PerTryTimeout); err != nil {
-			return fmt.Errorf("middleware %q retry.pertrytimeout %q is not a valid duration", m.Name, m.Retry.PerTryTimeout)
+		// Envoy NACKs a negative per_try_timeout; zero would silently mean
+		// "no per-try timeout". Require a positive value, like the router
+		// label retries.pertrytimeout.
+		if d, err := time.ParseDuration(m.Retry.PerTryTimeout); err != nil || d <= 0 {
+			return fmt.Errorf("middleware %q retry.pertrytimeout %q must be a positive duration such as 500ms or 10s", m.Name, m.Retry.PerTryTimeout)
 		}
 		if m.Retry.RetryOn == "" {
 			return fmt.Errorf("middleware %q retry.retryon is required", m.Name)

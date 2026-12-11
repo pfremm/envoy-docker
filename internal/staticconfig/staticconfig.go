@@ -10,6 +10,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/bryanpfremm/envoy-control-plane/internal/metrics"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 )
 
@@ -55,6 +56,19 @@ type Rejection struct {
 	Reason    string
 }
 
+// Record converts r into the shared rejection record (source static,
+// reason class static_config) for the info page.
+func (r Rejection) Record() model.Rejection {
+	return model.Rejection{
+		Source:  string(model.SourceStatic),
+		Origin:  r.Origin,
+		Kind:    model.KindRouter,
+		Name:    r.Subdomain,
+		Reason:  string(metrics.ReasonStaticConfig),
+		Message: r.Reason,
+	}
+}
+
 // Load reads and parses a static routers YAML file into a route map keyed
 // by subdomain. An empty path returns an empty map with no error.
 //
@@ -74,7 +88,12 @@ func Load(path string) (map[string]model.Route, []Rejection, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading static config %s: %w", path, err)
 	}
+	return parse(path, data)
+}
 
+// parse is Load on the already-read contents of the file at path.
+func parse(path string, data []byte) (map[string]model.Route, []Rejection, error) {
+	routes := map[string]model.Route{}
 	var parsed fileFormat
 	if err := yaml.Unmarshal(data, &parsed); err != nil {
 		return nil, nil, fmt.Errorf("parsing static config %s: %w", path, err)

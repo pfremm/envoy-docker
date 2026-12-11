@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	endpointv3 "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
@@ -18,6 +19,7 @@ import (
 	cachetypes "github.com/envoyproxy/go-control-plane/pkg/cache/types"
 	"github.com/envoyproxy/go-control-plane/pkg/wellknown"
 
+	"github.com/bryanpfremm/envoy-control-plane/internal/metrics"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 )
 
@@ -35,7 +37,7 @@ const tcpListenerNamePrefix = "tcp_listener__"
 // plus the named TCP service clusters and endpoints they reference. It
 // never emits an HTTP connection manager: raw and passthrough filter chains
 // carry only a tcp_proxy network filter.
-func buildTCPResources(tcpCfg model.TCPConfiguration, cfg Config, logger *slog.Logger) (listeners []cachetypes.Resource, clusters []cachetypes.Resource, endpoints []cachetypes.Resource, err error) {
+func buildTCPResources(tcpCfg model.TCPConfiguration, cfg Config, logger *slog.Logger, report *routerReport) (listeners []cachetypes.Resource, clusters []cachetypes.Resource, endpoints []cachetypes.Resource, err error) {
 	if len(tcpCfg.Routers) == 0 {
 		return nil, nil, nil, nil
 	}
@@ -72,6 +74,10 @@ func buildTCPResources(tcpCfg model.TCPConfiguration, cfg Config, logger *slog.L
 	// SELECT among them, never conjure a new bound socket, and a bad
 	// label-derived selection must never wedge the whole snapshot.
 	byEntrypoint := map[string][]model.TCPRouter{}
+	// grouped and served record, for the router accounting, the routers
+	// selecting at least one configured entrypoint and those that got a
+	// filter chain on at least one.
+	grouped, served := map[string]bool{}, map[string]bool{}
 	for _, name := range routerNames {
 		r := tcpCfg.Routers[name]
 		eps := r.Entrypoints
@@ -93,6 +99,7 @@ func buildTCPResources(tcpCfg model.TCPConfiguration, cfg Config, logger *slog.L
 				continue
 			}
 			byEntrypoint[ep] = append(byEntrypoint[ep], r)
+			grouped[name] = true
 		}
 	}
 
@@ -129,6 +136,7 @@ func buildTCPResources(tcpCfg model.TCPConfiguration, cfg Config, logger *slog.L
 			}
 			if !conflicted {
 				ordered = append(ordered, r)
+				served[r.Name] = true
 			}
 		}
 		if len(ordered) == 0 {
@@ -162,6 +170,31 @@ func buildTCPResources(tcpCfg model.TCPConfiguration, cfg Config, logger *slog.L
 		}
 	}
 
+	if report != nil {
+		report.tcpAccepted += len(served)
+		for name := range served {
+			report.publishedTCP = append(report.publishedTCP, name)
+		}
+		for _, name := range routerNames {
+			r := tcpCfg.Routers[name]
+			rec := model.Rejection{Source: string(metrics.SourceDocker), Origin: r.Origin, Kind: model.KindTCPRouter, Name: name}
+			switch {
+			case served[name]:
+				continue
+			case grouped[name]:
+				rec.Reason = string(metrics.ReasonConflict)
+				rec.Message = "its SNI match overlaps a higher-precedence TCP router on every selected entrypoint"
+			default:
+				rec.Reason = string(metrics.ReasonUnknownEntrypoint)
+				eps := "none, and no default TCP entrypoint is configured"
+				if len(r.Entrypoints) > 0 {
+					eps = strings.Join(r.Entrypoints, ",")
+				}
+				rec.Message = "selects no configured TCP entrypoint (entrypoints: " + eps + ")"
+			}
+			report.reject(rec)
+		}
+	}
 	return listeners, clusters, endpoints, nil
 }
 

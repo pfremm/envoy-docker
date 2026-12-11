@@ -710,7 +710,7 @@ func TestApplyRouteObservability_TracingAndAccessLog(t *testing.T) {
 
 	// Tracing enabled with an operation name -> per-route Tracing with a
 	// span name and 100% sampling.
-	r := mk("traced", &model.TracingConfig{Enabled: true, OperationName: "my-span"}, nil)
+	r := mk("traced", &model.TracingConfig{Enabled: boolPtr(true), OperationName: "my-span"}, nil)
 	er := &routev3.Route{}
 	applyRouteObservability(er, r)
 	if er.Tracing == nil {
@@ -724,7 +724,7 @@ func TestApplyRouteObservability_TracingAndAccessLog(t *testing.T) {
 	}
 
 	// Tracing explicitly disabled -> 0% sampling, no span name.
-	r = mk("off", &model.TracingConfig{Enabled: false}, nil)
+	r = mk("off", &model.TracingConfig{Enabled: boolPtr(false)}, nil)
 	er = &routev3.Route{}
 	applyRouteObservability(er, r)
 	if er.Tracing == nil {
@@ -776,7 +776,7 @@ func TestBuildSnapshot_ObservabilityOnEmittedRoutes(t *testing.T) {
 			Endpoints:  []model.Endpoint{{Address: "10.0.0.1", Port: 8080}},
 			Source:     model.SourceDocker,
 			RouterName: "traced",
-			Tracing:    &model.TracingConfig{Enabled: true, OperationName: "traced-span"},
+			Tracing:    &model.TracingConfig{Enabled: boolPtr(true), OperationName: "traced-span"},
 			AccessLog:  &on,
 		},
 	}

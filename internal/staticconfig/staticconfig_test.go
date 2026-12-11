@@ -397,3 +397,43 @@ routers:
 }
 
 func ptr[T any](v T) *T { return &v }
+
+func TestRejectionRecord(t *testing.T) {
+	path := writeConfig(t, `
+routers:
+  - subdomain: good
+    port: 80
+    addresses: ["10.0.0.1"]
+  - subdomain: bad
+    port: 443
+    addresses: ["10.0.0.2"]
+    protocol: ftp
+  - subdomain: worse
+    port: 443
+    addresses: ["10.0.0.3"]
+    sso: [nas]
+`)
+	_, rejected, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if len(rejected) != 2 {
+		t.Fatalf("rejected = %+v, want 2", rejected)
+	}
+	want := []model.Rejection{
+		{Source: "static", Origin: path + "[1]", Kind: model.KindRouter, Name: "bad", Reason: "static_config", Message: `unsupported protocol "ftp" (want http or https)`},
+		{Source: "static", Origin: path + "[2]", Kind: model.KindRouter, Name: "worse", Reason: "static_config"},
+	}
+	for i, w := range want {
+		got := rejected[i].Record()
+		if w.Message == "" {
+			w.Message = got.Message
+			if !strings.Contains(got.Message, "sso must be a profile name") {
+				t.Errorf("record %d message = %q", i, got.Message)
+			}
+		}
+		if got != w {
+			t.Errorf("record %d = %+v, want %+v", i, got, w)
+		}
+	}
+}

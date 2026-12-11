@@ -143,3 +143,13 @@ func withVersion(snap cachev3.ResourceSnapshot, version string) (*cachev3.Snapsh
 	}
 	return out, nil
 }
+
+// ResourceCounts returns the number of resources per type URL in snap, for
+// every type URL a snapshot can carry (0 for types it has none of).
+func ResourceCounts(snap cachev3.ResourceSnapshot) map[string]int {
+	out := map[string]int{}
+	for _, typeURL := range snapshotTypeURLs() {
+		out[typeURL] = len(snap.GetResources(typeURL))
+	}
+	return out
+}

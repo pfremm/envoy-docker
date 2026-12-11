@@ -9,6 +9,7 @@ import (
 
 	"github.com/bryanpfremm/envoy-control-plane/internal/accesslog"
 	"github.com/bryanpfremm/envoy-control-plane/internal/frontdoor"
+	"github.com/bryanpfremm/envoy-control-plane/internal/tracing"
 )
 
 func withEnv(t *testing.T, values map[string]string, fn func()) {
@@ -80,6 +81,40 @@ func TestLoadDockerEventDebounce(t *testing.T) {
 					t.Fatalf("DockerEventDebounce=%v, want %v", cfg.DockerEventDebounce, tt.want)
 				}
 			})
+		})
+	}
+}
+
+func TestLoadResyncInterval(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string
+		want    time.Duration
+		wantErr string
+	}{
+		{name: "default", value: "", want: 30 * time.Second},
+		{name: "custom", value: "1s", want: time.Second},
+		{name: "zero duration", value: "0s", wantErr: `RESYNC_INTERVAL: must be positive, got "0s"`},
+		{name: "zero", value: "0", wantErr: `RESYNC_INTERVAL: must be positive, got "0"`},
+		{name: "negative", value: "-5s", wantErr: `RESYNC_INTERVAL: must be positive, got "-5s"`},
+		{name: "invalid", value: "soon", wantErr: "RESYNC_INTERVAL"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := map[string]string{"BASE_DOMAIN": "example.com", "RESYNC_INTERVAL": tt.value}
+			cfg, err := LoadFrom(func(k string) string { return env[k] })
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err=%v, want containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.ResyncInterval != tt.want {
+				t.Fatalf("ResyncInterval=%v, want %v", cfg.ResyncInterval, tt.want)
+			}
 		})
 	}
 }
@@ -255,6 +290,42 @@ func TestLoadAccessLogErrors(t *testing.T) {
 	}
 }
 
+func TestLoadTracing(t *testing.T) {
+	load := func(set map[string]string) (Config, error) {
+		env := map[string]string{"BASE_DOMAIN": "example.com", "TRACING_OTLP_ENDPOINT": "", "TRACING_OTLP_CLUSTER": "", "TRACING_SERVICE_NAME": "", "TRACING_SAMPLING": ""}
+		for k, v := range set {
+			env[k] = v
+		}
+		return LoadFrom(func(k string) string { return env[k] })
+	}
+	cfg, err := load(nil)
+	if err != nil || cfg.Tracing != tracing.Defaults() || cfg.Tracing.Enabled() {
+		t.Fatalf("default tracing = %+v, err=%v", cfg.Tracing, err)
+	}
+	cfg, err = load(map[string]string{"TRACING_OTLP_ENDPOINT": "otel-collector:4317", "TRACING_SERVICE_NAME": "edge", "TRACING_SAMPLING": "25"})
+	if want := (tracing.Settings{Endpoint: "otel-collector:4317", ServiceName: "edge", Sampling: 25}); err != nil || cfg.Tracing != want {
+		t.Fatalf("tracing = %+v, err=%v, want %+v", cfg.Tracing, err, want)
+	}
+	cfg, err = load(map[string]string{"TRACING_OTLP_CLUSTER": "otel_tls"})
+	if want := (tracing.Settings{Cluster: "otel_tls", ServiceName: "envoy", Sampling: 100}); err != nil || cfg.Tracing != want {
+		t.Fatalf("tracing = %+v, err=%v, want %+v", cfg.Tracing, err, want)
+	}
+	for _, tc := range []struct {
+		env     map[string]string
+		wantErr string
+	}{
+		{map[string]string{"TRACING_OTLP_ENDPOINT": "otel:4317", "TRACING_OTLP_CLUSTER": "otel"}, "both set"},
+		{map[string]string{"TRACING_OTLP_ENDPOINT": "otel"}, "TRACING_OTLP_ENDPOINT: "},
+		{map[string]string{"TRACING_OTLP_CLUSTER": "a b"}, "TRACING_OTLP_CLUSTER: "},
+		{map[string]string{"TRACING_SAMPLING": "150"}, "TRACING_SAMPLING: "},
+		{map[string]string{"TRACING_SAMPLING": "x"}, `TRACING_SAMPLING: "x"`},
+	} {
+		if _, err := load(tc.env); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("%v: err=%v, want containing %q", tc.env, err, tc.wantErr)
+		}
+	}
+}
+
 func TestLoadXDSTLS(t *testing.T) {
 	const cert, key, ca = "/tls/server.crt", "/tls/server.key", "/tls/ca.crt"
 	tests := []struct {
@@ -299,6 +370,44 @@ func TestLoadXDSTLS(t *testing.T) {
 				}
 				if tt.wantMTLS && (cfg.XDSTLSCertFile != cert || cfg.XDSTLSKeyFile != key || cfg.XDSTLSClientCAFile != ca) {
 					t.Fatalf("files=%q %q %q", cfg.XDSTLSCertFile, cfg.XDSTLSKeyFile, cfg.XDSTLSClientCAFile)
+				}
+			})
+		})
+	}
+}
+
+func TestLoadMetrics(t *testing.T) {
+	tests := []struct {
+		name        string
+		enabled     string
+		port        string
+		wantEnabled bool
+		wantPort    uint32
+		wantErr     string
+	}{
+		{name: "defaults", wantEnabled: false, wantPort: 9903},
+		{name: "enabled", enabled: "true", wantEnabled: true, wantPort: 9903},
+		{name: "enabled custom port", enabled: "1", port: "9100", wantEnabled: true, wantPort: 9100},
+		{name: "explicitly disabled", enabled: "false", port: "9100", wantEnabled: false, wantPort: 9100},
+		{name: "invalid bool", enabled: "yes please", wantErr: "METRICS_ENABLED"},
+		{name: "invalid port", enabled: "true", port: "http", wantErr: "METRICS_PORT"},
+		{name: "port out of range", port: "70000", wantErr: "METRICS_PORT"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			withEnv(t, map[string]string{"BASE_DOMAIN": "example.com", "METRICS_ENABLED": tt.enabled, "METRICS_PORT": tt.port}, func() {
+				cfg, err := Load()
+				if tt.wantErr != "" {
+					if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+						t.Fatalf("err=%v, want containing %q", err, tt.wantErr)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if cfg.MetricsEnabled != tt.wantEnabled || cfg.MetricsPort != tt.wantPort {
+					t.Fatalf("MetricsEnabled=%v MetricsPort=%d, want %v %d", cfg.MetricsEnabled, cfg.MetricsPort, tt.wantEnabled, tt.wantPort)
 				}
 			})
 		})

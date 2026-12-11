@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	"github.com/bryanpfremm/envoy-control-plane/internal/metrics"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 )
 
@@ -46,6 +47,10 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 	if err != nil {
 		return nil, err
 	}
+	tr, err := cfg.tracing()
+	if err != nil {
+		return nil, err
+	}
 	for name, middleware := range httpCfg.Middlewares {
 		if middleware.Name != name {
 			return nil, fmt.Errorf("HTTP middleware map key %q does not match middleware name %q", name, middleware.Name)
@@ -59,6 +64,8 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 	// labels are untrusted input, and one bad router must not wedge the
 	// snapshot for every other container.
 	invalid := map[string]error{}
+	invalidReason := map[string]metrics.Reason{}
+	report := newRouterReport()
 	for key, route := range httpCfg.Routes {
 		if len(route.MiddlewareNames) == 0 {
 			continue
@@ -68,6 +75,7 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 			middleware, ok := httpCfg.Middlewares[name]
 			if !ok {
 				invalid[key] = fmt.Errorf("router %q references unknown middleware %q", route.RouterName, name)
+				invalidReason[key] = metrics.ReasonInvalidReference
 				break
 			}
 			resolved = append(resolved, middleware)
@@ -92,7 +100,11 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 		}
 		if err := validateRouteForConfig(route, httpCfg); err != nil {
 			invalid[key] = err
+			invalidReason[key] = validationReason(err)
 		}
+	}
+	for key, err := range invalid {
+		report.reject(routeRejection(httpCfg.Routes[key], invalidReason[key], err))
 	}
 	httpCfg.Routes = rejectRoutes(httpCfg.Routes, invalid, cfg.Logger)
 
@@ -105,9 +117,14 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 	// operator configuration, so a label can only SELECT among them, never
 	// conjure a new bound socket — and an invalid selection must not wedge
 	// the whole snapshot.
-	httpCfg.Routes = dedupeRouteNames(httpCfg.Routes, cfg.Logger)
-	httpCfg.Routes = filterSSORoutes(httpCfg.Routes, cfg, cfg.Logger)
-	httpCfg.Routes = rejectConflictingRoutes(httpCfg.Routes, true, cfg.Logger)
+	kept, why := reserveCollectorCluster(httpCfg.Routes, tr, cfg.Logger)
+	httpCfg.Routes = report.dropped(httpCfg.Routes, kept, why, metrics.ReasonConflict)
+	kept, why = dedupeRouteNames(httpCfg.Routes, cfg.Logger)
+	httpCfg.Routes = report.dropped(httpCfg.Routes, kept, why, metrics.ReasonConflict)
+	kept, why = filterSSORoutes(httpCfg.Routes, cfg, cfg.Logger)
+	httpCfg.Routes = report.dropped(httpCfg.Routes, kept, why, metrics.ReasonSSO)
+	kept, why = rejectConflictingRoutes(httpCfg.Routes, true, cfg.Logger)
+	httpCfg.Routes = report.dropped(httpCfg.Routes, kept, why, metrics.ReasonConflict)
 	byEntrypoint, entrypointNames := groupRoutesByEntrypoint(httpCfg.Routes, cfg, cfg.Logger)
 	// One RDS route configuration per entrypoint. The default entrypoint keeps
 	// the legacy resource name (https_routes); extra entrypoints get a
@@ -133,6 +150,7 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 			published[subdomain] = route
 		}
 	}
+	report.unpublished(httpCfg.Routes, byEntrypoint, published)
 	plan, err := planSecurity(published)
 	if err != nil {
 		return nil, fmt.Errorf("planning security middleware: %w", err)
@@ -298,8 +316,9 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 		clusterNames[c.Name] = "SSO profile IdP cluster"
 		clusterResources = append(clusterResources, c)
 	}
+	inheritRouteSampling(routeConfigs, tr)
 
-	tcpListeners, tcpClusters, tcpEndpoints, err := buildTCPResources(tcpCfg, cfg, cfg.Logger)
+	tcpListeners, tcpClusters, tcpEndpoints, err := buildTCPResources(tcpCfg, cfg, cfg.Logger, report)
 	if err != nil {
 		return nil, fmt.Errorf("building tcp resources: %w", err)
 	}
@@ -312,6 +331,13 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 	}
 	clusterResources = append(clusterResources, tcpClusters...)
 	endpointResources = append(endpointResources, tcpEndpoints...)
+	// The tracing collector cluster, when generated, always comes last.
+	if c := collectorCluster(tr); c != nil {
+		if prior, exists := clusterNames[c.Name]; exists {
+			return nil, fmt.Errorf("xDS cluster name %q collides between %s and the tracing collector", c.Name, prior)
+		}
+		clusterResources = append(clusterResources, c)
+	}
 
 	// The default entrypoint's listeners are the legacy http_listener (plain
 	// HTTP -> HTTPS redirect) and https_listener (TLS, RDS). Each extra
@@ -319,7 +345,7 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 	// its own RDS route config.
 	listeners := []cachetypes.Resource{
 		buildHTTPListener(cfg.HTTPPort, cfg.HTTPSPort, fd, al),
-		buildHTTPSListener(httpsListenerName, cfg.HTTPSPort, httpsRouteConfigName, cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd, al),
+		buildHTTPSListener(httpsListenerName, cfg.HTTPSPort, httpsRouteConfigName, cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd, al, tr),
 	}
 	for _, ep := range entrypointNames {
 		if ep == defaultEntrypointName {
@@ -331,7 +357,7 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 		}
 		listeners = append(listeners, buildHTTPSListener(
 			httpsListenerName+"__"+ep, port, httpsRouteConfigName+"__"+ep,
-			cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd, al))
+			cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd, al, tr))
 	}
 	listeners = append(listeners, tcpListeners...)
 
@@ -350,6 +376,7 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 	if err != nil {
 		return nil, fmt.Errorf("building snapshot: %w", err)
 	}
+	report.flush(cfg.Routers)
 	return snap, nil
 }
 
@@ -375,13 +402,13 @@ func validateRouteForConfig(route model.Route, httpCfg model.HTTPConfiguration) 
 	}
 	if route.ServiceName != "" {
 		if _, err := httpCfg.ResolveService(route.ServiceName); err != nil {
-			return fmt.Errorf("router %q: %w", route.RouterName, err)
+			return referenceError{fmt.Errorf("router %q: %w", route.RouterName, err)}
 		}
 	}
 	for _, m := range route.Middlewares {
 		if m.Errors != nil {
 			if _, ok := httpCfg.Services[m.Errors.Service]; !ok {
-				return fmt.Errorf("router %q: errors middleware %q references service %q, which is not a named HTTP service (envoy.http.services.%s.*)", route.RouterName, m.Name, m.Errors.Service, m.Errors.Service)
+				return referenceError{fmt.Errorf("router %q: errors middleware %q references service %q, which is not a named HTTP service (envoy.http.services.%s.*)", route.RouterName, m.Name, m.Errors.Service, m.Errors.Service)}
 			}
 		}
 		if m.GRPCWeb != nil {

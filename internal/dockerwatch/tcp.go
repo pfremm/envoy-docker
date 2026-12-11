@@ -14,6 +14,7 @@ import (
 
 	"github.com/docker/docker/api/types/container"
 
+	"github.com/bryanpfremm/envoy-control-plane/internal/metrics"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 	"github.com/bryanpfremm/envoy-control-plane/internal/rule"
 )
@@ -242,6 +243,12 @@ func parseTCPServices(labels map[string]string) (map[string]tcpServiceDraft, map
 // actionable warning without affecting its siblings, and results are
 // deterministic regardless of container/label map iteration order.
 func discoverTCP(containers []container.Summary, defaultNetwork string, logger *slog.Logger) model.TCPConfiguration {
+	return discoverTCPCounted(containers, defaultNetwork, logger, nil)
+}
+
+// discoverTCPCounted is discoverTCP, also logging every dropped TCP router
+// and service into rejected (see discoverCounted).
+func discoverTCPCounted(containers []container.Summary, defaultNetwork string, logger *slog.Logger, rejected *rejectLog) model.TCPConfiguration {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -254,6 +261,9 @@ func discoverTCP(containers []container.Summary, defaultNetwork string, logger *
 	parsed := make([]parsedTCPContainer, 0, len(containers))
 	services := map[string]model.TCPService{}
 	invalidServices := map[string]error{}
+	// serviceOrigin records the container that invalidated each entry of
+	// invalidServices, for its rejection record.
+	serviceOrigin := map[string]string{}
 
 	for _, c := range containers {
 		if c.Labels[enableLabel] != "true" {
@@ -263,18 +273,22 @@ func discoverTCP(containers []container.Summary, defaultNetwork string, logger *
 		routers, badRouters, err := parseTCPRouters(c.Labels)
 		if err != nil {
 			logger.Warn("skipping container with invalid envoy tcp labels", "container", name, "error", err)
+			rejected.router(c, model.KindContainer, name, metrics.ReasonInvalidLabel, err)
 			continue
 		}
 		for rn, e := range badRouters {
 			logger.Warn("skipping tcp router: invalid envoy labels", "container", name, "router", rn, "error", e)
+			rejected.router(c, model.KindTCPRouter, rn, metrics.ReasonInvalidLabel, e)
 		}
 		drafts, badServices, err := parseTCPServices(c.Labels)
 		if err != nil {
 			logger.Warn("skipping container with invalid tcp service labels", "container", name, "error", err)
+			rejected.routers(c, model.KindTCPRouter, routerNames(routers), metrics.ReasonInvalidLabel, err)
 			continue
 		}
 		for sn, e := range badServices {
 			invalidServices[sn] = e
+			serviceOrigin[sn] = containerOrigin(c)
 			logger.Warn("skipping tcp service: invalid envoy labels", "container", name, "service", sn, "error", e)
 		}
 		parsed = append(parsed, parsedTCPContainer{c, routers})
@@ -302,6 +316,7 @@ func discoverTCP(containers []container.Summary, defaultNetwork string, logger *
 				}
 				if len(explicitNetworks) > 1 {
 					invalidServices[sn] = fmt.Errorf("tcp service %q is referenced with conflicting networks", sn)
+					serviceOrigin[sn] = containerOrigin(c)
 				} else {
 					for selected := range explicitNetworks {
 						network = selected
@@ -312,6 +327,7 @@ func discoverTCP(containers []container.Summary, defaultNetwork string, logger *
 					logger.Debug("omitting tcp service endpoints: container is not healthy", "container", name, "service", sn, "health", health, "status", c.Status)
 				} else if addr, e := containerIP(c, network); e != nil {
 					invalidServices[sn] = fmt.Errorf("tcp service %q cannot resolve endpoint on network %q: %w", sn, network, e)
+					serviceOrigin[sn] = containerOrigin(c)
 				} else {
 					pidx := make([]int, 0, len(d.ports))
 					for i := range d.ports {
@@ -331,6 +347,7 @@ func discoverTCP(containers []container.Summary, defaultNetwork string, logger *
 				newShape.Origin = ""
 				if !reflect.DeepEqual(oldShape, newShape) {
 					invalidServices[sn] = fmt.Errorf("tcp service %q has conflicting definitions from %s and %s", sn, old.Origin, name)
+					serviceOrigin[sn] = containerOrigin(c)
 				} else {
 					old.Endpoints = append(old.Endpoints, s.Endpoints...)
 					old.Origin += "," + name
@@ -344,6 +361,7 @@ func discoverTCP(containers []container.Summary, defaultNetwork string, logger *
 	for sn, e := range invalidServices {
 		delete(services, sn)
 		logger.Warn("discarding invalid tcp service", "service", sn, "error", e)
+		rejected.recordAt(serviceOrigin[sn], model.KindTCPService, sn, serviceReason(e), e)
 	}
 
 	cfg := model.TCPConfiguration{Routers: map[string]model.TCPRouter{}, Services: services}
@@ -351,12 +369,14 @@ func discoverTCP(containers []container.Summary, defaultNetwork string, logger *
 		if err := s.Validate(); err != nil {
 			invalidServices[sn] = err
 			delete(cfg.Services, sn)
+			rejected.recordAt(s.Origin, model.KindTCPService, sn, metrics.ReasonInvalidLabel, err)
 		}
 	}
-	for sn := range cfg.Services {
+	for sn, s := range cfg.Services {
 		if _, err := cfg.ResolveTCPService(sn); err != nil {
 			invalidServices[sn] = err
 			delete(cfg.Services, sn)
+			rejected.recordAt(s.Origin, model.KindTCPService, sn, metrics.ReasonInvalidReference, err)
 		}
 	}
 
@@ -371,11 +391,13 @@ func discoverTCP(containers []container.Summary, defaultNetwork string, logger *
 			r := pc.routers[rn]
 			if _, ok := cfg.Services[r.service]; !ok {
 				logger.Warn("skipping tcp router: referenced service is unknown or invalid", "container", name, "router", rn, "service", r.service, "error", invalidServices[r.service])
+				rejected.router(pc.c, model.KindTCPRouter, rn, metrics.ReasonInvalidReference, referenceErr("tcp service", r.service, invalidServices[r.service]))
 				continue
 			}
 			parsedRule, perr := rule.Parse(r.ruleExpr)
 			if perr != nil {
 				logger.Warn("skipping tcp router: invalid rule expression", "container", name, "router", rn, "rule", r.ruleExpr, "error", perr)
+				rejected.router(pc.c, model.KindTCPRouter, rn, metrics.ReasonInvalidRule, perr)
 				continue
 			}
 			router := model.TCPRouter{
@@ -391,10 +413,12 @@ func discoverTCP(containers []container.Summary, defaultNetwork string, logger *
 			}
 			if err := router.Validate(); err != nil {
 				logger.Warn("skipping tcp router: invalid router", "container", name, "router", rn, "error", err)
+				rejected.router(pc.c, model.KindTCPRouter, rn, metrics.ReasonInvalidLabel, err)
 				continue
 			}
 			if old, exists := cfg.Routers[rn]; exists {
 				logger.Warn("skipping tcp router: duplicate router name across containers", "container", name, "router", rn, "existing_origin", old.Origin)
+				rejected.router(pc.c, model.KindTCPRouter, rn, metrics.ReasonConflict, fmt.Errorf("duplicate tcp router name: %q is already defined by %s", rn, old.Origin))
 				continue
 			}
 			cfg.Routers[rn] = router

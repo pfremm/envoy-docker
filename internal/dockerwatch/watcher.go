@@ -23,17 +23,41 @@ const (
 	routerPrefix = "envoy.http.routers."
 )
 
+// dockerClient is the subset of the docker API client the watcher uses
+// (*client.Client implements it; tests substitute a fake).
+type dockerClient interface {
+	ContainerList(ctx context.Context, options container.ListOptions) ([]container.Summary, error)
+	Events(ctx context.Context, options events.ListOptions) (<-chan events.Message, <-chan error)
+	Close() error
+}
+
+// Observer is told about docker activity, for metrics: every docker event
+// received (by its raw action) and every successful full container scan.
+// *metrics.Metrics implements it.
+type Observer interface {
+	DockerEvent(action string)
+	DockerScanSucceeded(at time.Time)
+}
+
 type Watcher struct {
-	cli            *client.Client
+	cli            dockerClient
 	defaultNetwork string
 	resyncInterval time.Duration
 	eventDebounce  time.Duration
 	logger         *slog.Logger
+	observer       Observer
 }
 
 // New creates a Watcher. eventDebounce is the trailing debounce window for
 // container events (0 rescans on every relevant event immediately).
+// resyncInterval must be positive and eventDebounce must not be negative.
 func New(dockerHost, defaultNetwork string, resyncInterval, eventDebounce time.Duration, logger *slog.Logger) (*Watcher, error) {
+	if resyncInterval <= 0 {
+		return nil, fmt.Errorf("resync interval must be positive, got %s", resyncInterval)
+	}
+	if eventDebounce < 0 {
+		return nil, fmt.Errorf("event debounce must not be negative, got %s", eventDebounce)
+	}
 	opts := []client.Opt{client.FromEnv, client.WithAPIVersionNegotiation()}
 	if dockerHost != "" {
 		opts = append(opts, client.WithHost(dockerHost))
@@ -49,6 +73,11 @@ func New(dockerHost, defaultNetwork string, resyncInterval, eventDebounce time.D
 		eventDebounce:  eventDebounce,
 		logger:         logger,
 	}, nil
+}
+
+// SetObserver installs an Observer (nil removes it). Call it before Run.
+func (w *Watcher) SetObserver(o Observer) {
+	w.observer = o
 }
 
 func (w *Watcher) Close() error {
@@ -69,6 +98,9 @@ func (w *Watcher) Run(ctx context.Context, updates chan<- model.Configuration) e
 			w.logger.Error("docker resync failed", "error", err)
 			return true
 		}
+		if w.observer != nil {
+			w.observer.DockerScanSucceeded(time.Now())
+		}
 		select {
 		case updates <- routes:
 			return true
@@ -86,7 +118,7 @@ func (w *Watcher) Run(ctx context.Context, updates chan<- model.Configuration) e
 
 	evCh, errCh := w.cli.Events(ctx, events.ListOptions{Filters: eventFilters()})
 
-	loop := eventLoop{debounce: w.eventDebounce, clock: realClock{}, logger: w.logger}
+	loop := eventLoop{debounce: w.eventDebounce, clock: realClock{}, logger: w.logger, observer: w.observer}
 	return loop.run(ctx, evCh, errCh, ticker.C, resync)
 }
 

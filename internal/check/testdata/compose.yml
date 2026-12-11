@@ -1,0 +1,38 @@
+name: demo
+services:
+  whoami:
+    image: traefik/whoami
+    networks: [proxy]
+    labels:
+      envoy.enable: "true"
+      envoy.http.routers.whoami.subdomain: ${WHOAMI_SUBDOMAIN:-whoami}
+      envoy.http.routers.whoami.port: "80"
+  api:
+    image: example/api
+    container_name: api
+    networks:
+      proxy: {}
+    labels:
+      - envoy.enable=true
+      - envoy.http.routers.api.subdomain=app
+      - envoy.http.routers.api.rule=Host(app.example.com) && PathPrefix(/api)
+      - envoy.http.routers.api.service=api
+      - envoy.http.routers.api.middlewares=api-ratelimit
+      - envoy.http.services.api.loadbalancer.port=8080
+      - envoy.http.middlewares.api-ratelimit.ratelimit.average=50
+      - envoy.http.middlewares.api-ratelimit.ratelimit.burst=100
+      - envoy.http.middlewares.api-ratelimit.ratelimit.period=1s
+  postgres:
+    image: postgres:17
+    labels:
+      envoy.enable: "true"
+      envoy.tcp.routers.pg.rule: HostSNI(*)
+      envoy.tcp.routers.pg.entrypoints: db
+      envoy.tcp.routers.pg.service: pg
+      envoy.tcp.services.pg.loadbalancer.servers.0.port: "5432"
+  internal:
+    image: example/internal
+    labels:
+      envoy.enable: "false"
+      envoy.http.routers.internal.subdomain: internal
+      envoy.http.routers.internal.port: "80"
