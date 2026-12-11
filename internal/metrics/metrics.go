@@ -69,6 +69,10 @@ const (
 	ReasonConflict Reason = "conflict"
 	// ReasonSSO: a router whose sso profile cannot be applied.
 	ReasonSSO Reason = "sso"
+	// ReasonPlugin: a router whose plugin middleware cannot be applied (the
+	// plugin is not declared in the catalog, is invalid there, or the
+	// catalog is not configured or failed to load).
+	ReasonPlugin Reason = "plugin"
 	// ReasonUnknownEntrypoint: a router served on no configured entrypoint.
 	ReasonUnknownEntrypoint Reason = "unknown_entrypoint"
 	// ReasonStaticConfig: a static-config router rejected by
@@ -81,7 +85,7 @@ const (
 
 var knownReasons = map[Reason]bool{
 	ReasonInvalidLabel: true, ReasonInvalidReference: true, ReasonInvalidRule: true, ReasonConflict: true,
-	ReasonSSO: true, ReasonUnknownEntrypoint: true, ReasonStaticConfig: true, ReasonOther: true,
+	ReasonSSO: true, ReasonPlugin: true, ReasonUnknownEntrypoint: true, ReasonStaticConfig: true, ReasonOther: true,
 }
 
 // Rejection is one routers_rejected series.

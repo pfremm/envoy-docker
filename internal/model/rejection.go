@@ -19,6 +19,9 @@ const (
 	// KindFile is a whole config file that failed to reload; the last
 	// good version of it stays in use.
 	KindFile = "file"
+	// KindPlugin is a plugin catalog entry (PLUGINS_CONFIG_PATH) that
+	// failed validation.
+	KindPlugin = "plugin"
 )
 
 // Rejection records one router, middleware or service that discovery, the

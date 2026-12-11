@@ -107,12 +107,12 @@ func TestState_JSON(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
 		t.Fatalf("decode: %v\n%s", err, body)
 	}
-	assertKeys(t, "top level", doc, "version", "updated_at", "settings", "routes", "rejections", "xds_status")
+	assertKeys(t, "top level", doc, "version", "updated_at", "settings", "routes", "plugins", "rejections", "xds_status")
 	if doc["version"] != "v1" || doc["updated_at"] != "2026-12-11T10:00:00Z" {
 		t.Errorf("version/updated_at = %v/%v", doc["version"], doc["updated_at"])
 	}
 	assertKeys(t, "settings", doc["settings"].(map[string]any), "base_domain", "http_port", "https_port", "xds_port",
-		"docker_network", "cert_secret_name", "acme_sds_cluster_name", "static_config_path", "tracing")
+		"docker_network", "cert_secret_name", "acme_sds_cluster_name", "static_config_path", "plugins_config_path", "tracing")
 	assertKeys(t, "tracing", doc["settings"].(map[string]any)["tracing"].(map[string]any), "enabled", "otlp_endpoint", "otlp_cluster", "service_name", "sampling")
 	routes := doc["routes"].([]any)
 	assertKeys(t, "route", routes[0].(map[string]any), "subdomain", "host", "source", "endpoints", "origin")

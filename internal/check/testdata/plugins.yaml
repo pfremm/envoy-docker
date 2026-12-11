@@ -1,0 +1,7 @@
+plugins:
+  - name: wasm-header
+    kind: wasm
+    source: {path: /etc/envoy/plugins/wasm_header.wasm}
+    config: {header: x-plugin-test, value: default}
+  - name: later
+    kind: ext_proc

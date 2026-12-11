@@ -35,6 +35,7 @@ import (
 	"github.com/bryanpfremm/envoy-control-plane/internal/frontdoor"
 	"github.com/bryanpfremm/envoy-control-plane/internal/metrics"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
+	"github.com/bryanpfremm/envoy-control-plane/internal/plugins"
 	"github.com/bryanpfremm/envoy-control-plane/internal/sso"
 	"github.com/bryanpfremm/envoy-control-plane/internal/tracing"
 )
@@ -96,6 +97,10 @@ type Config struct {
 	// SSO is the operator's SSO profile config (SSO_CONFIG_PATH). Nil means
 	// SSO is not configured: routers with an .sso label are rejected.
 	SSO *sso.Config
+
+	// Plugins is the operator's plugin catalog (PLUGINS_CONFIG_PATH). Nil
+	// means no catalog: routers using a plugin middleware are rejected.
+	Plugins *plugins.Config
 
 	// FrontDoor is the operator's listener-level hardening (path
 	// normalization, request header limits, downstream TLS policy, global
@@ -210,6 +215,8 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 	routes = report.dropped(routes, kept, why, metrics.ReasonConflict)
 	kept, why = filterSSORoutes(routes, cfg, logger)
 	routes = report.dropped(routes, kept, why, metrics.ReasonSSO)
+	kept, why = filterPluginRoutes(routes, cfg, logger)
+	routes = report.dropped(routes, kept, why, metrics.ReasonPlugin)
 	kept, why = rejectConflictingRoutes(routes, false, logger)
 	routes = report.dropped(routes, kept, why, metrics.ReasonConflict)
 	byEntrypoint, entrypointNames := groupRoutesByEntrypoint(routes, cfg, logger)
@@ -341,6 +348,14 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 		clusterOwners[c.Name] = "SSO profile IdP cluster"
 		clusters = append(clusters, c)
 	}
+	plugs := configuredPlugins(cfg.Plugins)
+	for _, c := range pluginClusters(plugs) {
+		if owner, exists := clusterOwners[c.Name]; exists {
+			return nil, fmt.Errorf("xDS cluster name %q collides between %s and a plugin source cluster", c.Name, owner)
+		}
+		clusterOwners[c.Name] = "plugin source cluster"
+		clusters = append(clusters, c)
+	}
 	inheritRouteSampling(routeConfigs, tr)
 	// The default entrypoint's listeners are the legacy http_listener (plain
 	// HTTP -> HTTPS redirect) and https_listener (TLS, RDS). Each extra
@@ -348,7 +363,7 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 	// its own RDS route config.
 	listeners := []cachetypes.Resource{
 		buildHTTPListener(cfg.HTTPPort, cfg.HTTPSPort, fd, al),
-		buildHTTPSListener(httpsListenerName, cfg.HTTPSPort, httpsRouteConfigName, cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd, al, tr),
+		buildHTTPSListener(httpsListenerName, cfg.HTTPSPort, httpsRouteConfigName, cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, plugs, fd, al, tr),
 	}
 	for _, ep := range entrypointNames {
 		if ep == defaultEntrypointName {
@@ -360,7 +375,7 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 		}
 		listeners = append(listeners, buildHTTPSListener(
 			httpsListenerName+"__"+ep, port, httpsRouteConfigName+"__"+ep,
-			cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd, al, tr))
+			cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, plugs, fd, al, tr))
 	}
 
 	tcpListeners, tcpClusters, tcpEndpoints, err := buildTCPResources(tcpCfg, cfg, logger, report)
@@ -1224,8 +1239,8 @@ func buildHTTPListener(port, httpsPort uint32, fd frontdoor.Settings, al accessl
 // .accesslog label never changes the listener; tr is the operator's tracing
 // (hcmTracing), which a router's .tracing labels override per route in RDS
 // only.
-func buildHTTPSListener(listenerName string, port uint32, routeConfigName, certSecretName, acmeSDSClusterName string, plan *securityPlan, ssoProfiles []sso.Profile, fd frontdoor.Settings, al accesslog.Settings, tr tracing.Settings) *listenerv3.Listener {
-	filters := buildHTTPSFilters(plan, ssoProfiles, listenerHSTS(fd, ssoProfiles))
+func buildHTTPSListener(listenerName string, port uint32, routeConfigName, certSecretName, acmeSDSClusterName string, plan *securityPlan, ssoProfiles []sso.Profile, plugs []plugins.Plugin, fd frontdoor.Settings, al accesslog.Settings, tr tracing.Settings) *listenerv3.Listener {
+	filters := buildHTTPSFilters(plan, ssoProfiles, plugs, listenerHSTS(fd, ssoProfiles))
 
 	hcm := &hcmv3.HttpConnectionManager{
 		StatPrefix: "https",
@@ -1303,12 +1318,17 @@ func buildHTTPSListener(listenerName string, port uint32, routeConfigName, certS
 // buildHTTPSFilters returns the fixed HTTPS filter chain. Every optional
 // filter is installed whether or not any route uses it, disabled unless noted;
 // routes enable what their middleware chain needs via typed_per_filter_config
-// (applyRouteMiddlewares, applyRouteSecurity, planSSO). hstsValue is the
-// listener's HSTS policy ("" for none, see listenerHSTS).
-func buildHTTPSFilters(plan *securityPlan, ssoProfiles []sso.Profile, hstsValue string) []*hcmv3.HttpFilter {
+// (applyRouteMiddlewares, applyRouteSecurity, planSSO). plugs are the
+// catalog's wasm plugins (configuredPlugins), each installed in its phase's
+// slot. hstsValue is the listener's HSTS policy ("" for none, see
+// listenerHSTS).
+func buildHTTPSFilters(plan *securityPlan, ssoProfiles []sso.Profile, plugs []plugins.Plugin, hstsValue string) []*hcmv3.HttpFilter {
 	// HSTS comes first so it sees every response on the encode path, the
 	// local replies of every later filter included (hstsHTTPFilters).
 	filters := hstsHTTPFilters(hstsValue)
+	// pre_auth plugins see every request before any auth filter acts on it
+	// (and, on the encode path, every auth filter's local reply).
+	filters = append(filters, pluginHTTPFilters(plugs, plugins.PhasePreAuth)...)
 	// SSO (oauth2 per browser profile, then jwt_authn and the client-id
 	// RBAC) runs next: an unauthenticated request is redirected to the IdP
 	// or rejected before any other filter acts on it. These are installed
@@ -1334,6 +1354,9 @@ func buildHTTPSFilters(plan *securityPlan, ssoProfiles []sso.Profile, hstsValue 
 	// CORS/router dispatch so removeheader cannot be undone by an earlier Lua
 	// mutation or hide credentials from ForwardAuth in a composed chain.
 	filters = append(filters, basicAuthRemoveHTTPFilter())
+	// post_auth plugins only see requests every auth filter let through,
+	// with the request mutations applied.
+	filters = append(filters, pluginHTTPFilters(plugs, plugins.PhasePostAuth)...)
 	// gRPC-Web must run before CORS: it rewrites the gRPC-Web request into
 	// standard gRPC framing on the way in and translates the trailers-only
 	// gRPC response back on the way out, and CORS preflight handling for a
@@ -1369,6 +1392,9 @@ func buildHTTPSFilters(plan *securityPlan, ssoProfiles []sso.Profile, hstsValue 
 	// above the limit is rejected once the limit is exceeded, not before the
 	// body is read.
 	filters = append(filters, bufferHTTPFilter(), bufferLimitHTTPFilter())
+	// pre_router plugins run last before the router: they see the request
+	// exactly as it is forwarded, and the upstream response first.
+	filters = append(filters, pluginHTTPFilters(plugs, plugins.PhasePreRouter)...)
 	return append(filters, routerHTTPFilter())
 }
 

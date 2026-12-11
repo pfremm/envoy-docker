@@ -1,0 +1,25 @@
+name: demo
+services:
+  app:
+    image: traefik/whoami
+    labels:
+      envoy.enable: "true"
+      envoy.http.routers.app.subdomain: app
+      envoy.http.routers.app.port: "80"
+      envoy.http.routers.app.middlewares: hdr
+      envoy.http.middlewares.hdr.plugin.name: wasm-header
+      envoy.http.middlewares.hdr.plugin.config: '{"value":"app"}'
+  other:
+    image: traefik/whoami
+    labels:
+      envoy.enable: "true"
+      envoy.http.routers.other.subdomain: other
+      envoy.http.routers.other.port: "80"
+      envoy.http.routers.other.middlewares: undeclared
+      envoy.http.middlewares.undeclared.plugin.name: not-in-catalog
+  plain:
+    image: traefik/whoami
+    labels:
+      envoy.enable: "true"
+      envoy.http.routers.plain.subdomain: plain
+      envoy.http.routers.plain.port: "80"
