@@ -66,6 +66,16 @@ services:
       # ACCESS_LOG_MODE: opt-in
       # ACCESS_LOG_PATH: stdout
       # ACCESS_LOG_FORMAT: text
+      # OpenTelemetry tracing of every HTTPS listener (docs/LABELS.md
+      # "Tracing"), off unless one collector variable is set (not both):
+      # TRACING_OTLP_ENDPOINT is an OTLP/gRPC host:port the control plane
+      # generates a plaintext cluster for; TRACING_OTLP_CLUSTER names a
+      # cluster of the Envoy bootstrap instead (e.g. TLS). Routers'
+      # .tracing labels only take effect when tracing is on.
+      # TRACING_OTLP_ENDPOINT: otel-collector:4317
+      # TRACING_OTLP_CLUSTER: otel_collector_tls
+      # TRACING_SERVICE_NAME: envoy
+      # TRACING_SAMPLING: "100"
       # Optional read-only HTML page showing discovered/configured routes.
       INFO_ENDPOINT_ENABLED: "true"
       INFO_PORT: "9902"
@@ -213,9 +223,10 @@ services:
       envoy.http.middlewares.secure-headers.headers.response.X-Content-Type-Options: nosniff
       envoy.http.middlewares.secure-headers.headers.removeresponse: Server
 
-      # Observability hooks: trace this router's traffic with a named span,
-      # and access-log its requests (logged in the default ACCESS_LOG_MODE
-      # opt-in; see docs/LABELS.md "Access logging").
+      # Observability hooks: trace this router's traffic with a named span
+      # (needs TRACING_OTLP_* on the control plane; see docs/LABELS.md
+      # "Tracing"), and access-log its requests (logged in the default
+      # ACCESS_LOG_MODE opt-in; see docs/LABELS.md "Access logging").
       envoy.http.routers.web.tracing: "true"
       envoy.http.routers.web.tracing.operationname: myapp-ingress
       envoy.http.routers.web.accesslog: "true"

@@ -998,7 +998,10 @@ resources, so Envoy drains open connections on the affected listeners.
 The same connection managers' access log is configured the same way, from
 `ACCESS_LOG_MODE` (default `opt-in`), `ACCESS_LOG_PATH` (default `stdout`)
 and `ACCESS_LOG_FORMAT` (default `text`); see
-[Access logging](#access-logging). The control plane's own Prometheus endpoint
+[Access logging](#access-logging). Their HTTPS connection managers' tracing
+comes from `TRACING_OTLP_ENDPOINT` / `TRACING_OTLP_CLUSTER` (default unset:
+off), `TRACING_SERVICE_NAME` (default `envoy`) and `TRACING_SAMPLING`
+(default `100`); see [Tracing](#tracing). The control plane's own Prometheus endpoint
 (`METRICS_ENABLED`, `METRICS_PORT`) is described in
 [Control-plane metrics](#metrics).
 
@@ -1717,13 +1720,120 @@ logging:
 
 | Label | Meaning |
 | --- | --- |
-| `envoy.http.routers.<name>.tracing` | `true` forces 100% trace sampling for this route's traffic; `false` disables tracing for it (0% sampling), overriding whatever the listener/HCM default would otherwise select. Omitted leaves the route at the listener default. |
-| `envoy.http.routers.<name>.tracing.operationname` | Sets the route's per-route span name (`Route.Tracing.Operation`), which takes precedence over the HCM's default operation name. Can be set with or without `.tracing`; setting it alone does not change the sampling decision. |
+| `envoy.http.routers.<name>.tracing` | `true`\|`false`. `true` forces tracing of this route's traffic (100% sampling) whatever `TRACING_SAMPLING` is; `false` disables it (0% sampling). Omitted follows `TRACING_SAMPLING`. Needs [tracing](#tracing) to be configured; otherwise a no-op. |
+| `envoy.http.routers.<name>.tracing.operationname` | Sets the route's span name (`Route.Tracing.Operation`), which takes precedence over the HCM's default operation name. Can be set with or without `.tracing`; set alone, the route keeps `TRACING_SAMPLING`. Needs [tracing](#tracing) to be configured; otherwise a no-op. |
 | `envoy.http.routers.<name>.accesslog` | `true`\|`false`. Turns access logging on (`true`) or off (`false`) for this router's requests; omitted follows the [access-log mode](#access-logging). Any other value rejects only that router. |
 
-`.tracing`/`.tracing.operationname` are per-route Envoy semantics
-(`Route.Tracing.overall_sampling` and `Route.Tracing.operation`) and directly
-change whether/how a request is traced.
+`.tracing`/`.tracing.operationname` become Envoy's per-route `Route.Tracing`
+(sampling and `operation`). They only change whether and how a request is
+traced once the operator has configured a tracing provider (see
+[Tracing](#tracing)); without one they are accepted and do nothing.
+
+### Tracing
+
+Envoy can trace every request served by an HTTPS listener with its
+OpenTelemetry tracer and export the spans over OTLP/gRPC to a collector.
+Like access logging, this is **operator configuration** from the control
+plane's environment, and an invalid value is a startup error (in `check`
+mode too). Tracing is **off by default**: it is on when exactly one of the
+first two variables is set; setting both is an error.
+
+| Variable | Default | Values |
+| --- | --- | --- |
+| `TRACING_OTLP_ENDPOINT` | unset | `host:port` of an OTLP/gRPC collector (plaintext), e.g. `otel-collector:4317`, `10.0.0.5:4317`, `[::1]:4317`. The control plane generates the collector cluster. The host is an IP address or a DNS name; the port is `1`-`65535`. |
+| `TRACING_OTLP_CLUSTER` | unset | Name of a collector cluster the **Envoy bootstrap** already defines (e.g. to reach the collector over TLS or with authentication). Nothing is generated; the tracer uses the cluster as is. No whitespace. |
+| `TRACING_SERVICE_NAME` | `envoy` | The `service.name` of Envoy's spans. |
+| `TRACING_SAMPLING` | `100` | Default random sampling, a decimal percentage `0`-`100` (e.g. `5`, `0.5`; precision 0.01%). |
+
+When tracing is on, **every HTTPS HTTP connection manager** (the default
+HTTPS listener and every named [HTTP entrypoint](#http-entrypoints), SSO
+filters or not) gets an HCM `tracing` block:
+`envoy.tracers.opentelemetry` with `grpc_service.envoy_grpc.cluster_name`
+the collector cluster, `service_name` from `TRACING_SERVICE_NAME`, and
+`random_sampling` from `TRACING_SAMPLING`. The plain-HTTP redirect listener
+is not traced (it only redirects) and TCP routers are unaffected. With
+tracing off nothing changes: no `tracing` block, no cluster.
+
+**Generated cluster.** `TRACING_OTLP_ENDPOINT` generates the CDS cluster
+`envoy-control-plane/otel-collector`: plaintext HTTP/2 (gRPC, set through
+`typed_extension_protocol_options`), `connect_timeout` 1s, `STATIC` when the
+host is an IP literal and `STRICT_DNS` otherwise. The name is reserved: no
+generated cluster naming scheme produces it (named services are
+`http-service/<name>`, TCP services `tcp-service/<name>`, and a valid host
+name cannot contain `/`), and since a subdomain is not otherwise checked,
+while the cluster is generated a router whose cluster would carry the same
+name is rejected (`conflict`) instead of colliding with it. `TRACING_OTLP_CLUSTER`
+cannot be set to it either. For TLS to the collector, define the cluster
+in the Envoy bootstrap and set `TRACING_OTLP_CLUSTER` instead.
+
+**Sampling and per-route overrides.** For a request that starts a new
+trace, Envoy samples `TRACING_SAMPLING` percent. A router's labels override
+that per route, because a route-level `Route.Tracing` sampling field
+replaces the HCM's (and Envoy treats a field the route leaves unset as
+100%, not as the HCM's value):
+
+| Router labels | Generated `Route.Tracing` | Effect |
+| --- | --- | --- |
+| none | none | `TRACING_SAMPLING` |
+| `.tracing=true` | client, random and overall sampling 100% | always traced |
+| `.tracing=false` | client, random and overall sampling 0% | never starts a trace |
+| `.tracing.operationname` only | `operation`, random sampling = `TRACING_SAMPLING` | `TRACING_SAMPLING`, span renamed |
+
+Changing a router's tracing labels changes only RDS; changing a `TRACING_*`
+variable changes every HTTPS listener (and the snapshot version).
+
+**Request IDs and trace context.** The connection managers keep Envoy's
+default `generate_request_id`, so every request carries an `x-request-id`
+upstream (and in the access log's `request_id`). The OpenTelemetry tracer
+injects a W3C `traceparent` into the upstream request, so applications can
+join the trace, and continues a client's incoming `traceparent`: Envoy's
+span becomes a child of the client's span and **keeps the client's sampled
+flag**. A request arriving with a sampled `traceparent` (`...-01`) is
+therefore exported even on a `.tracing=false` route or with
+`TRACING_SAMPLING=0`, and one arriving unsampled (`...-00`) is not exported
+even on a `.tracing=true` route. Sampling (and the per-route overrides)
+decide only requests without a `traceparent`. There are no further knobs.
+
+**Pointing it at a collector.** Run an OpenTelemetry Collector with an OTLP
+gRPC receiver on the network Envoy uses and set `TRACING_OTLP_ENDPOINT` on
+the control plane:
+
+```yaml
+services:
+  control-plane:
+    environment:
+      TRACING_OTLP_ENDPOINT: otel-collector:4317
+      TRACING_SERVICE_NAME: edge-envoy
+      TRACING_SAMPLING: "10"
+  otel-collector:
+    image: otel/opentelemetry-collector:latest
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./otelcol.yaml:/etc/otelcol/config.yaml:ro
+    networks: [proxy]
+```
+
+```yaml
+# otelcol.yaml: receive OTLP/gRPC from Envoy, print the spans; replace the
+# debug exporter with your backend (otlp to Tempo/Jaeger, ...).
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+exporters:
+  debug:
+    verbosity: basic
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [debug]
+```
+
+Envoy resolves `otel-collector` through Docker's DNS (`STRICT_DNS`), so the
+collector must be reachable from the **Envoy** container. The settings are
+shown on the info page and under `settings.tracing` in `GET /api/state`.
 
 ### Access logging
 
@@ -2019,7 +2129,14 @@ answers `405 Method Not Allowed`.
     "docker_network": "proxy",
     "cert_secret_name": "wildcard-cert",
     "acme_sds_cluster_name": "acme_sds_cluster",
-    "static_config_path": "/config/static.yaml"
+    "static_config_path": "/config/static.yaml",
+    "tracing": {
+      "enabled": true,
+      "otlp_endpoint": "otel-collector:4317",
+      "otlp_cluster": "",
+      "service_name": "envoy",
+      "sampling": 100
+    }
   },
   "routes": [
     {
@@ -2102,10 +2219,14 @@ Everything on the page is HTML-escaped.
   only the HTTP connection managers above do.
 - The log format and the set of fields are fixed (see [Access
   logging](#access-logging)); per-router formats or sinks are not supported.
-- `.tracing`/`.tracing.operationname` require the listener to actually have
-  tracing configured (an HCM `tracing` provider) to have any effect; on a
-  listener with tracing disabled entirely, a per-route override has nothing
-  to override.
+- `.tracing`/`.tracing.operationname` only take effect when tracing is
+  configured (`TRACING_OTLP_ENDPOINT` or `TRACING_OTLP_CLUSTER`, see
+  [Tracing](#tracing)); otherwise they are accepted and are a harmless
+  no-op.
+- Per-route sampling does not override an incoming W3C `traceparent`: the
+  OpenTelemetry tracer keeps the client's sampled flag.
+- Only the OpenTelemetry tracer over OTLP/gRPC is supported; the generated
+  collector cluster is plaintext (use `TRACING_OTLP_CLUSTER` for TLS).
 
 ## TCP routers, raw TCP, and TLS passthrough
 
@@ -2311,7 +2432,7 @@ envoy-control-plane --check [flags]
 
 Settings come from the **same environment variables** as the running control
 plane (`BASE_DOMAIN`, `HTTP_PORT`/`HTTPS_PORT`, `HTTP_ENTRYPOINTS`,
-`TCP_ENTRYPOINTS`, the front-door and `ACCESS_LOG_*` settings,
+`TCP_ENTRYPOINTS`, the front-door, `ACCESS_LOG_*` and `TRACING_*` settings,
 `STATIC_CONFIG_PATH`, `SSO_CONFIG_PATH`, `DOCKER_NETWORK`, `DOCKER_HOST`, ...),
 validated the same way; set them as in your deployment so the result matches.
 Settings only the server uses are ignored: `XDS_PORT`, `XDS_TLS_*`,
