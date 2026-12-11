@@ -232,7 +232,7 @@ standard middleware stack. Unsupported orderings reject only that router.
 | `ipdenylist` | `sourcerange` (required CIDR/IP list), `ipstrategy.depth`, `ipstrategy.excludedips` |
 | `ratelimit` | `average`, `burst`, `period` (all required; `period` must be at least `50ms`) |
 | `compress` | `minresponsebytes`, `contenttypes` (list), `excludedcontenttypes` (list), `disableonetagheader` |
-| `retry` | `attempts` (required positive integer), `pertrytimeout` (required duration), `retryon` (required Envoy retry conditions) |
+| `retry` | `attempts` (required positive integer), `pertrytimeout` (required positive duration, e.g. `500ms` or `10s`; zero and negative values are rejected), `retryon` (required Envoy retry conditions) |
 | `circuitbreaker` | `maxconnections`, `maxpendingrequests`, `maxrequests`, `maxretries` (at least one required) |
 | `buffering` | `maxrequestbytes` (required); `maxresponsebytes`, `memrequestbytes`, `memresponsebytes` and `retryexpression` are rejected |
 | `errors` | `status` (required list of codes/ranges like `404,500-599`), `service` (required), `query` (path, optional) |

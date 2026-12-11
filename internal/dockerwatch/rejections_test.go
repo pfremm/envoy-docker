@@ -183,3 +183,58 @@ func TestListContainersError(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// TestDiscoveryNegativeRetryPerTryTimeoutRejectsOnlyItsRouters: a retry
+// middleware with a negative pertrytimeout (which Envoy would NACK) is
+// discarded, the router referencing it is rejected with a reason naming
+// the middleware and field, and routers that don't use it, on the same
+// container and on another one, are still published.
+func TestDiscoveryNegativeRetryPerTryTimeoutRejectsOnlyItsRouters(t *testing.T) {
+	containers := []container.Summary{
+		e2eContainer("0000000000000000aaaa", "10.0.0.1", map[string]string{
+			"envoy.enable":                                     "true",
+			"envoy.http.routers.flakyapp.subdomain":            "flakyapp",
+			"envoy.http.routers.flakyapp.port":                 "80",
+			"envoy.http.routers.flakyapp.middlewares":          "flaky",
+			"envoy.http.routers.sibling.subdomain":             "sibling",
+			"envoy.http.routers.sibling.port":                  "80",
+			"envoy.http.middlewares.flaky.retry.attempts":      "2",
+			"envoy.http.middlewares.flaky.retry.pertrytimeout": "-1s",
+			"envoy.http.middlewares.flaky.retry.retryon":       "5xx",
+		}),
+		e2eContainer("0000000000000000bbbb", "10.0.0.2", map[string]string{
+			"envoy.enable":                       "true",
+			"envoy.http.routers.other.subdomain": "other",
+			"envoy.http.routers.other.port":      "80",
+		}),
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	log := &rejectLog{counts: map[string]int{}}
+	httpCfg := discoverCounted(containers, "proxy", logger, log)
+	if _, ok := httpCfg.Routes["flakyapp"]; ok {
+		t.Fatal("router using the negative-pertrytimeout middleware was published")
+	}
+	for _, name := range []string{"sibling", "other"} {
+		if _, ok := httpCfg.Routes[name]; !ok {
+			t.Errorf("unrelated router %q was rejected; routes = %v", name, httpCfg.Routes)
+		}
+	}
+
+	a := "0000000000000000aaaa (000000000000)"
+	type row struct{ origin, kind, name, reason string }
+	want := []row{
+		{a, model.KindMiddleware, "flaky", "invalid_label"},
+		{a, model.KindRouter, "flakyapp", "invalid_reference"},
+	}
+	got := log.sorted()
+	if len(got) != len(want) {
+		t.Fatalf("got %d records, want %d:\n%s", len(got), len(want), dumpRejections(got))
+	}
+	for i, w := range want {
+		g := got[i]
+		if g.Source != "docker" || g.Origin != w.origin || g.Kind != w.kind || g.Name != w.name || g.Reason != w.reason ||
+			!strings.Contains(g.Message, `"flaky"`) || !strings.Contains(g.Message, `retry.pertrytimeout "-1s" must be a positive duration`) {
+			t.Errorf("record %d = %+v, want %+v naming flaky and pertrytimeout", i, g, w)
+		}
+	}
+}

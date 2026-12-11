@@ -1,0 +1,14 @@
+name: demo
+services:
+  flaky:
+    image: example/flaky
+    labels:
+      envoy.enable: "true"
+      envoy.http.middlewares.flaky.retry.pertrytimeout: "-1s"
+      envoy.http.middlewares.flaky.retry.attempts: "2"
+      envoy.http.middlewares.flaky.retry.retryon: "5xx"
+      envoy.http.routers.flakyapp.subdomain: flakyapp
+      envoy.http.routers.flakyapp.port: "80"
+      envoy.http.routers.flakyapp.middlewares: flaky
+      envoy.http.routers.clean.subdomain: clean
+      envoy.http.routers.clean.port: "80"

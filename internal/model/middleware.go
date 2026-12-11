@@ -593,8 +593,11 @@ func (m Middleware) Validate() error {
 		if m.Retry.PerTryTimeout == "" {
 			return fmt.Errorf("middleware %q retry.pertrytimeout is required", m.Name)
 		}
-		if _, err := time.ParseDuration(m.Retry.PerTryTimeout); err != nil {
-			return fmt.Errorf("middleware %q retry.pertrytimeout %q is not a valid duration", m.Name, m.Retry.PerTryTimeout)
+		// Envoy NACKs a negative per_try_timeout; zero would silently mean
+		// "no per-try timeout". Require a positive value, like the router
+		// label retries.pertrytimeout.
+		if d, err := time.ParseDuration(m.Retry.PerTryTimeout); err != nil || d <= 0 {
+			return fmt.Errorf("middleware %q retry.pertrytimeout %q must be a positive duration such as 500ms or 10s", m.Name, m.Retry.PerTryTimeout)
 		}
 		if m.Retry.RetryOn == "" {
 			return fmt.Errorf("middleware %q retry.retryon is required", m.Name)

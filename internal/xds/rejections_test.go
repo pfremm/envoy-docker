@@ -109,3 +109,46 @@ func TestMergeObservedRecordsCollisions(t *testing.T) {
 		t.Fatalf("records = %+v, want [%+v]", obs.records, want)
 	}
 }
+
+// TestBuildRejectsNegativeRetryPerTryTimeout: a retry middleware whose
+// pertrytimeout is negative would reach Envoy as a negative per_try_timeout
+// and be NACKed. In a router's resolved chain (docker or static source) it
+// rejects only that router, with a record naming the middleware and field;
+// as a named HTTP middleware definition it fails the build, like any other
+// invalid named middleware.
+func TestBuildRejectsNegativeRetryPerTryTimeout(t *testing.T) {
+	flaky := model.Middleware{Name: "flaky", Retry: &model.RetryMiddleware{Attempts: 2, PerTryTimeout: "-1s", RetryOn: "5xx"}}
+	static := model.Route{Subdomain: "nas", Source: model.SourceStatic, Endpoints: []model.Endpoint{{Address: "192.168.1.10", Port: 5000}}, Middlewares: []model.Middleware{flaky}}
+	httpCfg := model.HTTPConfiguration{Routes: map[string]model.Route{
+		"flakyapp": legacyRoute("flakyapp", "10.0.0.1", flaky),
+		"nas":      static,
+		"sibling":  legacyRoute("sibling", "10.0.0.2"),
+	}}
+	cfg, logs := rejectTestConfig()
+	obs := &recordingRouters{RouterCounts: &metrics.RouterCounts{}}
+	cfg.Routers = obs
+	snap, err := BuildSnapshotForConfig("1", httpCfg, cfg)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	assertRouters(t, snap, []string{"sibling"}, []string{"flakyapp", "nas"})
+	assertRejectionLogged(t, logs, "flakyapp", "pertrytimeout")
+	want := "docker|router|flakyapp|invalid_label\nstatic|router|nas|invalid_label\n"
+	if got := rejectionRows(obs.records); got != want {
+		t.Errorf("records:\n%s\nwant:\n%s", got, want)
+	}
+	for _, r := range obs.records {
+		if !strings.Contains(r.Message, `middleware "flaky" retry.pertrytimeout "-1s" must be a positive duration`) {
+			t.Errorf("%s message = %q, want it to name the middleware and pertrytimeout", r.Name, r.Message)
+		}
+	}
+
+	named := model.HTTPConfiguration{
+		Routes:      map[string]model.Route{"sibling": legacyRoute("sibling", "10.0.0.2")},
+		Middlewares: map[string]model.Middleware{"flaky": flaky},
+	}
+	cfg, _ = rejectTestConfig()
+	if _, err := BuildSnapshotForConfig("1", named, cfg); err == nil || !strings.Contains(err.Error(), `invalid HTTP middleware "flaky"`) || !strings.Contains(err.Error(), "pertrytimeout") {
+		t.Fatalf("build with invalid named middleware: err = %v", err)
+	}
+}
