@@ -3,6 +3,7 @@ package main
 import (
 	"io"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -83,5 +84,35 @@ func TestBuildLoop_NoStaticConfig(t *testing.T) {
 	loop.run(model.Configuration{})
 	if n := builds.Load(); n != 1 {
 		t.Errorf("builds = %d, want 1", n)
+	}
+}
+
+// TestRunCheckDispatch: "check" and "--check" run the check command; no
+// arguments (or anything else) run the control plane as before.
+func TestRunCheckDispatch(t *testing.T) {
+	env := func(k string) (string, bool) {
+		if k == "BASE_DOMAIN" {
+			return "example.com", true
+		}
+		return "", false
+	}
+	for _, args := range [][]string{nil, {}, {"serve"}, {"-check"}} {
+		if _, ok := runCheck(args, io.Discard, io.Discard, env); ok {
+			t.Errorf("runCheck(%q) ran the check command", args)
+		}
+	}
+	for _, first := range []string{"check", "--check"} {
+		var stdout, stderr strings.Builder
+		code, ok := runCheck([]string{first, "--report", "json"}, &stdout, &stderr, env)
+		if !ok || code != 0 || !strings.Contains(stdout.String(), `"version"`) {
+			t.Errorf("%s: ok %v code %d stdout %q stderr %q", first, ok, code, stdout.String(), stderr.String())
+		}
+		code, ok = runCheck([]string{first, "--help"}, &stdout, &stderr, env)
+		if !ok || code != 0 || !strings.Contains(stdout.String(), "Usage: envoy-control-plane check") {
+			t.Errorf("%s --help: ok %v code %d", first, ok, code)
+		}
+		if code, _ := runCheck([]string{first, "--nope"}, io.Discard, io.Discard, env); code != 2 {
+			t.Errorf("%s --nope: code %d, want 2", first, code)
+		}
 	}
 }

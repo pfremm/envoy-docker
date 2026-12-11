@@ -1,0 +1,12 @@
+sso_profiles:
+  nas:
+    redirect_uri_host: sso.example.com
+    cookie_domain: example.com
+    issuer: https://auth.example.com/application/o/nas/
+    authorization_endpoint: https://auth.example.com/application/o/authorize/
+    token_endpoint: {cluster: sso_idp, uri: https://auth.example.com/application/o/token/}
+    jwks: {cluster: sso_idp, uri: https://auth.example.com/application/o/nas/jwks/}
+    credentials:
+      client_id: envoy-nas
+      client_secret: {name: sso-nas-client, sds_path: /etc/envoy/secrets/sso-nas-client.yaml}
+    hmac_secret: {name: sso-nas-hmac, sds_path: /etc/envoy/secrets/sso-nas-hmac.yaml}

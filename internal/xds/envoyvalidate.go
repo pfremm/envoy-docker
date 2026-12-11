@@ -29,6 +29,7 @@ import (
 	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
@@ -253,4 +254,100 @@ func EnvoyValidate(ctx context.Context, envoyBin, dir string, snap cachev3.Resou
 		return res, fmt.Errorf("running %s: %w", envoyBin, err)
 	}
 	return res, nil
+}
+
+// PlaceholderMissingSDSFiles points every file-based SDS secret reference
+// in b whose file does not exist (e.g. the SSO profiles' sds_path files,
+// which only exist inside the Envoy container) at a placeholder generic
+// secret of the same name written to dir, descending into Any-packed typed
+// configs. Envoy's validate mode needs the files to exist but does not use
+// their contents. It returns the replaced paths, sorted and distinct.
+func PlaceholderMissingSDSFiles(b *bootstrapv3.Bootstrap, dir string) ([]string, error) {
+	p := &sdsPlaceholders{dir: dir, written: map[string]string{}}
+	if _, err := p.walk(b.ProtoReflect()); err != nil {
+		return nil, err
+	}
+	return sortedResourceNames(p.written), nil
+}
+
+type sdsPlaceholders struct {
+	dir string
+	// written maps a replaced path to its placeholder file.
+	written map[string]string
+}
+
+// walk rewrites m in place and reports whether anything changed.
+func (p *sdsPlaceholders) walk(m protoreflect.Message) (bool, error) {
+	changed := false
+	var err error
+	visit := func(v protoreflect.Message) bool {
+		var c bool
+		c, err = p.visit(v)
+		changed = changed || c
+		return err == nil
+	}
+	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		if fd.Message() == nil {
+			return true
+		}
+		switch {
+		case fd.IsList():
+			l := v.List()
+			for i := 0; i < l.Len(); i++ {
+				if !visit(l.Get(i).Message()) {
+					return false
+				}
+			}
+		case fd.IsMap():
+			if fd.MapValue().Message() == nil {
+				return true
+			}
+			v.Map().Range(func(_ protoreflect.MapKey, mv protoreflect.Value) bool { return visit(mv.Message()) })
+		default:
+			visit(v.Message())
+		}
+		return err == nil
+	})
+	return changed, err
+}
+
+func (p *sdsPlaceholders) visit(m protoreflect.Message) (bool, error) {
+	switch msg := m.Interface().(type) {
+	case *tlsv3.SdsSecretConfig:
+		path := msg.GetSdsConfig().GetPathConfigSource().GetPath()
+		if path == "" {
+			return false, nil
+		}
+		if _, err := os.Stat(path); err == nil {
+			return false, nil
+		}
+		placeholder, ok := p.written[path]
+		if !ok {
+			placeholder = filepath.Join(p.dir, fmt.Sprintf("sds-placeholder-%d.yaml", len(p.written)))
+			if err := WriteSecretFile(placeholder, &tlsv3.Secret{Name: msg.GetName(), Type: &tlsv3.Secret_GenericSecret{GenericSecret: &tlsv3.GenericSecret{
+				Secret: &corev3.DataSource{Specifier: &corev3.DataSource_InlineString{InlineString: "placeholder"}},
+			}}}); err != nil {
+				return false, err
+			}
+			p.written[path] = placeholder
+		}
+		msg.SdsConfig = FileConfigSource(placeholder)
+		return true, nil
+	case *anypb.Any:
+		inner, err := msg.UnmarshalNew()
+		if err != nil {
+			return false, nil // an unknown type: nothing to rewrite
+		}
+		changed, err := p.walk(inner.ProtoReflect())
+		if err != nil || !changed {
+			return false, err
+		}
+		a, err := anypb.New(inner)
+		if err != nil {
+			return false, err
+		}
+		msg.Value = a.Value
+		return true, nil
+	}
+	return p.walk(m)
 }

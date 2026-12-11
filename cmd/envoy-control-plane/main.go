@@ -2,11 +2,15 @@
 // carrying envoy.* labels and an optional static routes file, and serves
 // Envoy xDS (ADS) so that Envoy automatically exposes each one as
 // <subdomain>.<BASE_DOMAIN> over HTTPS, redirecting plain HTTP to HTTPS.
+//
+// `envoy-control-plane check [flags]` (or --check) instead validates the
+// configuration without running any server; see internal/check.
 package main
 
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -19,6 +23,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 
+	"github.com/bryanpfremm/envoy-control-plane/internal/check"
 	"github.com/bryanpfremm/envoy-control-plane/internal/config"
 	"github.com/bryanpfremm/envoy-control-plane/internal/dockerwatch"
 	"github.com/bryanpfremm/envoy-control-plane/internal/infoserver"
@@ -32,12 +37,26 @@ import (
 )
 
 func main() {
+	if code, ok := runCheck(os.Args[1:], os.Stdout, os.Stderr, os.LookupEnv); ok {
+		os.Exit(code)
+	}
+
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 
 	if err := run(logger); err != nil {
 		logger.Error("exiting", "error", err)
 		os.Exit(1)
 	}
+}
+
+// runCheck runs the check command when args selects it ("check" or
+// "--check" first), returning its exit code and true; any other args
+// (including none) return false: the control plane runs as usual.
+func runCheck(args []string, stdout, stderr io.Writer, lookup func(string) (string, bool)) (int, bool) {
+	if len(args) == 0 || (args[0] != "check" && args[0] != "--check") {
+		return 0, false
+	}
+	return check.Run(args[1:], stdout, stderr, lookup), true
 }
 
 func run(logger *slog.Logger) error {

@@ -1,0 +1,16 @@
+name: demo
+services:
+  whoami:
+    image: traefik/whoami
+    labels:
+      envoy.enable: "true"
+      envoy.http.routers.whoami.subdomain: whoami
+      envoy.http.routers.whoami.port: "80"
+  broken:
+    image: example/broken
+    labels:
+      envoy.enable: "true"
+      envoy.http.routers.ok.subdomain: fine
+      envoy.http.routers.ok.port: "80"
+      envoy.http.routers.bad.subdomain: bad
+      envoy.http.routers.bad.port: not-a-port
