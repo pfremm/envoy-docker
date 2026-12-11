@@ -1,0 +1,256 @@
+package xds
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math/big"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"time"
+
+	bootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
+	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
+	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	endpointv3 "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
+	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
+	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
+	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
+	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
+	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
+)
+
+// StaticBootstrap turns an xDS snapshot into a static Envoy bootstrap for
+// `envoy --mode validate`: RDS references are replaced by the route
+// configuration inline, EDS clusters become STATIC with their load
+// assignment, and the listener certificates are read from the file-based
+// SDS resource certSDS instead of the ACME SDS cluster (which does not
+// exist outside the real deployment). Other SDS references (the SSO
+// secrets' sds_path files) are kept as they are. It also returns the
+// sorted, distinct listener certificate secret names certSDS must define.
+func StaticBootstrap(snap cachev3.ResourceSnapshot, certSDS string) (*bootstrapv3.Bootstrap, []string, error) {
+	routes := snap.GetResources(resourcev3.RouteType)
+	endpoints := snap.GetResources(resourcev3.EndpointType)
+	static := &bootstrapv3.Bootstrap_StaticResources{}
+	certNames := map[string]struct{}{}
+
+	listeners := snap.GetResources(resourcev3.ListenerType)
+	for _, name := range sortedResourceNames(listeners) {
+		l := proto.Clone(listeners[name]).(*listenerv3.Listener)
+		for _, fc := range l.FilterChains {
+			for _, f := range fc.Filters {
+				if !f.GetTypedConfig().MessageIs(&hcmv3.HttpConnectionManager{}) {
+					continue // e.g. a TCP router's tcp_proxy
+				}
+				hcm := &hcmv3.HttpConnectionManager{}
+				if err := f.GetTypedConfig().UnmarshalTo(hcm); err != nil {
+					return nil, nil, fmt.Errorf("listener %s: %w", name, err)
+				}
+				if rds := hcm.GetRds(); rds != nil {
+					rc, ok := routes[rds.RouteConfigName].(*routev3.RouteConfiguration)
+					if !ok {
+						return nil, nil, fmt.Errorf("listener %s references missing route config %q", name, rds.RouteConfigName)
+					}
+					hcm.RouteSpecifier = &hcmv3.HttpConnectionManager_RouteConfig{RouteConfig: rc}
+				}
+				a, err := anypb.New(hcm)
+				if err != nil {
+					return nil, nil, fmt.Errorf("listener %s: %w", name, err)
+				}
+				f.ConfigType = &listenerv3.Filter_TypedConfig{TypedConfig: a}
+			}
+			if ts := fc.TransportSocket; ts != nil {
+				tlsCtx := &tlsv3.DownstreamTlsContext{}
+				if err := ts.GetTypedConfig().UnmarshalTo(tlsCtx); err != nil {
+					return nil, nil, fmt.Errorf("listener %s: %w", name, err)
+				}
+				for _, sds := range tlsCtx.GetCommonTlsContext().GetTlsCertificateSdsSecretConfigs() {
+					sds.SdsConfig = FileConfigSource(certSDS)
+					certNames[sds.GetName()] = struct{}{}
+				}
+				a, err := anypb.New(tlsCtx)
+				if err != nil {
+					return nil, nil, fmt.Errorf("listener %s: %w", name, err)
+				}
+				ts.ConfigType = &corev3.TransportSocket_TypedConfig{TypedConfig: a}
+			}
+		}
+		static.Listeners = append(static.Listeners, l)
+	}
+
+	clusters := snap.GetResources(resourcev3.ClusterType)
+	for _, name := range sortedResourceNames(clusters) {
+		c := proto.Clone(clusters[name]).(*clusterv3.Cluster)
+		if c.GetType() == clusterv3.Cluster_EDS {
+			cla, ok := endpoints[name].(*endpointv3.ClusterLoadAssignment)
+			if !ok {
+				return nil, nil, fmt.Errorf("EDS cluster %s has no endpoints", name)
+			}
+			c.ClusterDiscoveryType = &clusterv3.Cluster_Type{Type: clusterv3.Cluster_STATIC}
+			c.EdsClusterConfig = nil
+			c.LoadAssignment = cla
+		}
+		static.Clusters = append(static.Clusters, c)
+	}
+
+	names := make([]string, 0, len(certNames))
+	for n := range certNames {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return &bootstrapv3.Bootstrap{
+		Node: &corev3.Node{Id: "envoy-validate", Cluster: "envoy-validate"},
+		Admin: &bootstrapv3.Admin{Address: &corev3.Address{Address: &corev3.Address_SocketAddress{SocketAddress: &corev3.SocketAddress{
+			Address: "127.0.0.1", PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: 0},
+		}}}},
+		StaticResources: static,
+	}, names, nil
+}
+
+func sortedResourceNames[R any](m map[string]R) []string {
+	out := make([]string, 0, len(m))
+	for n := range m {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// FileConfigSource is a path config source: a file-based xDS resource.
+func FileConfigSource(path string) *corev3.ConfigSource {
+	return &corev3.ConfigSource{
+		ResourceApiVersion:    corev3.ApiVersion_V3,
+		ConfigSourceSpecifier: &corev3.ConfigSource_PathConfigSource{PathConfigSource: &corev3.PathConfigSource{Path: path}},
+	}
+}
+
+// WriteSecretFile writes a file-based SDS resource (the {resources: [...]}
+// discovery-response shape Envoy's path config source reads; JSON is YAML)
+// holding secrets.
+func WriteSecretFile(path string, secrets ...*tlsv3.Secret) error {
+	out := []byte(`{"resources":[`)
+	for i, s := range secrets {
+		a, err := anypb.New(s)
+		if err != nil {
+			return err
+		}
+		b, err := protojson.Marshal(a)
+		if err != nil {
+			return err
+		}
+		if i > 0 {
+			out = append(out, ',')
+		}
+		out = append(out, b...)
+	}
+	out = append(out, "]}"...)
+	return os.WriteFile(path, out, 0o600)
+}
+
+// WriteSelfSignedCert writes a throwaway self-signed ECDSA certificate for
+// *.example.com and its PKCS#8 key as PEM files.
+func WriteSelfSignedCert(certPath, keyPath string) error {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "*.example.com"},
+		DNSNames:     []string{"*.example.com", "example.com"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		return err
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
+		return err
+	}
+	return os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600)
+}
+
+// EnvoyValidation is the outcome of one `envoy --mode validate` run.
+type EnvoyValidation struct {
+	// Passed is true when Envoy accepted the configuration.
+	Passed bool
+	// Output is Envoy's combined stdout and stderr.
+	Output []byte
+	// BootstrapPath is the bootstrap file Envoy validated.
+	BootstrapPath string
+}
+
+// EnvoyValidate writes snap as a static bootstrap (StaticBootstrap) to
+// dir/bootstrap.json, with the listener certificate SDS file dir/cert.yaml
+// pointing at dir/tls.crt and dir/tls.key (a self-signed pair is generated
+// unless tls.crt already exists), and runs `envoyBin --mode validate` on
+// it. A non-nil mutate edits the bootstrap before it is written. The error
+// is for everything but Envoy's verdict: the files could not be written,
+// the binary could not run, or ctx expired.
+func EnvoyValidate(ctx context.Context, envoyBin, dir string, snap cachev3.ResourceSnapshot, mutate func(*bootstrapv3.Bootstrap)) (EnvoyValidation, error) {
+	certPath, keyPath := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
+	if _, err := os.Stat(certPath); err != nil {
+		if err := WriteSelfSignedCert(certPath, keyPath); err != nil {
+			return EnvoyValidation{}, fmt.Errorf("writing the listener certificate: %w", err)
+		}
+	}
+	certSDS := filepath.Join(dir, "cert.yaml")
+	bootstrap, certNames, err := StaticBootstrap(snap, certSDS)
+	if err != nil {
+		return EnvoyValidation{}, fmt.Errorf("rendering the bootstrap: %w", err)
+	}
+	secrets := make([]*tlsv3.Secret, 0, len(certNames))
+	for _, name := range certNames {
+		secrets = append(secrets, &tlsv3.Secret{Name: name, Type: &tlsv3.Secret_TlsCertificate{TlsCertificate: &tlsv3.TlsCertificate{
+			CertificateChain: &corev3.DataSource{Specifier: &corev3.DataSource_Filename{Filename: certPath}},
+			PrivateKey:       &corev3.DataSource{Specifier: &corev3.DataSource_Filename{Filename: keyPath}},
+		}}})
+	}
+	if err := WriteSecretFile(certSDS, secrets...); err != nil {
+		return EnvoyValidation{}, fmt.Errorf("writing %s: %w", certSDS, err)
+	}
+	if mutate != nil {
+		mutate(bootstrap)
+	}
+	out, err := protojson.MarshalOptions{Indent: "  "}.Marshal(bootstrap)
+	if err != nil {
+		return EnvoyValidation{}, fmt.Errorf("marshalling the bootstrap: %w", err)
+	}
+	res := EnvoyValidation{BootstrapPath: filepath.Join(dir, "bootstrap.json")}
+	if err := os.WriteFile(res.BootstrapPath, out, 0o644); err != nil {
+		return EnvoyValidation{}, err
+	}
+
+	cmd := exec.CommandContext(ctx, envoyBin, "--mode", "validate", "-c", res.BootstrapPath, "--log-level", "warn")
+	res.Output, err = cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return res, fmt.Errorf("envoy --mode validate: %w", ctx.Err())
+	}
+	var exit *exec.ExitError
+	switch {
+	case err == nil:
+		res.Passed = true
+	case errors.As(err, &exit):
+		// Envoy ran and rejected the configuration.
+	default:
+		return res, fmt.Errorf("running %s: %w", envoyBin, err)
+	}
+	return res, nil
+}

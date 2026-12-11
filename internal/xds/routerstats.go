@@ -3,6 +3,7 @@ package xds
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/bryanpfremm/envoy-control-plane/internal/metrics"
@@ -26,6 +27,16 @@ type RejectionObserver interface {
 	RouterRejectedRecord(rec model.Rejection)
 }
 
+// PublishedObserver is optionally implemented by a RouterObserver to also
+// receive what the build served: the HTTP routes published on at least one
+// entrypoint (keyed like the build's route map, with their resolved
+// middlewares) and the names of the TCP routers served on at least one
+// entrypoint, sorted. It is called once per successful build, after the
+// rejection records.
+type PublishedObserver interface {
+	RoutersPublished(http map[string]model.Route, tcp []string)
+}
+
 // routerReport collects the router accounting of one build. It only ever
 // diffs route maps that the build computes anyway, so it cannot change the
 // snapshot. A nil *routerReport ignores everything.
@@ -33,6 +44,10 @@ type routerReport struct {
 	httpAccepted, tcpAccepted int
 	rejected                  map[metrics.Rejection]int
 	records                   []model.Rejection
+	// published and publishedTCP are what the build served, for a
+	// PublishedObserver.
+	published    map[string]model.Route
+	publishedTCP []string
 }
 
 func newRouterReport() *routerReport {
@@ -103,6 +118,7 @@ func (r *routerReport) unpublished(routes map[string]model.Route, byEntrypoint m
 		return
 	}
 	r.httpAccepted += len(published)
+	r.published = published
 	for key, route := range routes {
 		if _, ok := published[key]; ok {
 			continue
@@ -144,6 +160,11 @@ func (r *routerReport) flush(obs RouterObserver) {
 		for _, rec := range r.records {
 			ro.RouterRejectedRecord(rec)
 		}
+	}
+	if po, ok := obs.(PublishedObserver); ok {
+		tcp := append([]string(nil), r.publishedTCP...)
+		sort.Strings(tcp)
+		po.RoutersPublished(r.published, tcp)
 	}
 }
 

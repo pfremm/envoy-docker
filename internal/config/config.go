@@ -137,7 +137,13 @@ type Config struct {
 // XDSMTLS reports whether the xDS gRPC server requires mutual TLS.
 func (c Config) XDSMTLS() bool { return c.XDSTLSCertFile != "" }
 
+// Load reads the configuration from the process environment.
 func Load() (Config, error) {
+	return LoadFrom(os.Getenv)
+}
+
+// LoadFrom is Load reading each variable through getenv.
+func LoadFrom(getenv func(string) string) (Config, error) {
 	cfg := Config{
 		HTTPPort:            80,
 		HTTPSPort:           443,
@@ -152,36 +158,36 @@ func Load() (Config, error) {
 		AccessLog:           accesslog.Defaults(),
 	}
 
-	cfg.BaseDomain = os.Getenv("BASE_DOMAIN")
+	cfg.BaseDomain = getenv("BASE_DOMAIN")
 	if cfg.BaseDomain == "" {
 		return Config{}, fmt.Errorf("BASE_DOMAIN is required")
 	}
 
 	var err error
-	if cfg.HTTPPort, err = envPort("HTTP_PORT", cfg.HTTPPort); err != nil {
+	if cfg.HTTPPort, err = envPort(getenv, "HTTP_PORT", cfg.HTTPPort); err != nil {
 		return Config{}, err
 	}
-	if cfg.HTTPSPort, err = envPort("HTTPS_PORT", cfg.HTTPSPort); err != nil {
+	if cfg.HTTPSPort, err = envPort(getenv, "HTTPS_PORT", cfg.HTTPSPort); err != nil {
 		return Config{}, err
 	}
-	if cfg.XDSPort, err = envPort("XDS_PORT", cfg.XDSPort); err != nil {
+	if cfg.XDSPort, err = envPort(getenv, "XDS_PORT", cfg.XDSPort); err != nil {
 		return Config{}, err
 	}
 
-	cfg.DockerNetwork = os.Getenv("DOCKER_NETWORK")
+	cfg.DockerNetwork = getenv("DOCKER_NETWORK")
 
-	if v := os.Getenv("CERT_SECRET_NAME"); v != "" {
+	if v := getenv("CERT_SECRET_NAME"); v != "" {
 		cfg.CertSecretName = v
 	}
-	if v := os.Getenv("ACME_SDS_CLUSTER_NAME"); v != "" {
+	if v := getenv("ACME_SDS_CLUSTER_NAME"); v != "" {
 		cfg.ACMESDSClusterName = v
 	}
 
-	cfg.StaticConfigPath = os.Getenv("STATIC_CONFIG_PATH")
-	cfg.DockerHost = os.Getenv("DOCKER_HOST")
-	cfg.SSOConfigPath = os.Getenv("SSO_CONFIG_PATH")
+	cfg.StaticConfigPath = getenv("STATIC_CONFIG_PATH")
+	cfg.DockerHost = getenv("DOCKER_HOST")
+	cfg.SSOConfigPath = getenv("SSO_CONFIG_PATH")
 
-	if v := os.Getenv("RESYNC_INTERVAL"); v != "" {
+	if v := getenv("RESYNC_INTERVAL"); v != "" {
 		d, err := time.ParseDuration(v)
 		if err != nil {
 			return Config{}, fmt.Errorf("RESYNC_INTERVAL: %w", err)
@@ -189,7 +195,7 @@ func Load() (Config, error) {
 		cfg.ResyncInterval = d
 	}
 
-	if v := os.Getenv("DOCKER_EVENT_DEBOUNCE"); v != "" {
+	if v := getenv("DOCKER_EVENT_DEBOUNCE"); v != "" {
 		d, err := time.ParseDuration(v)
 		if err != nil {
 			return Config{}, fmt.Errorf("DOCKER_EVENT_DEBOUNCE: %w", err)
@@ -200,45 +206,45 @@ func Load() (Config, error) {
 		cfg.DockerEventDebounce = d
 	}
 
-	if v := os.Getenv("INFO_ENDPOINT_ENABLED"); v != "" {
+	if v := getenv("INFO_ENDPOINT_ENABLED"); v != "" {
 		b, err := strconv.ParseBool(v)
 		if err != nil {
 			return Config{}, fmt.Errorf("INFO_ENDPOINT_ENABLED: invalid bool %q: %w", v, err)
 		}
 		cfg.InfoEndpointEnabled = b
 	}
-	if cfg.InfoPort, err = envPort("INFO_PORT", cfg.InfoPort); err != nil {
+	if cfg.InfoPort, err = envPort(getenv, "INFO_PORT", cfg.InfoPort); err != nil {
 		return Config{}, err
 	}
 
-	if v := os.Getenv("METRICS_ENABLED"); v != "" {
+	if v := getenv("METRICS_ENABLED"); v != "" {
 		b, err := strconv.ParseBool(v)
 		if err != nil {
 			return Config{}, fmt.Errorf("METRICS_ENABLED: invalid bool %q: %w", v, err)
 		}
 		cfg.MetricsEnabled = b
 	}
-	if cfg.MetricsPort, err = envPort("METRICS_PORT", cfg.MetricsPort); err != nil {
+	if cfg.MetricsPort, err = envPort(getenv, "METRICS_PORT", cfg.MetricsPort); err != nil {
 		return Config{}, err
 	}
 
-	cfg.TCPEntrypoints, err = parseTCPEntrypoints(os.Getenv("TCP_ENTRYPOINTS"))
+	cfg.TCPEntrypoints, err = parseTCPEntrypoints(getenv("TCP_ENTRYPOINTS"))
 	if err != nil {
 		return Config{}, err
 	}
-	cfg.DefaultTCPEntrypoint = os.Getenv("TCP_DEFAULT_ENTRYPOINT")
+	cfg.DefaultTCPEntrypoint = getenv("TCP_DEFAULT_ENTRYPOINT")
 	if cfg.DefaultTCPEntrypoint != "" {
 		if _, ok := cfg.TCPEntrypoints[cfg.DefaultTCPEntrypoint]; !ok {
 			return Config{}, fmt.Errorf("TCP_DEFAULT_ENTRYPOINT %q is not one of the configured TCP_ENTRYPOINTS", cfg.DefaultTCPEntrypoint)
 		}
 	}
 
-	cfg.HTTPEntrypoints, err = parseHTTPEntrypoints(os.Getenv("HTTP_ENTRYPOINTS"), cfg.HTTPPort, cfg.HTTPSPort)
+	cfg.HTTPEntrypoints, err = parseHTTPEntrypoints(getenv("HTTP_ENTRYPOINTS"), cfg.HTTPPort, cfg.HTTPSPort)
 	if err != nil {
 		return Config{}, err
 	}
-	cfg.DefaultHTTPEntrypoint = os.Getenv("HTTP_DEFAULT_ENTRYPOINT")
-	defaults := os.Getenv("HTTP_DEFAULT_ENTRYPOINTS")
+	cfg.DefaultHTTPEntrypoint = getenv("HTTP_DEFAULT_ENTRYPOINT")
+	defaults := getenv("HTTP_DEFAULT_ENTRYPOINTS")
 	if defaults == "" && cfg.DefaultHTTPEntrypoint != "" {
 		defaults = cfg.DefaultHTTPEntrypoint
 	}
@@ -259,15 +265,15 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
-	if err := loadFrontDoor(&cfg.FrontDoor); err != nil {
+	if err := loadFrontDoor(&cfg.FrontDoor, getenv); err != nil {
 		return Config{}, err
 	}
 
-	if err := loadAccessLog(&cfg.AccessLog); err != nil {
+	if err := loadAccessLog(&cfg.AccessLog, getenv); err != nil {
 		return Config{}, err
 	}
 
-	if err := loadXDSTLS(&cfg); err != nil {
+	if err := loadXDSTLS(&cfg, getenv); err != nil {
 		return Config{}, err
 	}
 
@@ -277,7 +283,7 @@ func Load() (Config, error) {
 // loadXDSTLS reads the xDS mTLS file paths: all or none of them must be set.
 // There is deliberately no server-TLS-only mode, since the point is
 // authenticating the connecting Envoy.
-func loadXDSTLS(cfg *Config) error {
+func loadXDSTLS(cfg *Config, getenv func(string) string) error {
 	vars := []struct {
 		name string
 		dst  *string
@@ -288,7 +294,7 @@ func loadXDSTLS(cfg *Config) error {
 	}
 	var set, missing []string
 	for _, v := range vars {
-		*v.dst = strings.TrimSpace(os.Getenv(v.name))
+		*v.dst = strings.TrimSpace(getenv(v.name))
 		if *v.dst != "" {
 			set = append(set, v.name)
 		} else {
@@ -304,20 +310,20 @@ func loadXDSTLS(cfg *Config) error {
 
 // loadAccessLog overrides the access-log defaults in al from the
 // environment and validates the result.
-func loadAccessLog(al *accesslog.Settings) error {
-	if v := strings.TrimSpace(os.Getenv("ACCESS_LOG_MODE")); v != "" {
+func loadAccessLog(al *accesslog.Settings, getenv func(string) string) error {
+	if v := strings.TrimSpace(getenv("ACCESS_LOG_MODE")); v != "" {
 		al.Mode = strings.ToLower(v)
 		if err := accesslog.ValidateMode(al.Mode); err != nil {
 			return fmt.Errorf("ACCESS_LOG_MODE: %w", err)
 		}
 	}
-	if v := strings.TrimSpace(os.Getenv("ACCESS_LOG_PATH")); v != "" {
+	if v := strings.TrimSpace(getenv("ACCESS_LOG_PATH")); v != "" {
 		al.Path = v
 		if err := accesslog.ValidatePath(al.Path); err != nil {
 			return fmt.Errorf("ACCESS_LOG_PATH: %w", err)
 		}
 	}
-	if v := strings.TrimSpace(os.Getenv("ACCESS_LOG_FORMAT")); v != "" {
+	if v := strings.TrimSpace(getenv("ACCESS_LOG_FORMAT")); v != "" {
 		al.Format = strings.ToLower(v)
 		if err := accesslog.ValidateFormat(al.Format); err != nil {
 			return fmt.Errorf("ACCESS_LOG_FORMAT: %w", err)
@@ -328,20 +334,20 @@ func loadAccessLog(al *accesslog.Settings) error {
 
 // loadFrontDoor overrides the front-door hardening defaults in fd from the
 // environment and validates the result.
-func loadFrontDoor(fd *frontdoor.Settings) error {
-	if v := os.Getenv("PATH_ESCAPED_SLASHES_ACTION"); v != "" {
+func loadFrontDoor(fd *frontdoor.Settings, getenv func(string) string) error {
+	if v := getenv("PATH_ESCAPED_SLASHES_ACTION"); v != "" {
 		fd.PathWithEscapedSlashesAction = strings.ToLower(strings.TrimSpace(v))
 		if err := frontdoor.ValidateEscapedSlashesAction(fd.PathWithEscapedSlashesAction); err != nil {
 			return fmt.Errorf("PATH_ESCAPED_SLASHES_ACTION: %w", err)
 		}
 	}
-	if v := os.Getenv("HEADERS_WITH_UNDERSCORES_ACTION"); v != "" {
+	if v := getenv("HEADERS_WITH_UNDERSCORES_ACTION"); v != "" {
 		fd.HeadersWithUnderscoresAction = strings.ToLower(strings.TrimSpace(v))
 		if err := frontdoor.ValidateUnderscoresAction(fd.HeadersWithUnderscoresAction); err != nil {
 			return fmt.Errorf("HEADERS_WITH_UNDERSCORES_ACTION: %w", err)
 		}
 	}
-	if v := os.Getenv("REQUEST_HEADERS_TIMEOUT"); v != "" {
+	if v := getenv("REQUEST_HEADERS_TIMEOUT"); v != "" {
 		d, err := time.ParseDuration(v)
 		if err != nil {
 			return fmt.Errorf("REQUEST_HEADERS_TIMEOUT: %w", err)
@@ -351,28 +357,28 @@ func loadFrontDoor(fd *frontdoor.Settings) error {
 		}
 		fd.RequestHeadersTimeout = d
 	}
-	if v := os.Getenv("MAX_REQUEST_HEADERS_KB"); v != "" {
+	if v := getenv("MAX_REQUEST_HEADERS_KB"); v != "" {
 		n, err := strconv.ParseUint(v, 10, 32)
 		if err != nil || n < 1 || n > 8192 {
 			return fmt.Errorf("MAX_REQUEST_HEADERS_KB: must be an integer 1-8192, got %q", v)
 		}
 		fd.MaxRequestHeadersKB = uint32(n)
 	}
-	if v := os.Getenv("MAX_REQUEST_HEADERS_COUNT"); v != "" {
+	if v := getenv("MAX_REQUEST_HEADERS_COUNT"); v != "" {
 		n, err := strconv.ParseUint(v, 10, 32)
 		if err != nil || n < 1 {
 			return fmt.Errorf("MAX_REQUEST_HEADERS_COUNT: must be a positive integer, got %q", v)
 		}
 		fd.MaxRequestHeadersCount = uint32(n)
 	}
-	if v := os.Getenv("TLS_MIN_VERSION"); v != "" {
+	if v := getenv("TLS_MIN_VERSION"); v != "" {
 		v = strings.TrimSpace(v)
 		if v != frontdoor.TLS12 && v != frontdoor.TLS13 {
 			return fmt.Errorf("TLS_MIN_VERSION: must be %s or %s, got %q", frontdoor.TLS12, frontdoor.TLS13, v)
 		}
 		fd.TLSMinVersion = v
 	}
-	if v := os.Getenv("TLS_CIPHER_SUITES"); v != "" {
+	if v := getenv("TLS_CIPHER_SUITES"); v != "" {
 		var suites []string
 		for _, s := range strings.Split(v, ",") {
 			if s = strings.TrimSpace(s); s != "" {
@@ -384,7 +390,7 @@ func loadFrontDoor(fd *frontdoor.Settings) error {
 		}
 		fd.TLSCipherSuites = suites
 	}
-	if v := os.Getenv("HSTS_MAX_AGE"); v != "" {
+	if v := getenv("HSTS_MAX_AGE"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil || n < 0 {
 			return fmt.Errorf("HSTS_MAX_AGE: must be a non-negative integer number of seconds, got %q (use 0 to disable)", v)
@@ -395,7 +401,7 @@ func loadFrontDoor(fd *frontdoor.Settings) error {
 		name string
 		dst  *bool
 	}{{"HSTS_INCLUDE_SUBDOMAINS", &fd.HSTS.IncludeSubDomains}, {"HSTS_PRELOAD", &fd.HSTS.Preload}} {
-		if v := os.Getenv(b.name); v != "" {
+		if v := getenv(b.name); v != "" {
 			parsed, err := strconv.ParseBool(v)
 			if err != nil {
 				return fmt.Errorf("%s: invalid bool %q: %w", b.name, v, err)
@@ -503,8 +509,8 @@ func parseTCPEntrypoints(v string) (map[string]uint32, error) {
 	return out, nil
 }
 
-func envPort(name string, def uint32) (uint32, error) {
-	v := os.Getenv(name)
+func envPort(getenv func(string) string, name string, def uint32) (uint32, error) {
+	v := getenv(name)
 	if v == "" {
 		return def, nil
 	}

@@ -241,18 +241,37 @@ func parseServices(labels map[string]string) (map[string]serviceDraft, map[strin
 }
 
 func (w *Watcher) scan(ctx context.Context) (model.Configuration, error) {
+	containers, err := w.ListContainers(ctx)
+	if err != nil {
+		return model.Configuration{}, err
+	}
+	return Discover(containers, w.defaultNetwork, w.logger), nil
+}
+
+// ListContainers lists the docker daemon's running containers once, as a
+// scan does (no event watch).
+func (w *Watcher) ListContainers(ctx context.Context) ([]container.Summary, error) {
 	containers, err := w.cli.ContainerList(ctx, container.ListOptions{})
 	if err != nil {
-		return model.Configuration{}, fmt.Errorf("listing containers: %w", err)
+		return nil, fmt.Errorf("listing containers: %w", err)
 	}
+	return containers, nil
+}
+
+// Discover turns a container list into the routing configuration a scan
+// sends: the HTTP and TCP configuration of every envoy.enable=true
+// container, plus the routers it rejected (counts per reason class, and
+// the sorted rejection records). It is the one discovery code path, shared
+// by the watcher and the check command. containers is sorted in place.
+func Discover(containers []container.Summary, defaultNetwork string, logger *slog.Logger) model.Configuration {
 	rejected := &rejectLog{counts: map[string]int{}}
 	cfg := model.Configuration{
-		HTTP: discoverCounted(containers, w.defaultNetwork, w.logger, rejected),
-		TCP:  discoverTCPCounted(containers, w.defaultNetwork, w.logger, rejected),
+		HTTP: discoverCounted(containers, defaultNetwork, logger, rejected),
+		TCP:  discoverTCPCounted(containers, defaultNetwork, logger, rejected),
 	}
 	cfg.Rejected = rejected.counts
 	cfg.Rejections = rejected.sorted()
-	return cfg, nil
+	return cfg
 }
 
 // rejectLog collects what discovery drops: per reason class, the count of

@@ -1,9 +1,11 @@
 package dockerwatch
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log/slog"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -139,4 +141,45 @@ func dumpRejections(rs []model.Rejection) string {
 		fmt.Fprintf(&b, "%s|%s|%s|%s|%s|%s\n", r.Source, r.Origin, r.Kind, r.Name, r.Reason, r.Message)
 	}
 	return b.String()
+}
+
+// TestDiscoverMatchesScan: Discover on a container list is exactly what a
+// scan of the same containers sends, and equals the separate HTTP and TCP
+// discovery passes plus their rejection log.
+func TestDiscoverMatchesScan(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	w := &Watcher{cli: &fakeDocker{containers: rejectionFixture()}, defaultNetwork: "proxy", logger: logger}
+	scanned, err := w.scan(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed, err := w.ListContainers(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	discovered := Discover(listed, "proxy", logger)
+	if !reflect.DeepEqual(scanned, discovered) {
+		t.Fatalf("scan and Discover differ:\nscan     %+v\nDiscover %+v", scanned, discovered)
+	}
+
+	log := &rejectLog{counts: map[string]int{}}
+	want := model.Configuration{
+		HTTP: discoverCounted(rejectionFixture(), "proxy", logger, log),
+		TCP:  discoverTCPCounted(rejectionFixture(), "proxy", logger, log),
+	}
+	want.Rejected, want.Rejections = log.counts, log.sorted()
+	if !reflect.DeepEqual(discovered, want) {
+		t.Fatalf("Discover = %+v, want %+v", discovered, want)
+	}
+	if len(discovered.Rejections) == 0 || discovered.Rejected[string(metrics.ReasonInvalidLabel)] == 0 {
+		t.Fatalf("fixture produced no rejections: %+v", discovered)
+	}
+}
+
+// TestListContainersError: a daemon error is wrapped, not swallowed.
+func TestListContainersError(t *testing.T) {
+	w := &Watcher{cli: &fakeDocker{listErr: fmt.Errorf("boom")}}
+	if _, err := w.ListContainers(context.Background()); err == nil || !strings.Contains(err.Error(), "listing containers: boom") {
+		t.Fatalf("err = %v", err)
+	}
 }

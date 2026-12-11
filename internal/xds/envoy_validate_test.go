@@ -1,32 +1,20 @@
 package xds_test
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/pem"
+	"context"
+	"errors"
 	"fmt"
-	"math/big"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"testing"
-	"time"
 
 	bootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
-	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	endpointv3 "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
-	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
-	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
-	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
 	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
-	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 
@@ -342,37 +330,20 @@ func runEnvoyValidate(t *testing.T, envoyBin, dir string, snap cachev3.ResourceS
 	}
 }
 
-// envoyValidate is runEnvoyValidate returning Envoy's verdict. A non-nil
-// mutate edits the bootstrap before it is written.
+// envoyValidate is runEnvoyValidate returning Envoy's verdict (an error
+// when Envoy rejected the config). A non-nil mutate edits the bootstrap
+// before it is written. See xds.EnvoyValidate.
 func envoyValidate(t *testing.T, envoyBin, dir string, snap cachev3.ResourceSnapshot, mutate func(*bootstrapv3.Bootstrap)) ([]byte, error) {
 	t.Helper()
-	certPath, keyPath := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
-	if _, err := os.Stat(certPath); err != nil {
-		writeSelfSignedCert(t, certPath, keyPath)
-	}
-	certSDS := filepath.Join(dir, "cert.yaml")
-	writeSecretFile(t, certSDS, &tlsv3.Secret{Name: "cert", Type: &tlsv3.Secret_TlsCertificate{TlsCertificate: &tlsv3.TlsCertificate{
-		CertificateChain: &corev3.DataSource{Specifier: &corev3.DataSource_Filename{Filename: certPath}},
-		PrivateKey:       &corev3.DataSource{Specifier: &corev3.DataSource_Filename{Filename: keyPath}},
-	}}})
-
-	bootstrap := staticBootstrap(t, snap, certSDS)
-	if mutate != nil {
-		mutate(bootstrap)
-	}
-	out, err := protojson.MarshalOptions{Indent: "  "}.Marshal(bootstrap)
+	res, err := xds.EnvoyValidate(context.Background(), envoyBin, dir, snap, mutate)
 	if err != nil {
-		t.Fatalf("marshal bootstrap: %v", err)
+		t.Fatalf("envoy validate: %v\n%s", err, res.Output)
 	}
-	bootstrapPath := filepath.Join(dir, "bootstrap.json")
-	if err := os.WriteFile(bootstrapPath, out, 0o644); err != nil {
-		t.Fatal(err)
+	t.Logf("envoy --mode validate -c %s:\n%s", res.BootstrapPath, res.Output)
+	if !res.Passed {
+		return res.Output, errors.New("envoy rejected the configuration")
 	}
-
-	cmd := exec.Command(envoyBin, "--mode", "validate", "-c", bootstrapPath, "--log-level", "warn")
-	res, err := cmd.CombinedOutput()
-	t.Logf("envoy --mode validate -c %s:\n%s", bootstrapPath, res)
-	return res, err
+	return res.Output, nil
 }
 
 func envPort(t *testing.T, name string, def uint32) uint32 {
@@ -388,121 +359,11 @@ func envPort(t *testing.T, name string, def uint32) uint32 {
 	return uint32(n)
 }
 
-// staticBootstrap turns an xDS snapshot into a static bootstrap: RDS
-// references are replaced by the route configuration inline, EDS clusters
-// become STATIC with their load assignment, and the listener certificate is
-// read from certSDS instead of the ACME SDS cluster.
-func staticBootstrap(t *testing.T, snap cachev3.ResourceSnapshot, certSDS string) *bootstrapv3.Bootstrap {
-	t.Helper()
-	routes := snap.GetResources(resourcev3.RouteType)
-	endpoints := snap.GetResources(resourcev3.EndpointType)
-	static := &bootstrapv3.Bootstrap_StaticResources{}
-
-	for name, res := range snap.GetResources(resourcev3.ListenerType) {
-		l := proto.Clone(res).(*listenerv3.Listener)
-		for _, fc := range l.FilterChains {
-			for _, f := range fc.Filters {
-				if !f.GetTypedConfig().MessageIs(&hcmv3.HttpConnectionManager{}) {
-					continue // e.g. a TCP router's tcp_proxy
-				}
-				hcm := &hcmv3.HttpConnectionManager{}
-				mustUnmarshal(t, f.GetTypedConfig(), hcm)
-				if rds := hcm.GetRds(); rds != nil {
-					rc, ok := routes[rds.RouteConfigName].(*routev3.RouteConfiguration)
-					if !ok {
-						t.Fatalf("listener %s references missing route config %q", name, rds.RouteConfigName)
-					}
-					hcm.RouteSpecifier = &hcmv3.HttpConnectionManager_RouteConfig{RouteConfig: rc}
-				}
-				f.ConfigType = &listenerv3.Filter_TypedConfig{TypedConfig: mustMarshal(t, hcm)}
-			}
-			if ts := fc.TransportSocket; ts != nil {
-				tlsCtx := &tlsv3.DownstreamTlsContext{}
-				mustUnmarshal(t, ts.GetTypedConfig(), tlsCtx)
-				for _, sds := range tlsCtx.GetCommonTlsContext().GetTlsCertificateSdsSecretConfigs() {
-					sds.SdsConfig = fileConfigSource(certSDS)
-				}
-				ts.ConfigType = &corev3.TransportSocket_TypedConfig{TypedConfig: mustMarshal(t, tlsCtx)}
-			}
-		}
-		static.Listeners = append(static.Listeners, l)
-	}
-
-	for name, res := range snap.GetResources(resourcev3.ClusterType) {
-		c := proto.Clone(res).(*clusterv3.Cluster)
-		if c.GetType() == clusterv3.Cluster_EDS {
-			cla, ok := endpoints[name].(*endpointv3.ClusterLoadAssignment)
-			if !ok {
-				t.Fatalf("EDS cluster %s has no endpoints", name)
-			}
-			c.ClusterDiscoveryType = &clusterv3.Cluster_Type{Type: clusterv3.Cluster_STATIC}
-			c.EdsClusterConfig = nil
-			c.LoadAssignment = cla
-		}
-		static.Clusters = append(static.Clusters, c)
-	}
-
-	return &bootstrapv3.Bootstrap{
-		Node: &corev3.Node{Id: "envoy-validate", Cluster: "envoy-validate"},
-		Admin: &bootstrapv3.Admin{Address: &corev3.Address{Address: &corev3.Address_SocketAddress{SocketAddress: &corev3.SocketAddress{
-			Address: "127.0.0.1", PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: 0},
-		}}}},
-		StaticResources: static,
-	}
-}
-
-func fileConfigSource(path string) *corev3.ConfigSource {
-	return &corev3.ConfigSource{
-		ResourceApiVersion:    corev3.ApiVersion_V3,
-		ConfigSourceSpecifier: &corev3.ConfigSource_PathConfigSource{PathConfigSource: &corev3.PathConfigSource{Path: path}},
-	}
-}
-
 func writeGenericSecret(t *testing.T, path, name, value string) {
 	t.Helper()
-	writeSecretFile(t, path, &tlsv3.Secret{Name: name, Type: &tlsv3.Secret_GenericSecret{GenericSecret: &tlsv3.GenericSecret{
+	if err := xds.WriteSecretFile(path, &tlsv3.Secret{Name: name, Type: &tlsv3.Secret_GenericSecret{GenericSecret: &tlsv3.GenericSecret{
 		Secret: &corev3.DataSource{Specifier: &corev3.DataSource_InlineString{InlineString: value}},
-	}}})
-}
-
-// writeSecretFile writes a file-based SDS resource (the {resources: [...]}
-// discovery-response shape Envoy's path config source reads; JSON is YAML).
-func writeSecretFile(t *testing.T, path string, s *tlsv3.Secret) {
-	t.Helper()
-	b, err := protojson.Marshal(mustMarshal(t, s))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(`{"resources":[`+string(b)+`]}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func writeSelfSignedCert(t *testing.T, certPath, keyPath string) {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "*.example.com"},
-		DNSNames:     []string{"*.example.com", "example.com"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+	}}}); err != nil {
 		t.Fatal(err)
 	}
 }

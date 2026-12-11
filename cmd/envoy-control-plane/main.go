@@ -24,6 +24,7 @@ import (
 	"github.com/bryanpfremm/envoy-control-plane/internal/infoserver"
 	"github.com/bryanpfremm/envoy-control-plane/internal/metrics"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
+	"github.com/bryanpfremm/envoy-control-plane/internal/pipeline"
 	"github.com/bryanpfremm/envoy-control-plane/internal/sso"
 	"github.com/bryanpfremm/envoy-control-plane/internal/staticconfig"
 	"github.com/bryanpfremm/envoy-control-plane/internal/xds"
@@ -111,21 +112,7 @@ func run(logger *slog.Logger) error {
 	// sso-labeled routers.
 	ssoLoader := sso.NewLoader(cfg.SSOConfigPath, logger)
 
-	snapCfg := xds.Config{
-		BaseDomain:             cfg.BaseDomain,
-		HTTPPort:               cfg.HTTPPort,
-		HTTPSPort:              cfg.HTTPSPort,
-		CertSecretName:         cfg.CertSecretName,
-		ACMESDSClusterName:     cfg.ACMESDSClusterName,
-		TCPEntrypoints:         cfg.TCPEntrypoints,
-		DefaultTCPEntrypoint:   cfg.DefaultTCPEntrypoint,
-		HTTPEntrypoints:        cfg.HTTPEntrypoints,
-		DefaultHTTPEntrypoint:  cfg.DefaultHTTPEntrypoint,
-		DefaultHTTPEntrypoints: cfg.DefaultHTTPEntrypoints,
-		FrontDoor:              &cfg.FrontDoor,
-		AccessLog:              &cfg.AccessLog,
-		Logger:                 logger,
-	}
+	snapCfg := pipeline.SnapshotConfig(&cfg, logger)
 
 	var infoSrv *infoserver.Server
 	if cfg.InfoEndpointEnabled {
@@ -145,42 +132,26 @@ func run(logger *slog.Logger) error {
 
 	applyUpdate := func(dockerConfig model.Configuration) error {
 		start := time.Now()
-		// routers collects this build's accepted/rejected router counts
-		// and rejection records: the static-config and docker-discovery
-		// rejections that never reach the build, plus what Merge and the
-		// build itself drop.
-		routers := &routerAccounting{RouterCounts: &metrics.RouterCounts{}}
 		staticRoutes, rejected, staticErr := staticReloader.Current()
-		routers.RoutersRejected(metrics.SourceStatic, metrics.ReasonStaticConfig, len(rejected))
-		for _, r := range rejected {
-			routers.RouterRejectedRecord(r.Record())
-		}
-		// A failed reload is a file, not a router: it shows on the info
-		// page but is not counted in routers_rejected.
-		if rec := staticconfig.FileRejection(cfg.StaticConfigPath, staticErr); rec != nil {
-			routers.records = append(routers.records, *rec)
-		}
-		for reason, n := range dockerConfig.Rejected {
-			routers.RoutersRejected(metrics.SourceDocker, metrics.Reason(reason), n)
-		}
-		routers.records = append(routers.records, dockerConfig.Rejections...)
-		merged := xds.MergeObserved(dockerConfig.HTTP.Routes, staticRoutes, logger, routers)
-		httpConfig := model.HTTPConfiguration{Routes: merged, Services: dockerConfig.HTTP.Services, Middlewares: dockerConfig.HTTP.Middlewares}
-		buildCfg := snapCfg
-		buildCfg.SSO = ssoLoader.Current()
-		buildCfg.Routers = routers
-		snap, err := xds.BuildSnapshotForConfigWithTCP("", httpConfig, dockerConfig.TCP, buildCfg)
+		res, err := pipeline.Build(snapCfg, pipeline.Inputs{
+			Docker:         dockerConfig,
+			StaticRoutes:   staticRoutes,
+			StaticRejected: rejected,
+			StaticFile:     staticconfig.FileRejection(cfg.StaticConfigPath, staticErr),
+			SSO:            ssoLoader.Current(),
+		}, logger)
 		if err != nil {
 			m.ObserveBuild(time.Since(start), false)
 			return fmt.Errorf("building snapshot: %w", err)
 		}
+		snap, merged := res.Snapshot, res.Merged
 		version, published, err := publisher.Publish(ctx, snap)
 		m.ObserveBuild(time.Since(start), err == nil)
 		if err != nil {
 			return fmt.Errorf("publishing snapshot: %w", err)
 		}
 		m.ObservePublish(version, published, xds.ResourceCounts(snap), time.Now())
-		m.ObserveRouters(routers.RouterCounts)
+		m.ObserveRouters(res.Routers)
 		if published {
 			logger.Info("published snapshot", "version", version, "routes", len(merged), "tcp_routers", len(dockerConfig.TCP.Routers))
 		} else {
@@ -191,7 +162,7 @@ func run(logger *slog.Logger) error {
 		// ones: route metadata that never reaches Envoy (e.g. the origin
 		// container name after a rename) still shows up.
 		if infoSrv != nil {
-			infoSrv.Update(buildInfoView(cfg, merged, routers.records, version))
+			infoSrv.Update(buildInfoView(cfg, merged, res.Rejections, version))
 		}
 		return nil
 	}
@@ -359,18 +330,6 @@ func (l buildLoop) run(last model.Configuration) {
 			}
 		}
 	}
-}
-
-// routerAccounting is one build's router accounting: the counts for the
-// routers_rejected/routers_accepted metrics, plus the rejection records
-// (xds.RejectionObserver) for the info page.
-type routerAccounting struct {
-	*metrics.RouterCounts
-	records []model.Rejection
-}
-
-func (a *routerAccounting) RouterRejectedRecord(rec model.Rejection) {
-	a.records = append(a.records, rec)
 }
 
 // buildInfoView converts the current merged route map and the build's

@@ -172,6 +172,9 @@ func buildTCPResources(tcpCfg model.TCPConfiguration, cfg Config, logger *slog.L
 
 	if report != nil {
 		report.tcpAccepted += len(served)
+		for name := range served {
+			report.publishedTCP = append(report.publishedTCP, name)
+		}
 		for _, name := range routerNames {
 			r := tcpCfg.Routers[name]
 			rec := model.Rejection{Source: string(metrics.SourceDocker), Origin: r.Origin, Kind: model.KindTCPRouter, Name: name}
