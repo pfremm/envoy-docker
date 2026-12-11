@@ -124,13 +124,23 @@ func (c *Callbacks) OnDeltaStreamClosed(id int64, _ *corev3.Node) {
 }
 
 // OnStreamRequest is called for every state-of-the-world DiscoveryRequest
-// Envoy sends: one with an error detail NACKs the response named by its
-// nonce, one with just a nonce ACKs it.
+// Envoy sends, before the server hands it to the cache: one with an error
+// detail NACKs the response named by its nonce, one with just a nonce ACKs
+// it.
+//
+// A NACK carries the last *accepted* version, which differs from the
+// snapshot's, so the snapshot cache would re-send the rejected snapshot at
+// once and Envoy would NACK it again, in a tight loop. A NACK of a known
+// response therefore has its version_info rewritten to the rejected
+// version (after the tracker recorded the original): the cache then holds
+// the watch until the next snapshot is published, and still answers at
+// once if the snapshot already moved on. Envoy keeps serving its last
+// accepted config of that type meanwhile.
 func (c *Callbacks) OnStreamRequest(id int64, req *discoverygrpc.DiscoveryRequest) error {
 	if c == nil {
 		return nil
 	}
-	c.acks.Request(id, false, Request{
+	rejected, hold := c.acks.Request(id, false, Request{
 		NodeID:        req.GetNode().GetId(),
 		HasNode:       req.GetNode() != nil,
 		TypeURL:       req.GetTypeUrl(),
@@ -139,6 +149,9 @@ func (c *Callbacks) OnStreamRequest(id int64, req *discoverygrpc.DiscoveryReques
 		ErrorDetail:   req.GetErrorDetail().GetMessage(),
 		Nack:          req.GetErrorDetail() != nil,
 	})
+	if hold {
+		req.VersionInfo = rejected
+	}
 	return nil
 }
 
@@ -152,7 +165,9 @@ func (c *Callbacks) OnStreamResponse(_ context.Context, id int64, _ *discoverygr
 }
 
 // OnStreamDeltaRequest is called for every DeltaDiscoveryRequest Envoy
-// sends, classified exactly as in OnStreamRequest.
+// sends, classified exactly as in OnStreamRequest. Delta requests need no
+// rewrite: the delta server records what it sent as delivered, so a NACK
+// finds nothing new to send and the cache holds the watch on its own.
 func (c *Callbacks) OnStreamDeltaRequest(id int64, req *discoverygrpc.DeltaDiscoveryRequest) error {
 	if c == nil {
 		return nil

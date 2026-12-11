@@ -219,6 +219,8 @@ type ackEvent struct {
 	// one. Both are false for types past maxTypesPerNode. repeat: a NACK
 	// identical (version and error) to the one before it.
 	recovered, nackingStarted, repeat bool
+	// found: the nonce named a response the stream still remembers.
+	found bool
 	// evicted lists the type URLs an evicted node was still NACKing.
 	evicted                         []string
 	node, typeURL                   string
@@ -229,9 +231,15 @@ type ackEvent struct {
 // carrying an error detail NACKs the response named by its nonce, one
 // with a nonce and no error ACKs it, and an initial request (no nonce) is
 // neither.
-func (t *AckTracker) Request(id int64, delta bool, req Request) {
+//
+// For a state-of-the-world NACK of a response the stream still remembers,
+// it returns the rejected version and hold true: the caller should present
+// that version to the cache as the request's version_info (see
+// Callbacks.OnStreamRequest), so the cache holds the watch until the next
+// snapshot instead of re-sending the rejected one at once.
+func (t *AckTracker) Request(id int64, delta bool, req Request) (rejected string, hold bool) {
 	if t == nil {
-		return
+		return "", false
 	}
 	ev := t.request(id, delta, req)
 	for _, typeURL := range ev.evicted {
@@ -239,22 +247,25 @@ func (t *AckTracker) Request(id int64, delta bool, req Request) {
 	}
 	switch ev.kind {
 	case kindNack:
-		// The server answers a NACK with the current snapshot at once, so
-		// Envoy can NACK the same version over and over until a new one
-		// is published: only the first of a run is an error.
+		hold = !delta && ev.found
+		// Envoy NACKs the same version again only if it is sent again
+		// (a reconnect, or an unknown nonce): only the first of a run is
+		// an error.
 		level := slog.LevelError
 		if ev.repeat {
 			level = slog.LevelDebug
 		}
 		t.logger.Log(context.Background(), level, "envoy rejected xds config (NACK)",
 			"node", ev.node, "type", ev.typeURL, "rejected_version", ev.version,
-			"nonce", ev.nonce, "accepted_version", ev.accepted, "error", ev.error)
+			"nonce", ev.nonce, "accepted_version", ev.accepted, "error", ev.error,
+			"held_until_next_snapshot", hold)
 		if t.observer != nil {
 			t.observer.XDSNack(ev.typeURL)
 		}
 		if ev.nackingStarted {
 			t.notifyNacking(ev.typeURL, true)
 		}
+		return ev.version, hold
 	case kindAck:
 		if ev.recovered {
 			t.logger.Info("envoy accepted xds config after NACK",
@@ -268,6 +279,7 @@ func (t *AckTracker) Request(id int64, delta bool, req Request) {
 			t.observer.XDSAck(ev.typeURL)
 		}
 	}
+	return "", false
 }
 
 func (t *AckTracker) notifyNacking(typeURL string, nacking bool) {
@@ -321,7 +333,7 @@ func (t *AckTracker) request(id int64, delta bool, req Request) ackEvent {
 		// not tracked per type.
 	}
 
-	ev.node, ev.typeURL, ev.nonce = s.node, typeURL, req.ResponseNonce
+	ev.node, ev.typeURL, ev.nonce, ev.found = s.node, typeURL, req.ResponseNonce, found
 	if req.Nack {
 		ev.kind, ev.version, ev.accepted = kindNack, version, req.VersionInfo
 		ev.error = truncate(req.ErrorDetail, maxErrorLen)

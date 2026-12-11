@@ -1878,13 +1878,28 @@ node is the `node.id` from the stream's first request.
 **Logs.** Every NACK is logged at `ERROR`:
 
 ```
-level=ERROR msg="envoy rejected xds config (NACK)" node=envoy type=type.googleapis.com/envoy.config.listener.v3.Listener rejected_version=6c1f… nonce=12 accepted_version=a83d… error="…Envoy's validation message…"
+level=ERROR msg="envoy rejected xds config (NACK)" node=envoy type=type.googleapis.com/envoy.config.listener.v3.Listener rejected_version=6c1f… nonce=12 accepted_version=a83d… error="…Envoy's validation message…" held_until_next_snapshot=true
 ```
 
-The xDS server answers a NACK by re-sending the current snapshot, so until
-a fixed snapshot is published Envoy may NACK the same version repeatedly:
-a NACK identical to the previous one for that node and type (same rejected
-version and error) logs at `DEBUG` (it is still counted). The first ACK of
+**After a NACK.** Envoy keeps serving its last accepted config of that type.
+The control plane does **not** re-send the rejected snapshot: it holds that
+type for that node until the next snapshot is published, then sends it at
+once (if a newer snapshot was already published by the time the NACK
+arrives, it is sent immediately). `held_until_next_snapshot=true` on the
+`ERROR` line says so. (A state-of-the-world NACK carries the last accepted
+version, which go-control-plane's snapshot cache would otherwise treat as
+"out of date" and answer with the same rejected snapshot, in a loop of
+thousands of NACKs per second.) The hold needs the rejected version, i.e.
+a nonce the control plane still remembers; for an unknown nonce
+(`held_until_next_snapshot=false`, rare) the cache re-sends the current
+snapshot as before. Delta xDS needs no hold: its server treats what it sent
+as delivered, so a NACK gets no re-send. The bundled bootstraps use
+state-of-the-world ADS.
+
+Envoy NACKs the same version again only when it is sent again (e.g. after a
+reconnect): a NACK identical to the previous one for that node and type
+(same rejected version and error) logs at `DEBUG`. `envoy_cp_xds_nack_total`
+counts one per NACK received, repeats included. The first ACK of
 that node and type after a NACK logs `INFO` `envoy accepted xds config after
 NACK`; other ACKs log only at `DEBUG`. Envoy's
 error message is the place to look for the offending field. A NACK's cause

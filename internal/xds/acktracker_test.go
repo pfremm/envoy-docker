@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	discoverygrpc "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
 	"github.com/envoyproxy/go-control-plane/pkg/cache/types"
@@ -20,6 +21,7 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/bryanpfremm/envoy-control-plane/internal/metrics"
 )
@@ -595,4 +597,238 @@ func metricValue(t *testing.T, reg *prometheus.Registry, name string, labels map
 		}
 	}
 	return 0, false
+}
+
+func TestCallbacksRewriteNackVersionToHoldWatch(t *testing.T) {
+	logs := &syncBuffer{}
+	cb := NewCallbacks(slog.New(slog.NewTextHandler(logs, nil)), nil, nil)
+	ctx := context.Background()
+	if err := cb.OnStreamOpen(ctx, 1, ""); err != nil {
+		t.Fatal(err)
+	}
+	nack := &status.Status{Code: 3, Message: "bad"}
+	send := func(req *discoverygrpc.DiscoveryRequest) *discoverygrpc.DiscoveryRequest {
+		t.Helper()
+		req.TypeUrl = resourcev3.RouteType
+		if err := cb.OnStreamRequest(1, req); err != nil {
+			t.Fatal(err)
+		}
+		return req
+	}
+	send(&discoverygrpc.DiscoveryRequest{Node: &corev3.Node{Id: "edge"}})
+	cb.OnStreamResponse(ctx, 1, nil, &discoverygrpc.DiscoveryResponse{TypeUrl: resourcev3.RouteType, Nonce: "1", VersionInfo: "v1"})
+
+	// ACK: untouched.
+	if req := send(&discoverygrpc.DiscoveryRequest{VersionInfo: "v1", ResponseNonce: "1"}); req.GetVersionInfo() != "v1" {
+		t.Fatalf("ACK version rewritten to %q", req.GetVersionInfo())
+	}
+
+	// NACK of a known nonce: rewritten to the rejected version, while the
+	// tracker keeps the accepted one.
+	cb.OnStreamResponse(ctx, 1, nil, &discoverygrpc.DiscoveryResponse{TypeUrl: resourcev3.RouteType, Nonce: "2", VersionInfo: "v2"})
+	if req := send(&discoverygrpc.DiscoveryRequest{VersionInfo: "v1", ResponseNonce: "2", ErrorDetail: nack}); req.GetVersionInfo() != "v2" {
+		t.Fatalf("NACK version = %q, want the rejected v2", req.GetVersionInfo())
+	}
+	st := cb.AckStates()[0]
+	if !st.Nacked || st.NackedVersion != "v2" || st.AckedVersion != "v1" {
+		t.Fatalf("state = %+v", st)
+	}
+	if !strings.Contains(logs.String(), "accepted_version=v1") || !strings.Contains(logs.String(), "held_until_next_snapshot=true") {
+		t.Fatalf("NACK log:\n%s", logs)
+	}
+
+	// NACK of an unknown nonce: untouched (the cache re-sends, as before).
+	if req := send(&discoverygrpc.DiscoveryRequest{VersionInfo: "v1", ResponseNonce: "99", ErrorDetail: nack}); req.GetVersionInfo() != "v1" {
+		t.Fatalf("unknown-nonce NACK version rewritten to %q", req.GetVersionInfo())
+	}
+	if !strings.Contains(logs.String(), "held_until_next_snapshot=false") {
+		t.Fatalf("unknown-nonce NACK log:\n%s", logs)
+	}
+
+	// Delta: never rewritten.
+	if err := cb.OnDeltaStreamOpen(ctx, 1, ""); err != nil {
+		t.Fatal(err)
+	}
+	cb.OnStreamDeltaResponse(1, nil, &discoverygrpc.DeltaDiscoveryResponse{TypeUrl: resourcev3.RouteType, Nonce: "1", SystemVersionInfo: "v2"})
+	dreq := &discoverygrpc.DeltaDiscoveryRequest{Node: &corev3.Node{Id: "edge"}, TypeUrl: resourcev3.RouteType, ResponseNonce: "1", ErrorDetail: nack}
+	want := proto.Clone(dreq)
+	if err := cb.OnStreamDeltaRequest(1, dreq); err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(dreq, want) {
+		t.Fatalf("delta request modified: %v", dreq)
+	}
+}
+
+// holdTestServer starts an ADS server with tracking callbacks and a
+// one-cluster snapshot at version.
+func holdTestServer(t *testing.T, logs *syncBuffer) (*Server, string, func(version string)) {
+	t.Helper()
+	logger := slog.New(slog.NewTextHandler(logs, nil))
+	s := NewServerWithCallbacks(logger, NewCallbacks(logger, nil, nil))
+	setSnap := func(version string) {
+		t.Helper()
+		snap, err := cachev3.NewSnapshot(version, map[resourcev3.Type][]types.Resource{
+			resourcev3.ClusterType: {&clusterv3.Cluster{Name: "c-" + version}},
+		})
+		if err != nil {
+			t.Fatalf("new snapshot: %v", err)
+		}
+		if err := s.SetSnapshot(context.Background(), snap); err != nil {
+			t.Fatalf("set snapshot: %v", err)
+		}
+	}
+	setSnap("v1")
+	addr, serveErrCh := startTestServer(t, s)
+	t.Cleanup(func() { assertStopsWithin(t, s, serveErrCh, 200*time.Millisecond, 2*time.Second) })
+	return s, addr, setSnap
+}
+
+// recvLoop forwards every message received on a stream to a channel.
+func recvLoop[T any](recv func() (T, error)) <-chan T {
+	ch := make(chan T, 16)
+	go func() {
+		defer close(ch)
+		for {
+			m, err := recv()
+			if err != nil {
+				return
+			}
+			ch <- m
+		}
+	}()
+	return ch
+}
+
+func expectNone[T any](t *testing.T, ch <-chan T, d time.Duration) {
+	t.Helper()
+	select {
+	case m, ok := <-ch:
+		if ok {
+			t.Fatalf("unexpected response within %v: %v", d, m)
+		}
+		t.Fatal("stream closed")
+	case <-time.After(d):
+	}
+}
+
+func expectOne[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case m, ok := <-ch:
+		if !ok {
+			t.Fatal("stream closed")
+		}
+		return m
+	case <-time.After(2 * time.Second):
+		t.Fatal("no response within 2s")
+	}
+	var zero T
+	return zero
+}
+
+// TestNackHoldsWatchUntilNextSnapshot reproduces the NACK loop against the
+// real go-control-plane server: a NACK of the current snapshot must not be
+// answered with the same snapshot, only with the next one.
+func TestNackHoldsWatchUntilNextSnapshot(t *testing.T) {
+	logs := &syncBuffer{}
+	_, addr, setSnap := holdTestServer(t, logs)
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream, err := discoverygrpc.NewAggregatedDiscoveryServiceClient(conn).StreamAggregatedResources(ctx)
+	if err != nil {
+		t.Fatalf("open ADS stream: %v", err)
+	}
+	responses := recvLoop(stream.Recv)
+	send := func(req *discoverygrpc.DiscoveryRequest) {
+		t.Helper()
+		req.TypeUrl = resourcev3.ClusterType
+		if err := stream.Send(req); err != nil {
+			t.Fatalf("send: %v", err)
+		}
+	}
+	recv := func(want string) *discoverygrpc.DiscoveryResponse {
+		t.Helper()
+		r := expectOne(t, responses)
+		if r.GetVersionInfo() != want {
+			t.Fatalf("response version = %q, want %q", r.GetVersionInfo(), want)
+		}
+		return r
+	}
+	nack := func(r *discoverygrpc.DiscoveryResponse, accepted string) {
+		t.Helper()
+		send(&discoverygrpc.DiscoveryRequest{VersionInfo: accepted, ResponseNonce: r.GetNonce(), ErrorDetail: &status.Status{Code: 3, Message: "rejected"}})
+	}
+
+	send(&discoverygrpc.DiscoveryRequest{Node: &corev3.Node{Id: "edge-1"}})
+	r1 := recv("v1")
+	send(&discoverygrpc.DiscoveryRequest{VersionInfo: "v1", ResponseNonce: r1.GetNonce()})
+
+	// v2 is rejected: the watch is held, nothing is re-sent.
+	setSnap("v2")
+	nack(recv("v2"), "v1")
+	expectNone(t, responses, 300*time.Millisecond)
+	if !strings.Contains(logs.String(), "held_until_next_snapshot=true") {
+		t.Fatalf("hold not logged:\n%s", logs)
+	}
+
+	// The next snapshot is sent as soon as it is published.
+	setSnap("v3")
+	r3 := recv("v3")
+
+	// v3 is rejected too, but the snapshot moved on to v4 before the NACK
+	// arrived: v4 is sent at once.
+	setSnap("v4")
+	nack(r3, "v1")
+	r4 := recv("v4")
+	send(&discoverygrpc.DiscoveryRequest{VersionInfo: "v4", ResponseNonce: r4.GetNonce()})
+	expectNone(t, responses, 100*time.Millisecond)
+}
+
+// TestDeltaNackDoesNotLoop checks the delta server needs no rewrite: it
+// treats what it sent as delivered, so a NACK gets no re-send.
+func TestDeltaNackDoesNotLoop(t *testing.T) {
+	logs := &syncBuffer{}
+	_, addr, setSnap := holdTestServer(t, logs)
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream, err := discoverygrpc.NewAggregatedDiscoveryServiceClient(conn).DeltaAggregatedResources(ctx)
+	if err != nil {
+		t.Fatalf("open delta ADS stream: %v", err)
+	}
+	responses := recvLoop(stream.Recv)
+	send := func(req *discoverygrpc.DeltaDiscoveryRequest) {
+		t.Helper()
+		req.TypeUrl = resourcev3.ClusterType
+		if err := stream.Send(req); err != nil {
+			t.Fatalf("send: %v", err)
+		}
+	}
+
+	send(&discoverygrpc.DeltaDiscoveryRequest{Node: &corev3.Node{Id: "edge-1"}})
+	r1 := expectOne(t, responses)
+	send(&discoverygrpc.DeltaDiscoveryRequest{ResponseNonce: r1.GetNonce()})
+
+	setSnap("v2")
+	r2 := expectOne(t, responses)
+	if len(r2.GetResources()) != 1 || r2.GetResources()[0].GetName() != "c-v2" {
+		t.Fatalf("delta response = %v", r2)
+	}
+	send(&discoverygrpc.DeltaDiscoveryRequest{ResponseNonce: r2.GetNonce(), ErrorDetail: &status.Status{Code: 3, Message: "rejected"}})
+	expectNone(t, responses, 300*time.Millisecond)
+
+	setSnap("v3")
+	if r3 := expectOne(t, responses); len(r3.GetResources()) != 1 || r3.GetResources()[0].GetName() != "c-v3" {
+		t.Fatalf("delta response after new snapshot = %v", r3)
+	}
 }
