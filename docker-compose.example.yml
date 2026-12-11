@@ -81,6 +81,9 @@ services:
       # XDS_TLS_KEY_FILE: /etc/envoy-control-plane/xds/server.key
       # XDS_TLS_CLIENT_CA_FILE: /etc/envoy-control-plane/xds/ca.crt
     volumes:
+      # The static routes file hot-reloads. A single-file mount misses
+      # saves that rename a new file over it on the host: mount a
+      # directory instead for reliable reloads (docs/LABELS.md).
       - ./config/static-routes.example.yaml:/etc/envoy-control-plane/static-routes.yaml:ro
       - ./config/sso.example.yaml:/etc/envoy-control-plane/sso.yaml:ro
       # xDS mTLS server certificate, key and client CA (readable by uid

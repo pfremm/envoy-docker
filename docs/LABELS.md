@@ -696,9 +696,41 @@ successful build.
 ## Static YAML config
 
 For non-Docker backends, routes can be declared in a YAML file (path from
-the `STATIC_CONFIG_PATH` environment variable; empty means none). The file
-is read once at startup. On a subdomain collision, a static route wins over a
-Docker-discovered one.
+the `STATIC_CONFIG_PATH` environment variable; empty means none). On a
+subdomain collision, a static route wins over a Docker-discovered one.
+
+**Hot reload.** Edits apply without a restart. The control plane watches the
+file's parent directory (not the file itself), so an in-place write, an
+atomic replace (write a temp file, rename it over), an editor's save dance
+and a Kubernetes ConfigMap `..data` symlink swap are all seen; when the path
+is a symlink into another directory, that directory is watched too. Bursts
+of events are debounced (250ms). As a fallback the file is also re-checked
+on every docker scan (each docker event and every `RESYNC_INTERVAL`), which
+covers mounts where file system notifications never fire. A change triggers
+a normal snapshot rebuild; unchanged content (same bytes) is a no-op, and a
+rebuild that produces the same resources is not re-pushed to Envoy.
+
+- A broken file **at startup** is still fatal: the control plane exits
+  (see [Static config validation](#static-config-validation)).
+- A broken, unreadable or deleted file **on reload** keeps the last good
+  routes. It logs `static config reload failed, keeping last good config`
+  at error level (once per distinct error, not on every resync), sets
+  `envoy_cp_static_config_last_reload_success` to `0`, and adds a `file`
+  kind row to the info page / [`/api/state`](#info-state) rejections
+  (origin: the path; message:
+  `reload failed, keeping last good config: <error>`). Once the file is
+  fixed it reloads automatically and the row disappears.
+- Per-router rejections (`rejecting static router`) are re-evaluated on
+  every successful reload.
+
+**Docker single-file bind mounts.** A bind mount of a single file
+(`./static.yaml:/etc/envoy-cp/static.yaml:ro`) pins the file's inode: an
+editor or tool that saves by renaming a new file over it on the host leaves
+the container seeing the old content until a restart. Mount the directory
+instead (`./static:/etc/envoy-cp/static:ro`, with
+`STATIC_CONFIG_PATH=/etc/envoy-cp/static/routes.yaml`) for reliable reloads.
+In-place writes to a single-file mount are picked up, at worst on the next
+resync.
 
 ```yaml
 routers:
@@ -825,7 +857,9 @@ Errors are either per-router or fatal for the whole file:
   not a boolean, and an `sso` that is a mapping or a list. The router is left out and logged at error level
   (`rejecting static router`, with its `origin` as `<path>[<index>]`, its
   `subdomain` and the reason). The other routers in the file still load.
-- **Fatal for the whole file** (the control plane does not start): an
+- **Fatal for the whole file** (at startup the control plane does not
+  start; on a reload the last good routes are kept, see
+  [Hot reload](#static-yaml-config)): an
   unreadable file, a YAML syntax error, a router that is not a mapping, a
   missing `subdomain`, a missing `port` or one of the wrong type, missing or
   empty `addresses`, and duplicate subdomains. A rejected router still claims
@@ -1806,7 +1840,7 @@ plane's log line for it.
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `envoy_cp_snapshot_builds_total` | counter | — | Snapshot build attempts: the startup static-only build plus one per docker scan (event-driven or `RESYNC_INTERVAL`). |
+| `envoy_cp_snapshot_builds_total` | counter | — | Snapshot build attempts: the startup static-only build plus one per docker scan (event-driven or `RESYNC_INTERVAL`) and one per static routes file change. |
 | `envoy_cp_snapshot_build_failures_total` | counter | — | Build attempts that failed to build or publish (the previous snapshot stays live). |
 | `envoy_cp_snapshot_build_duration_seconds` | histogram | — | Time to build and publish one update (buckets 1 ms – 10 s). |
 | `envoy_cp_snapshot_publishes_total` | counter | `result`: `published`, `unchanged` | Successful builds: `published` pushed a changed snapshot to Envoy; `unchanged` had the same content hash and was not re-pushed (see snapshot versioning). |
@@ -1821,6 +1855,8 @@ plane's log line for it.
 | `envoy_cp_xds_nacked` | gauge | `type`: as above | Envoy nodes whose latest response of that type was NACKed and not yet superseded by an ACK, i.e. nodes still running an older config. |
 | `envoy_cp_docker_last_successful_scan_timestamp_seconds` | gauge | — | Unix time of the last successful full container list. Alert when it falls far behind `RESYNC_INTERVAL`. |
 | `envoy_cp_docker_events_total` | counter | `action` | Docker events received, by action: `start`, `stop`, `die`, `kill`, `restart`, `pause`, `unpause`, `create`, `destroy`, `rename`, `update`, `health_status`, `attach`, `detach`, `commit`, `copy`, `export`, `oom`, `resize`, `top`, `connect`, `disconnect`, `exec_create`, `exec_start`, `exec_die`, `exec_detach`; the `: <detail>` suffix is dropped (`health_status: unhealthy` counts as `health_status`) and anything else is `other`. |
+| `envoy_cp_static_config_reloads_total` | counter | `result`: `success`, `failure` | Static routes file reloads: `success` re-parsed changed content (or recovered from a failure); `failure` is a new reload error, the last good routes stay live. Unchanged content and a repeat of the pending error are not counted. |
+| `envoy_cp_static_config_last_reload_success` | gauge | — | `1` when the latest static routes file (re)load succeeded (also with no `STATIC_CONFIG_PATH`), `0` while a failed reload keeps the last good routes. |
 
 The Go runtime (`go_*`) and process (`process_*`) collectors are exported
 too. The routers gauges are gauges, not counters, because every rebuild
@@ -1838,7 +1874,7 @@ Rejection reason classes:
 | `conflict` | A duplicate router name across containers (HTTP or TCP); a replica of the same router with an incompatible definition; a docker router whose subdomain a static route already claims; conflicting forwardauth or `ipstrategy` settings; a recursive `errors` middleware; a TCP router whose SNI match overlaps a higher-precedence router's on every entrypoint it selects. |
 | `sso` | An `.sso` / static `sso` profile that cannot be applied (no `SSO_CONFIG_PATH`, the file failed to load, or the profile is unknown or invalid). |
 | `unknown_entrypoint` | A router whose `.entrypoints` select no configured HTTP/TCP entrypoint (or a TCP router with no `.entrypoints` and no `TCP_DEFAULT_ENTRYPOINT`). |
-| `static_config` | A static-config router rejected when the file loads (invalid `protocol`, `tls` block or wrongly typed `sso`); counted on every build. |
+| `static_config` | A static-config router rejected when the file (re)loads (invalid `protocol`, `tls` block or wrongly typed `sso`); counted on every build. A failed reload of the whole file also shows on the info page with this reason (kind `file`), but it is not a router and is not counted here. |
 | `other` | Anything else; today a router whose container has no IP on its network yet. |
 
 Example Prometheus scrape config (with the example compose, add
@@ -1939,9 +1975,9 @@ per router, middleware, service or container that was dropped, with
 | Column | Meaning |
 | --- | --- |
 | Source | `docker` or `static`. |
-| Origin | Docker: the container name and short ID (`web-1 (0123456789ab)`), or `container/router` for a router dropped by the snapshot build; static: `path[index]` of the router in the static file. |
-| Kind | `router`, `middleware`, `service`, `tcp_router`, `tcp_service`, or `container` (a container whose router labels are too broken to attribute). |
-| Name | The router, middleware or service name (a static router: its subdomain). |
+| Origin | Docker: the container name and short ID (`web-1 (0123456789ab)`), or `container/router` for a router dropped by the snapshot build; static: `path[index]` of the router in the static file, or the path itself for a `file` row. |
+| Kind | `router`, `middleware`, `service`, `tcp_router`, `tcp_service`, `container` (a container whose router labels are too broken to attribute), or `file` (the static routes file failed to reload; the last good routes are kept). |
+| Name | The router, middleware or service name (a static router: its subdomain; a `file` row: the file's base name). |
 | Reason | The reason class, the same values as the `reason` label of `envoy_cp_routers_rejected` (see [the reason classes](#metrics)). |
 | Message | The human-readable reason, the error that is also logged, with secrets redacted (below). |
 
@@ -1959,7 +1995,7 @@ previous one in place. Rows are sorted by source, origin, kind, name and
 reason. When nothing was rejected the page says so explicitly ("None").
 
 Router rows are exactly what `envoy_cp_routers_rejected` counts. Middleware,
-service and container rows are extra detail: a rejected middleware or service
+service, container and file rows are extra detail: a rejected middleware or service
 is not counted itself, only the routers referencing it are (as
 `invalid_reference`), and those appear as rows too.
 
