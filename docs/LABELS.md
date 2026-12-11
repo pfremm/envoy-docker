@@ -2292,6 +2292,326 @@ listener with no TLS inspection since it is not TLS passthrough.
 - `HostSNI` is the only TCP matcher; there is no TCP equivalent of
   `Path`/`Headers`/`Method`/etc., since those are HTTP-layer concepts.
 
+## Validating configuration before deploying (`check`) {#check}
+
+`envoy-control-plane check` validates labels, static routes and SSO profiles
+**without running the control plane**: no xDS, info or metrics listener is
+opened, no docker event watch is started, and the xDS mTLS files are not
+needed. It runs the inputs through the same docker discovery and the same
+snapshot build as the running control plane, so what it accepts and rejects
+is exactly what a deployment would. `envoy-control-plane --check` is an alias;
+with no arguments the binary runs the control plane as before.
+
+```sh
+envoy-control-plane check [flags]
+envoy-control-plane --check [flags]
+```
+
+### Inputs and flags
+
+Settings come from the **same environment variables** as the running control
+plane (`BASE_DOMAIN`, `HTTP_PORT`/`HTTPS_PORT`, `HTTP_ENTRYPOINTS`,
+`TCP_ENTRYPOINTS`, the front-door and `ACCESS_LOG_*` settings,
+`STATIC_CONFIG_PATH`, `SSO_CONFIG_PATH`, `DOCKER_NETWORK`, `DOCKER_HOST`, ...),
+validated the same way; set them as in your deployment so the result matches.
+Settings only the server uses are ignored: `XDS_PORT`, `XDS_TLS_*`,
+`INFO_ENDPOINT_ENABLED`, `INFO_PORT`, `METRICS_ENABLED`, `METRICS_PORT`,
+`RESYNC_INTERVAL`, `DOCKER_EVENT_DEBOUNCE`. Flags override the environment:
+
+| Flag | Meaning |
+| --- | --- |
+| `--static PATH` | Static routes YAML (overrides `STATIC_CONFIG_PATH`). A file-level error (bad YAML, duplicate subdomain, missing port, ...) is a load error: exit 2. |
+| `--sso PATH` | SSO profiles YAML (overrides `SSO_CONFIG_PATH`). Loaded like the runtime does: a file that fails to load rejects every sso-labeled router and is listed under Errors (exit 1); an invalid profile is listed too. |
+| `--compose PATH` | A docker-compose file. Repeat to merge files like `docker compose -f a.yml -f b.yml`: per service, a later file replaces `container_name`, merges `labels` per key and adds `networks`. |
+| `--compose-project NAME` | Project name for generated container names (default: the files' top-level `name:`, else the first file's directory name). |
+| `--docker` | Also list the live daemon's running containers once (`DOCKER_HOST` as usual). Compose services and live containers go through **one** discovery pass, so conflicts between them are found as at runtime. A live container with the same name as a compose service is left out: deploying the compose file replaces it. |
+| `--dump json\|yaml` | Dump the generated xDS resources. |
+| `--dump-file PATH` | Where the dump goes (default `-`, stdout; the report then goes to **stderr** so stdout stays machine-readable). |
+| `--envoy-bin PATH` | Also run `envoy --mode validate` on the generated config (default `$ENVOY_BIN`). |
+| `--envoy-timeout DUR` | Time limit for the Envoy run (default `60s`). |
+| `--report text\|json` | Report format (default `text`). |
+| `-v`, `--verbose` | Log discovery and build details to stderr. |
+| `-h`, `--help` | Usage. |
+
+No input at all is valid: the base listeners are built with no routes.
+
+### Compose files
+
+Only what the control plane reads is taken from a compose file:
+`services.<name>.labels` (map form or list form `- "key=value"`; scalar map
+values such as `true` or `8080` are taken as written), `container_name`,
+`networks` (list or map form) and the top-level `name` and
+`networks.<key>.name`. Everything else (`image`, `profiles`, `deploy`,
+`scale`, `healthcheck`, ...) is ignored, and every service is one container.
+
+Each service becomes a synthetic running container that is fed to the
+discovery code exactly like a live one:
+
+- **Name**: `container_name`, else `<project>-<service>-1`. The container ID
+  is a hash of the project and service name, so rejection origins look like
+  `grafana (fa59714895bf)`.
+- **State**: running, status `Up` with no health status, so it is never
+  excluded by the HEALTHCHECK filter.
+- **Address**: services are numbered in sorted name order and the n-th one
+  gets **`192.0.2.<n>`** (TEST-NET-1, RFC 5737: documentation-only, never a
+  real backend; at most 254 services). Endpoints in the report and dump use
+  these placeholders, not the addresses Docker will assign.
+- **Networks**: the address is attached to every network the service could be
+  reached through: each `networks` key, plus its `name:` (or
+  `<project>_<key>`), `<project>_default` for a service listing none,
+  `DOCKER_NETWORK`, and every network a `envoy.http.routers.<r>.network` /
+  `envoy.tcp.routers.<r>.network` label selects. Check mode therefore does
+  not catch a router selecting a network the service is not actually
+  attached to.
+
+**Variable interpolation** follows compose, using the process environment
+only: **`.env` files are not read** (export them first, e.g.
+`set -a; . ./.env; set +a`). It applies to label values (list-form labels are
+interpolated as a whole `key=value` string), `container_name`, `name` and
+network `name`s:
+
+| Syntax | Result |
+| --- | --- |
+| `$$` | a literal `$` |
+| `$VAR`, `${VAR}` | the value; empty when unset |
+| `${VAR:-default}` / `${VAR-default}` | `default` when unset or empty / when unset |
+| `${VAR:?message}` / `${VAR?message}` | error (exit 2) when unset or empty / when unset |
+| `${VAR:+other}` / `${VAR+other}` | `other` when set and non-empty / when set, else empty |
+
+Defaults nest (`${A:-${B}}`). Any other `$` (e.g. `$1`, a trailing `$`) is an
+error: write `$$`.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | The snapshot built and nothing was rejected (and Envoy accepted it, with `--envoy-bin`). |
+| `1` | One or more routers, middlewares or services were rejected, the SSO config has errors, or Envoy rejected the generated config. |
+| `2` | Usage error, or an input could not be loaded (missing/unreadable file, bad YAML, a static-config file error, a compose parse or interpolation error, invalid environment settings, docker unreachable with `--docker`, an Envoy binary that cannot run), or the snapshot build failed. |
+
+### Report
+
+The text report lists the accepted HTTP routes (public host, rule, upstream
+service/cluster and endpoints, entrypoints, middlewares, SSO profile, source
+`static`/`docker`/`compose` and origin), the accepted TCP routers, and every
+rejection (source, origin, kind, name, reason class and message, redacted like
+the [info page](#info-state)), all sorted, then a summary with the snapshot's
+content-hash version (the version the running control plane would publish for
+the same input). Output of the example below, with one typo in a port label:
+
+```yaml
+# docker-compose.yml
+name: homelab
+services:
+  whoami:
+    image: traefik/whoami
+    networks: [proxy]
+    labels:
+      envoy.enable: "true"
+      envoy.http.routers.whoami.subdomain: ${WHOAMI_SUBDOMAIN:-whoami}
+      envoy.http.routers.whoami.port: "80"
+  grafana:
+    image: grafana/grafana
+    container_name: grafana
+    networks: [proxy]
+    labels:
+      - envoy.enable=true
+      - envoy.http.routers.grafana.subdomain=grafana
+      - envoy.http.routers.grafana.port=3000
+      - envoy.http.routers.grafana.middlewares=office-only
+      - envoy.http.middlewares.office-only.ipallowlist.sourcerange=10.0.0.0/8
+      - envoy.http.routers.metrics.subdomain=metrics
+      - envoy.http.routers.metrics.port=30000O
+networks:
+  proxy:
+    external: true
+```
+
+```yaml
+# routes.yaml
+routers:
+  - subdomain: nas
+    port: 5000
+    addresses: [192.168.1.10]
+```
+
+```text
+$ BASE_DOMAIN=example.com DOCKER_NETWORK=proxy envoy-control-plane check --compose docker-compose.yml --static routes.yaml
+Accepted routes (3):
+  HOST                 RULE  UPSTREAM  ENDPOINTS          ENTRYPOINTS  MIDDLEWARES  SSO  SOURCE   ORIGIN
+  grafana.example.com  -     grafana   192.0.2.1:3000     default      office-only  -    compose  grafana/grafana
+  nas.example.com      -     nas       192.168.1.10:5000  default      -            -    static   routes.yaml[0]
+  whoami.example.com   -     whoami    192.0.2.2:80       default      -            -    compose  homelab-whoami-1/whoami
+
+Rejected (1):
+  SOURCE   ORIGIN                  KIND    NAME     REASON         MESSAGE
+  compose  grafana (fa59714895bf)  router  metrics  invalid_label  router "metrics": invalid port "30000O" (must be an integer 1-65535)
+
+3 routes accepted, 1 rejected, snapshot version 8a953608876b1bff
+$ echo $?
+1
+```
+
+Only the broken router is rejected; the container's other router and every
+other service are still accepted. `--report json` prints the same data as one
+object, `{version, routes, tcp_routers, rejections, errors, envoy_validate}`
+(`envoy_validate` is `null` without `--envoy-bin`; routes shortened):
+
+```json
+{
+  "version": "8a953608876b1bff",
+  "routes": [
+    {
+      "host": "grafana.example.com",
+      "rule": "",
+      "router": "grafana",
+      "cluster": "grafana",
+      "endpoints": ["192.0.2.1:3000"],
+      "entrypoints": ["default"],
+      "middlewares": ["office-only"],
+      "source": "compose",
+      "origin": "grafana/grafana"
+    },
+    ...
+  ],
+  "tcp_routers": [],
+  "rejections": [
+    {
+      "source": "compose",
+      "origin": "grafana (fa59714895bf)",
+      "kind": "router",
+      "name": "metrics",
+      "reason": "invalid_label",
+      "message": "router \"metrics\": invalid port \"30000O\" (must be an integer 1-65535)"
+    }
+  ],
+  "errors": [],
+  "envoy_validate": null
+}
+```
+
+A route's `service` is set when it selects a named service (its `cluster` is
+then `http-service/<name>`, or `weighted:<cluster>=<weight>,...`); `rule` is
+empty for a subdomain-only router.
+
+### Dump
+
+`--dump json|yaml` writes the generated xDS resources: an object with the
+`version`, then `listeners`, `clusters`, `routes` and `endpoints` (and any
+other type present, e.g. `secrets`), each sorted by resource name, every
+resource in protojson form with its `@type`. The YAML is the same document
+re-encoded with the key order kept. The dump is byte-identical across runs for
+the same input, so it can be committed and diffed. Inline secret material
+never appears: inline data in a Secret, or in a field named like a secret
+(e.g. basic auth users), is replaced with `<redacted>`; SDS file references
+(the SSO `sds_path`s) are paths and are kept.
+
+```text
+$ envoy-control-plane check --compose docker-compose.yml --static routes.yaml --dump yaml > dump.yaml
+$ sed -n '/^endpoints:/,/portValue/p' dump.yaml
+endpoints:
+  - '@type': type.googleapis.com/envoy.config.endpoint.v3.ClusterLoadAssignment
+    clusterName: grafana
+    endpoints:
+      - lbEndpoints:
+          - endpoint:
+              address:
+                socketAddress:
+                  address: 192.0.2.1
+                  portValue: 3000
+```
+
+### Envoy validation
+
+With `--envoy-bin PATH` (or `ENVOY_BIN`), the snapshot is also rendered into
+a static Envoy bootstrap in a temporary directory and checked with
+`envoy --mode validate`: RDS route configurations are inlined, EDS clusters
+become static with their endpoints, the listener certificate (normally from
+the envoy-acme SDS cluster) is a throwaway self-signed one, and SDS secret
+files that do not exist on this machine (the SSO profiles' `sds_path` files
+live in the Envoy container) are replaced by placeholders, which the report
+lists. Envoy's verdict is printed, with its output on failure (exit 1):
+
+```text
+$ envoy-control-plane check --compose docker-compose.yml --static routes.yaml --envoy-bin ./envoy
+...
+Rejected (0):
+
+Envoy validation (./envoy): passed
+
+4 routes accepted, 0 rejected, snapshot version a9c9e788c30e2aab
+```
+
+Validate mode checks what Envoy can check without traffic (filter configs,
+CEL expressions, cipher names on inline certificates, ...), but it does not
+read SDS secret contents. File paths in the generated config must exist where
+the check runs: an `ACCESS_LOG_PATH` file whose directory only exists in the
+Envoy container fails validation (`unable to open file ...`), so leave
+`ACCESS_LOG_PATH` unset (stdout) or point it at a writable path for this step.
+
+### Running it in CI
+
+The image's entrypoint is the binary, so the check runs straight from it
+(`-w /w` makes the relative paths work). A GitHub Actions workflow, with an
+optional job that also validates with a real Envoy (the binary is built on
+the runner and the `envoy` binary is copied out of the official image):
+
+```yaml
+# .github/workflows/proxy-config.yml
+name: proxy-config
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check labels, static routes and SSO profiles
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w \
+            -e BASE_DOMAIN=example.com -e DOCKER_NETWORK=proxy \
+            ghcr.io/pfremm/envoy-docker:latest \
+            check --compose docker-compose.yml --static routes.yaml --sso sso.yaml
+
+  envoy-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: pfremm/envoy-docker
+          path: .envoy-docker
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: .envoy-docker/go.mod
+          cache-dependency-path: .envoy-docker/go.sum
+      - name: Build envoy-control-plane
+        working-directory: .envoy-docker
+        run: go build -o "$RUNNER_TEMP/envoy-control-plane" ./cmd/envoy-control-plane
+      - name: Copy envoy out of the official image
+        run: |
+          id=$(docker create envoyproxy/envoy:v1.37-latest)
+          docker cp "$id:/usr/local/bin/envoy" "$RUNNER_TEMP/envoy"
+          docker rm "$id"
+      - name: Check and validate with Envoy
+        env:
+          BASE_DOMAIN: example.com
+          DOCKER_NETWORK: proxy
+        run: |
+          "$RUNNER_TEMP/envoy-control-plane" check \
+            --compose docker-compose.yml --static routes.yaml --sso sso.yaml \
+            --envoy-bin "$RUNNER_TEMP/envoy"
+```
+
+Pass the same environment as the deployment (entrypoints, front-door and
+access-log settings) with more `-e` flags / `env:` entries; drop `--sso` or
+`--static` if you have no such file. Add `--dump yaml --dump-file
+xds-dump.yaml` and upload or diff the file to review what a change does to
+the generated config.
+
 ## Migration from legacy `subdomain` labels and Traefik
 
 ### From this control plane's own legacy labels
