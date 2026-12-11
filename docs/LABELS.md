@@ -345,10 +345,16 @@ Buffered routes also have WebSocket upgrades turned off (see "WebSockets and
 middleware" below).
 
 Regexes are validated when labels are parsed. Invalid expressions never reach
-xDS. Replacements accept Go/Traefik capture references (`$1` or `${1}`), which
-are translated to Envoy's RE2 substitution form; `$$` emits a literal dollar.
-In Docker Compose YAML, double the dollar again (`$$1` in the Compose source)
-so interpolation delivers `$1` to the container label. Header names are
+xDS. Regexes (`redirectregex.regex`, `replacepathregex.regex`,
+`forwardauth.authresponseheaderregex`) must also stay within Envoy's RE2
+program size limit of 100 (the default `re2.max_program_size.error_level`);
+larger ones, such as long counted repetitions like `(abc|def){40}`, are
+rejected at validation using a conservative size estimate, and only the
+routers using that middleware are rejected. Replacements accept Go/Traefik
+capture references (`$1` or `${1}`), which are translated to Envoy's RE2
+substitution form; `$$` emits a literal dollar. In Docker Compose YAML,
+double the dollar again (`$$1` in the Compose source) so interpolation
+delivers `$1` to the container label. Header names are
 case-insensitive and canonicalized to lowercase.
 Pseudo-headers such as `:authority`, and syntactically invalid HTTP field
 names, are rejected rather than mutated.

@@ -144,6 +144,29 @@ func TestCheckNegativeRetryPerTryTimeout(t *testing.T) {
 	}
 }
 
+// TestCheckOversizedRegex: a replacepathregex whose RE2 program would
+// exceed Envoy's size limit (which Envoy would NACK) is caught without
+// --envoy-bin. Only the router using it is rejected; the clean router is
+// still accepted.
+func TestCheckOversizedRegex(t *testing.T) {
+	r := run(t, nil, "--compose", td("compose-re2-size.yml"))
+	if r.code != ExitRejected {
+		t.Fatalf("exit %d, want 1:\n%s%s", r.code, r.stdout, r.stderr)
+	}
+	mustContain(t, "report", r.stdout,
+		"Accepted routes (1):", "clean.example.com",
+		"Rejected (2):",
+		"middleware", "bigrewrite", "invalid_label",
+		"router", "legacyapp", "invalid_reference", `references invalid middleware "bigrewrite"`,
+		"RE2 program size estimate 804 exceeds Envoy's max program size of 100",
+		"1 routes accepted, 2 rejected",
+	)
+	rejected := r.stdout[strings.Index(r.stdout, "Rejected ("):]
+	if strings.Contains(rejected, " clean ") {
+		t.Errorf("clean router reported as rejected:\n%s", r.stdout)
+	}
+}
+
 // TestCheckLoadErrors: inputs that cannot be loaded, and usage errors,
 // exit 2 with the reason.
 func TestCheckLoadErrors(t *testing.T) {

@@ -396,7 +396,7 @@ func (m Middleware) Validate() error {
 			return fmt.Errorf("middleware %q redirectscheme.port is out of range", m.Name)
 		}
 	case "redirectregex":
-		if _, err := regexp.Compile(m.RedirectRegex.Regex); err != nil {
+		if err := ValidateEnvoyRegex(m.RedirectRegex.Regex); err != nil {
 			return fmt.Errorf("middleware %q redirectregex.regex: %w", m.Name, err)
 		}
 		if m.RedirectRegex.Regex == "" || m.RedirectRegex.Replacement == "" {
@@ -416,7 +416,7 @@ func (m Middleware) Validate() error {
 	case "replacepath":
 		return requiredPath("replacepath.path", m.ReplacePath.Path)
 	case "replacepathregex":
-		if _, err := regexp.Compile(m.ReplacePathRegex.Regex); err != nil {
+		if err := ValidateEnvoyRegex(m.ReplacePathRegex.Regex); err != nil {
 			return fmt.Errorf("middleware %q replacepathregex.regex: %w", m.Name, err)
 		}
 		if m.ReplacePathRegex.Regex == "" || m.ReplacePathRegex.Replacement == "" {
@@ -537,7 +537,7 @@ func (m Middleware) Validate() error {
 			}
 		}
 		for _, pattern := range m.ForwardAuth.AuthResponseHeaderRegex {
-			if _, err := regexp.Compile(pattern); err != nil {
+			if err := ValidateEnvoyRegex(pattern); err != nil {
 				return fmt.Errorf("middleware %q forwardauth.authresponseheaderregex %q: %w", m.Name, pattern, err)
 			}
 		}

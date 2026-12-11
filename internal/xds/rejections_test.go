@@ -152,3 +152,50 @@ func TestBuildRejectsNegativeRetryPerTryTimeout(t *testing.T) {
 		t.Fatalf("build with invalid named middleware: err = %v", err)
 	}
 }
+
+// TestBuildRejectsOversizedRegex: a middleware regex over Envoy's RE2
+// program size limit would be NACKed by Envoy. In a router's resolved chain
+// (docker or static source) it rejects only that router, for each of the
+// three fields sent as a safe_regex; as a named HTTP middleware definition
+// it fails the build, like any other invalid named middleware.
+func TestBuildRejectsOversizedRegex(t *testing.T) {
+	const big = `^/(abcdef|ghijkl|mnopqr){40}`
+	redirect := model.Middleware{Name: "bigredirect", RedirectRegex: &model.RedirectRegexMiddleware{Regex: big, Replacement: "/new"}}
+	rewrite := model.Middleware{Name: "bigrewrite", ReplacePathRegex: &model.ReplacePathRegexMiddleware{Regex: big, Replacement: "/new"}}
+	auth := model.Middleware{Name: "bigauth", ForwardAuth: &model.ForwardAuthMiddleware{Address: "http://auth.internal:9000/check", AuthResponseHeaderRegex: []string{big}}}
+	static := model.Route{Subdomain: "nas", Source: model.SourceStatic, Endpoints: []model.Endpoint{{Address: "192.168.1.10", Port: 5000}}, Middlewares: []model.Middleware{rewrite}}
+	httpCfg := model.HTTPConfiguration{Routes: map[string]model.Route{
+		"redirapp":   legacyRoute("redirapp", "10.0.0.1", redirect),
+		"rewriteapp": legacyRoute("rewriteapp", "10.0.0.1", rewrite),
+		"authapp":    legacyRoute("authapp", "10.0.0.1", auth),
+		"nas":        static,
+		"sibling":    legacyRoute("sibling", "10.0.0.2"),
+	}}
+	cfg, logs := rejectTestConfig()
+	obs := &recordingRouters{RouterCounts: &metrics.RouterCounts{}}
+	cfg.Routers = obs
+	snap, err := BuildSnapshotForConfig("1", httpCfg, cfg)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	assertRouters(t, snap, []string{"sibling"}, []string{"redirapp", "rewriteapp", "authapp", "nas"})
+	assertRejectionLogged(t, logs, "redirapp", "RE2 program size")
+	want := "docker|router|authapp|invalid_label\ndocker|router|redirapp|invalid_label\ndocker|router|rewriteapp|invalid_label\nstatic|router|nas|invalid_label\n"
+	if got := rejectionRows(obs.records); got != want {
+		t.Errorf("records:\n%s\nwant:\n%s", got, want)
+	}
+	for _, r := range obs.records {
+		if !strings.Contains(r.Message, "RE2 program size estimate 804 exceeds Envoy's max program size of 100") {
+			t.Errorf("%s message = %q, want it to report the RE2 program size", r.Name, r.Message)
+		}
+	}
+
+	named := model.HTTPConfiguration{
+		Routes:      map[string]model.Route{"sibling": legacyRoute("sibling", "10.0.0.2")},
+		Middlewares: map[string]model.Middleware{"bigrewrite": rewrite},
+	}
+	cfg, _ = rejectTestConfig()
+	if _, err := BuildSnapshotForConfig("1", named, cfg); err == nil || !strings.Contains(err.Error(), `invalid HTTP middleware "bigrewrite"`) || !strings.Contains(err.Error(), "RE2 program size") {
+		t.Fatalf("build with invalid named middleware: err = %v", err)
+	}
+}

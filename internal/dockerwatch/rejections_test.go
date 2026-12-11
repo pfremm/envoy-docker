@@ -238,3 +238,76 @@ func TestDiscoveryNegativeRetryPerTryTimeoutRejectsOnlyItsRouters(t *testing.T) 
 		}
 	}
 }
+
+// TestDiscoveryOversizedRegexRejectsOnlyItsRouters: middlewares whose regex
+// (redirectregex, replacepathregex, forwardauth.authresponseheaderregex)
+// would exceed Envoy's RE2 program size limit, which Envoy would NACK, are
+// discarded and only the routers referencing them are rejected; routers
+// that don't use them, on the same container and on another one, are still
+// published.
+func TestDiscoveryOversizedRegexRejectsOnlyItsRouters(t *testing.T) {
+	const big = `^/(abcdef|ghijkl|mnopqr){40}`
+	containers := []container.Summary{
+		e2eContainer("0000000000000000aaaa", "10.0.0.1", map[string]string{
+			"envoy.enable":                                                       "true",
+			"envoy.http.routers.redirapp.subdomain":                              "redirapp",
+			"envoy.http.routers.redirapp.port":                                   "80",
+			"envoy.http.routers.redirapp.middlewares":                            "bigredirect",
+			"envoy.http.routers.rewriteapp.subdomain":                            "rewriteapp",
+			"envoy.http.routers.rewriteapp.port":                                 "80",
+			"envoy.http.routers.rewriteapp.middlewares":                          "bigrewrite",
+			"envoy.http.routers.authapp.subdomain":                               "authapp",
+			"envoy.http.routers.authapp.port":                                    "80",
+			"envoy.http.routers.authapp.middlewares":                             "bigauth",
+			"envoy.http.routers.sibling.subdomain":                               "sibling",
+			"envoy.http.routers.sibling.port":                                    "80",
+			"envoy.http.middlewares.bigredirect.redirectregex.regex":             big,
+			"envoy.http.middlewares.bigredirect.redirectregex.replacement":       "/new",
+			"envoy.http.middlewares.bigrewrite.replacepathregex.regex":           big,
+			"envoy.http.middlewares.bigrewrite.replacepathregex.replacement":     "/new",
+			"envoy.http.middlewares.bigauth.forwardauth.address":                 "http://auth.internal:9000/check",
+			"envoy.http.middlewares.bigauth.forwardauth.authresponseheaderregex": big,
+		}),
+		e2eContainer("0000000000000000bbbb", "10.0.0.2", map[string]string{
+			"envoy.enable":                       "true",
+			"envoy.http.routers.other.subdomain": "other",
+			"envoy.http.routers.other.port":      "80",
+		}),
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	log := &rejectLog{counts: map[string]int{}}
+	httpCfg := discoverCounted(containers, "proxy", logger, log)
+	for _, name := range []string{"redirapp", "rewriteapp", "authapp"} {
+		if _, ok := httpCfg.Routes[name]; ok {
+			t.Errorf("router %q using an oversized-regex middleware was published", name)
+		}
+	}
+	for _, name := range []string{"sibling", "other"} {
+		if _, ok := httpCfg.Routes[name]; !ok {
+			t.Errorf("unrelated router %q was rejected; routes = %v", name, httpCfg.Routes)
+		}
+	}
+
+	a := "0000000000000000aaaa (000000000000)"
+	type row struct{ origin, kind, name, reason, mw, field string }
+	want := []row{
+		{a, model.KindMiddleware, "bigauth", "invalid_label", "bigauth", "forwardauth.authresponseheaderregex"},
+		{a, model.KindMiddleware, "bigredirect", "invalid_label", "bigredirect", "redirectregex.regex"},
+		{a, model.KindMiddleware, "bigrewrite", "invalid_label", "bigrewrite", "replacepathregex.regex"},
+		{a, model.KindRouter, "authapp", "invalid_reference", "bigauth", "forwardauth.authresponseheaderregex"},
+		{a, model.KindRouter, "redirapp", "invalid_reference", "bigredirect", "redirectregex.regex"},
+		{a, model.KindRouter, "rewriteapp", "invalid_reference", "bigrewrite", "replacepathregex.regex"},
+	}
+	got := log.sorted()
+	if len(got) != len(want) {
+		t.Fatalf("got %d records, want %d:\n%s", len(got), len(want), dumpRejections(got))
+	}
+	for i, w := range want {
+		g := got[i]
+		if g.Source != "docker" || g.Origin != w.origin || g.Kind != w.kind || g.Name != w.name || g.Reason != w.reason ||
+			!strings.Contains(g.Message, `"`+w.mw+`"`) || !strings.Contains(g.Message, w.field) ||
+			!strings.Contains(g.Message, "RE2 program size estimate 804 exceeds Envoy's max program size of 100") {
+			t.Errorf("record %d = %+v, want %+v naming the middleware, field and RE2 size", i, g, w)
+		}
+	}
+}
