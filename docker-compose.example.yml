@@ -1,9 +1,14 @@
-# Example wiring of: this control plane + Envoy + a placeholder for the
-# separate envoy-acme control plane + one auto-routed demo service.
+# Feature showcase: this control plane + Envoy + the separate envoy-acme
+# control plane (commented out below) + demo services for middlewares, SSO,
+# a named HTTP entrypoint and TCP routing. A reference to copy from.
 #
-# envoy-acme is NOT part of this repo. It must serve TLS certs via SDS
-# (gRPC) reachable at ACME_SDS_HOST:ACME_SDS_PORT below, for a secret named
-# CERT_SECRET_NAME covering *.${BASE_DOMAIN}.
+# For a minimal stack you can deploy as is, use deploy/docker-compose.yml
+# (see README.md "Getting started").
+#
+# envoy-acme (https://github.com/pfremm/envoy-acme) is NOT part of this repo.
+# It must serve TLS certs via SDS (gRPC) reachable at
+# ACME_SDS_HOST:ACME_SDS_PORT below, for a secret named CERT_SECRET_NAME
+# covering *.${BASE_DOMAIN}.
 
 services:
   envoy-control-plane:
@@ -95,14 +100,25 @@ services:
     networks:
       - proxy
 
+  # envoy-acme, as in deploy/docker-compose.yml. The SDS secret it serves is
+  # named after the site `name` in sites.yaml, which must equal
+  # CERT_SECRET_NAME (format: deploy/envoy-acme/sites.example.yaml).
   # envoy-acme:
-  #   image: your-envoy-acme-image
+  #   image: ghcr.io/pfremm/envoy-acme:latest
+  #   command: ["/envoy-acme", "start"]
   #   environment:
-  #     BASE_DOMAIN: nas.pfrem.me
-  #     CERT_SECRET_NAME: wildcard-cert
-  #     SDS_PORT: "19000"
+  #     LOG_LEVEL: info
+  #     STORE: file
+  #     STORE_FILE_BASE: /data
+  #     XDS_LISTEN: 0.0.0.0:19000 # = ACME_SDS_PORT; the default 127.0.0.1:20000 is unreachable from Envoy
+  #     CA_DIR: https://acme-staging-v02.api.letsencrypt.org/directory # staging; production: https://acme-v02.api.letsencrypt.org/directory
+  #     CONFIG_FILE: /etc/envoy-acme/sites.yaml
+  #   volumes:
+  #     - ./envoy-acme/sites.yaml:/etc/envoy-acme/sites.yaml:ro
+  #     - acme-data:/data
   #   networks:
   #     - proxy
+  # (and add a top-level `volumes: {acme-data: {}}`)
 
   # Demo service: automatically becomes https://myapp.nas.pfrem.me
   myapp:

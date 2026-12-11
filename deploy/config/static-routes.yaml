@@ -1,0 +1,20 @@
+# Routes for backends that aren't Docker containers, loaded from
+# STATIC_CONFIG_PATH. Read once at startup: restart envoy-control-plane after
+# editing. Reference: ../../docs/LABELS.md "Static YAML config".
+routers: []
+
+# Replace the empty list above with entries like these:
+# routers:
+#   # https://nas.<BASE_DOMAIN> -> plain HTTP backend on the LAN
+#   - subdomain: nas
+#     port: 5000
+#     addresses: ["192.168.1.10"]
+#
+#   # The apex <BASE_DOMAIN> itself ("@" must be quoted), HTTPS backend
+#   # with a self-signed certificate
+#   - subdomain: "@"
+#     port: 443
+#     addresses: ["192.168.1.10"]
+#     protocol: https
+#     tls:
+#       insecure_skip_verify: true
