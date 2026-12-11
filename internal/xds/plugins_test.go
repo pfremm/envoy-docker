@@ -43,7 +43,7 @@ func testPluginCatalog(t *testing.T) *plugins.Config {
     phase: post_auth
     source: {path: /etc/envoy/plugins/mid.wasm}
   - name: later
-    kind: ext_proc
+    kind: dynamic_module
 `))
 	if c.LoadErr != nil || len(c.Plugins) != 3 {
 		t.Fatalf("catalog: %v %v", c.LoadErr, c.Invalid)
@@ -237,7 +237,7 @@ func TestPluginRoutesRejectedIndividually(t *testing.T) {
 		t.Errorf("records:\n%s\nwant:\n%s", got, want)
 	}
 	for _, r := range obs.records {
-		want := map[string]string{"unknown": `plugin "nope" is not declared in the plugin catalog`, "invalid": `plugin "later" is invalid in the catalog: kind "ext_proc" is not yet supported`}[r.Name]
+		want := map[string]string{"unknown": `plugin "nope" is not declared in the plugin catalog`, "invalid": `plugin "later" is invalid in the catalog: kind "dynamic_module" is not yet supported`}[r.Name]
 		if !strings.Contains(r.Message, want) {
 			t.Errorf("%s message = %q, want %q", r.Name, r.Message, want)
 		}

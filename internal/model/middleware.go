@@ -177,10 +177,15 @@ type GRPCWebMiddleware struct {
 type PluginMiddleware struct {
 	Name   string
 	Config string
-	// ResolvedConfig is the merged configuration (canonical JSON), filled in
-	// by the snapshot build once the plugin is resolved against the
-	// catalog; empty until then.
+	// ResolvedKind, ResolvedConfig and BuffersBody are filled in by the
+	// snapshot build once the plugin is resolved against the catalog (empty
+	// until then): the plugin's kind; its resolved configuration as
+	// canonical JSON (a wasm plugin's merged config, an ext_proc plugin's
+	// effective processing mode); and whether that mode buffers a request
+	// or response body (which disables WebSocket upgrades on the route).
+	ResolvedKind   string
 	ResolvedConfig string
+	BuffersBody    bool
 }
 
 // pluginNameRE is the plugin name syntax of the catalog (plugins package)

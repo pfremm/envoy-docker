@@ -85,3 +85,60 @@ func TestEnvoyValidatesPluginSnapshot(t *testing.T) {
 		t.Errorf("replaced = %v", replaced)
 	}
 }
+
+// TestEnvoyValidatesExtProcSnapshot renders ext_proc plugins (plain and
+// TLS services, every phase, every processing mode field, mutation rules
+// and timeouts) next to a wasm plugin, with routers enabling them with and
+// without a processing_mode override, and runs `envoy --mode validate` on
+// it. Same environment as TestEnvoyValidatesHTTPSStaticRoutes.
+func TestEnvoyValidatesExtProcSnapshot(t *testing.T) {
+	envoyBin := os.Getenv("ENVOY_BIN")
+	if envoyBin == "" {
+		t.Skip("ENVOY_BIN not set")
+	}
+	dir := t.TempDir()
+	module := filepath.Join(dir, "plugin.wasm")
+	if err := os.WriteFile(module, xds.PlaceholderWasmModule, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cat := plugins.Parse("plugins.yaml", []byte(`plugins:
+  - {name: wasm, kind: wasm, source: {path: `+module+`}}
+  - {name: tagger, kind: ext_proc, service: {address: "127.0.0.1:9000"}}
+  - name: guard
+    kind: ext_proc
+    phase: pre_auth
+    failure_mode: open
+    service: {address: "proc.example.com:8443", tls: true}
+    processing_mode: {request_headers: send, response_headers: skip, request_body: buffered, response_body: streamed}
+    timeouts: {message: 500ms, max_message: 2s}
+    mutation_rules: {headers: true, routing_headers: true, envoy_headers: true, allow: "^x-", deny: "^x-secret", reject_disallowed: true, immediate_response: false}
+  - name: locked
+    kind: ext_proc
+    phase: post_auth
+    service: {address: "10.0.0.7:9443", tls: true, server_name: proc.internal}
+    mutation_rules: {headers: false}
+`))
+	if len(cat.Plugins) != 4 {
+		t.Fatalf("catalog: %v %v", cat.LoadErr, cat.Invalid)
+	}
+	route := func(name string, plugs ...model.PluginMiddleware) model.Route {
+		r := model.Route{Subdomain: name, RouterName: name, Source: model.SourceDocker, Endpoints: []model.Endpoint{{Address: "127.0.0.1", Port: 1}}}
+		for i := range plugs {
+			r.Middlewares = append(r.Middlewares, model.Middleware{Name: name + plugs[i].Name, Plugin: &plugs[i]})
+		}
+		return r
+	}
+	snap, err := xds.BuildSnapshotForConfig("1", model.HTTPConfiguration{Routes: map[string]model.Route{
+		"a":     route("a", model.PluginMiddleware{Name: "tagger", Config: `{"processing_mode":{"response_headers":"skip","request_body":"streamed","response_body":"buffered"}}`}, model.PluginMiddleware{Name: "wasm"}),
+		"b":     route("b", model.PluginMiddleware{Name: "guard"}, model.PluginMiddleware{Name: "locked"}),
+		"c":     route("c", model.PluginMiddleware{Name: "tagger"}),
+		"plain": route("plain"),
+	}}, xds.Config{
+		BaseDomain: "example.com", HTTPPort: envPort(t, "ENVOY_VALIDATE_HTTP_PORT", 18080), HTTPSPort: envPort(t, "ENVOY_VALIDATE_HTTPS_PORT", 18443),
+		CertSecretName: "cert", ACMESDSClusterName: "acme", Plugins: cat,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runEnvoyValidate(t, envoyBin, dir, snap)
+}

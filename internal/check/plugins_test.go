@@ -21,7 +21,7 @@ func TestCheckPlugins(t *testing.T) {
 	mustContain(t, "report", r.stdout,
 		"Accepted routes (2):", "app.example.com", "plain.example.com",
 		"Rejected (2):", "other", "testdata/plugins.yaml[1]", `plugin "not-in-catalog" is not declared in the plugin catalog`,
-		`plugins: entry "later" is invalid: kind "ext_proc" is not yet supported`,
+		`plugins: entry "later" is invalid: kind "dynamic_module" is not yet supported`,
 	)
 	if os.Getenv("ENVOY_BIN") != "" {
 		mustContain(t, "report", r.stdout, "Plugin modules not present here, validated with a do-nothing placeholder module: /etc/envoy/plugins/wasm_header.wasm", "passed")

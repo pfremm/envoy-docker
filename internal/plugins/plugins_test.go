@@ -84,7 +84,7 @@ func TestParse(t *testing.T) {
 		t.Errorf("display = %q (must drop the query)", got)
 	}
 	wantInvalid := map[string]string{
-		"procs":    `kind "ext_proc" is not yet supported`,
+		"procs":    `source does not apply to "ext_proc" plugins`,
 		"dyn":      `kind "dynamic_module" is not yet supported`,
 		"nohash":   "sha256 is required",
 		"#5":       `name "Bad_Name" is invalid`,

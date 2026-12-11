@@ -43,7 +43,8 @@ type Route struct {
 
 // Plugin is one row of the Plugins table: a loaded catalog plugin. It never
 // shows the plugin's config (which may carry secrets); Source is already
-// redacted (plugins.Source.Display: no URL userinfo, query or fragment).
+// redacted (plugins.Plugin.Location: no URL userinfo, query or fragment;
+// an ext_proc plugin shows its grpc:// or grpcs:// service address).
 type Plugin struct {
 	Name        string
 	Kind        string

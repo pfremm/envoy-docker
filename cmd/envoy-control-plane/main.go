@@ -398,7 +398,7 @@ func buildInfoView(cfg config.Config, routes map[string]model.Route, rejections 
 			Kind:        p.Kind,
 			Phase:       p.Phase,
 			FailureMode: p.FailureMode,
-			Source:      p.Source.Display(),
+			Source:      p.Location(),
 			SHA256:      p.Source.SHA256,
 			VMID:        p.VMID,
 			Routers:     ps.Routers,

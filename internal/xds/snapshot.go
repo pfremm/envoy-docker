@@ -934,11 +934,12 @@ func buildRoutesForRoute(route model.Route, logger *slog.Logger) []*routev3.Rout
 const websocketUpgradeType = "websocket"
 
 // applyRouteWebSocket disables the websocket upgrade on a route whose router
-// set .websocket=false or uses a buffering middleware. The buffer filter waits
-// for an end of body that never comes on an upgrade, so a WebSocket handshake
-// on a buffered route would hang; disabling the upgrade turns it into a fast
-// 403. Other routers carry no route-level upgrade config and inherit the HCM
-// default (enabled).
+// set .websocket=false or uses a buffering middleware (or an ext_proc plugin
+// whose processing mode buffers a body). The buffer filter (like ext_proc
+// in buffered mode) waits for an end of body that never comes on an upgrade,
+// so a WebSocket handshake on a buffered route would hang; disabling the
+// upgrade turns it into a fast 403. Other routers carry no route-level
+// upgrade config and inherit the HCM default (enabled).
 func applyRouteWebSocket(er *routev3.Route, route model.Route) {
 	if !route.WebSocketDisabled && !routeHasBuffering(route) {
 		return
@@ -1319,7 +1320,7 @@ func buildHTTPSListener(listenerName string, port uint32, routeConfigName, certS
 // filter is installed whether or not any route uses it, disabled unless noted;
 // routes enable what their middleware chain needs via typed_per_filter_config
 // (applyRouteMiddlewares, applyRouteSecurity, planSSO). plugs are the
-// catalog's wasm plugins (configuredPlugins), each installed in its phase's
+// catalog's wasm and ext_proc plugins (configuredPlugins), each in its phase's
 // slot. hstsValue is the listener's HSTS policy ("" for none, see
 // listenerHSTS).
 func buildHTTPSFilters(plan *securityPlan, ssoProfiles []sso.Profile, plugs []plugins.Plugin, hstsValue string) []*hcmv3.HttpFilter {

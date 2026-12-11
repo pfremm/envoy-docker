@@ -1,7 +1,8 @@
 // Package plugins loads and validates the operator's plugin catalog
 // (PLUGINS_CONFIG_PATH). A catalog entry declares one piece of proxy code
-// (today: a proxy-wasm module) with where Envoy loads it from, the slot of
-// the HTTPS filter chain it runs in, and its default configuration.
+// and the slot of the HTTPS filter chain it runs in: a proxy-wasm module
+// (where Envoy loads it from, and its default configuration) or an ext_proc
+// gRPC service (its address, processing mode, timeouts and mutation rules).
 // Middlewares of type plugin (envoy.http.middlewares.<m>.plugin.name) enable
 // a declared plugin on the routers that use them; labels can only reference
 // a plugin by name, never supply code.
@@ -32,8 +33,8 @@ import (
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 )
 
-// Plugin kinds. Only KindWasm is implemented; the others are recognized so
-// an entry using them gets a clear "not yet supported" rejection.
+// Plugin kinds. KindDynamicModule is recognized so an entry using it gets a
+// clear "not yet supported" rejection.
 const (
 	KindWasm          = "wasm"
 	KindExtProc       = "ext_proc"
@@ -58,8 +59,10 @@ const (
 // Phases lists the phases in filter chain order.
 var Phases = []string{PhasePreAuth, PhasePostAuth, PhasePreRouter}
 
-// Failure modes: what happens to a request when the plugin cannot run (the
-// VM failed to load or crashed).
+// Failure modes: what happens to a request when the plugin cannot run (a
+// Wasm VM failed to load or crashed; an ext_proc service is unreachable,
+// errors or times out). Open lets the request through unprocessed, closed
+// fails it.
 const (
 	FailOpen   = "open"
 	FailClosed = "closed"
@@ -122,13 +125,15 @@ func (s Source) key() string {
 	return "path:" + s.Path
 }
 
-// Plugin is one validated catalog entry.
+// Plugin is one validated catalog entry. Source, VMID, RootID and Config
+// are the wasm fields; ExtProc is set (only) for an ext_proc plugin.
 type Plugin struct {
 	Name        string
 	Kind        string
 	Phase       string
 	FailureMode string
 	Source      Source
+	ExtProc     *ExtProc
 	// VMID is the Wasm VM id; plugins with the same VMID (and code) share
 	// a VM. It defaults to the plugin name.
 	VMID   string
@@ -136,6 +141,15 @@ type Plugin struct {
 	// Config is the default plugin configuration (a JSON object), never
 	// nil.
 	Config map[string]any
+}
+
+// Location renders where the plugin's code runs, for the info page and
+// logs: the redacted module source, or the ext_proc service address.
+func (p Plugin) Location() string {
+	if p.ExtProc != nil {
+		return p.ExtProc.Service.Display()
+	}
+	return p.Source.Display()
 }
 
 // ConfigJSON is the plugin's default configuration as canonical JSON
@@ -330,6 +344,11 @@ type entryYAML struct {
 	VMID        string    `yaml:"vm_id"`
 	RootID      string    `yaml:"root_id"`
 	Config      yaml.Node `yaml:"config"`
+	// ext_proc fields.
+	Service        *extProcServiceYAML `yaml:"service"`
+	ProcessingMode *processingModeYAML `yaml:"processing_mode"`
+	Timeouts       *timeoutsYAML       `yaml:"timeouts"`
+	MutationRules  *mutationRulesYAML  `yaml:"mutation_rules"`
 }
 
 type srcYAML struct {
@@ -419,16 +438,13 @@ func parseEntry(node *yaml.Node) (Plugin, string, error) {
 	}
 	p := Plugin{Name: y.Name, Kind: strings.TrimSpace(y.Kind), Phase: y.Phase, FailureMode: y.FailureMode, VMID: y.VMID, RootID: y.RootID}
 	switch p.Kind {
-	case KindWasm:
-	case KindExtProc, KindDynamicModule:
-		return Plugin{}, p.Name, fmt.Errorf("kind %q is not yet supported (only %q plugins are implemented)", p.Kind, KindWasm)
+	case KindWasm, KindExtProc:
+	case KindDynamicModule:
+		return Plugin{}, p.Name, fmt.Errorf("kind %q is not yet supported (use %q or %q)", p.Kind, KindWasm, KindExtProc)
 	case "":
-		return Plugin{}, p.Name, fmt.Errorf("kind is required (%q)", KindWasm)
+		return Plugin{}, p.Name, fmt.Errorf("kind is required (%q or %q)", KindWasm, KindExtProc)
 	default:
-		return Plugin{}, p.Name, fmt.Errorf("kind %q is invalid (use %q; %q and %q are not yet supported)", p.Kind, KindWasm, KindExtProc, KindDynamicModule)
-	}
-	if p.Source, err = parseSource(y.Source); err != nil {
-		return Plugin{}, p.Name, fmt.Errorf("source: %w", err)
+		return Plugin{}, p.Name, fmt.Errorf("kind %q is invalid (use %q or %q; %q is not yet supported)", p.Kind, KindWasm, KindExtProc, KindDynamicModule)
 	}
 	if p.Phase == "" {
 		p.Phase = DefaultPhase
@@ -443,6 +459,21 @@ func parseEntry(node *yaml.Node) (Plugin, string, error) {
 	default:
 		return Plugin{}, p.Name, fmt.Errorf("failure_mode %q is invalid (use %q or %q)", p.FailureMode, FailOpen, FailClosed)
 	}
+	if p.Kind == KindExtProc {
+		if err := onlyFor(KindExtProc, map[string]bool{"source": y.Source != nil, "vm_id": y.VMID != "", "root_id": y.RootID != "", "config": y.Config.Kind != 0}); err != nil {
+			return Plugin{}, p.Name, err
+		}
+		if p.ExtProc, err = parseExtProc(&y); err != nil {
+			return Plugin{}, p.Name, err
+		}
+		return p, p.Name, nil
+	}
+	if err := onlyFor(KindWasm, map[string]bool{"service": y.Service != nil, "processing_mode": y.ProcessingMode != nil, "timeouts": y.Timeouts != nil, "mutation_rules": y.MutationRules != nil}); err != nil {
+		return Plugin{}, p.Name, err
+	}
+	if p.Source, err = parseSource(y.Source); err != nil {
+		return Plugin{}, p.Name, fmt.Errorf("source: %w", err)
+	}
 	if p.VMID == "" {
 		p.VMID = p.Name
 	}
@@ -456,6 +487,24 @@ func parseEntry(node *yaml.Node) (Plugin, string, error) {
 		return Plugin{}, p.Name, err
 	}
 	return p, p.Name, nil
+}
+
+// onlyFor rejects the set fields (by YAML key) that do not apply to kind.
+func onlyFor(kind string, set map[string]bool) error {
+	var bad []string
+	for _, k := range sortedKeys(set) {
+		if set[k] {
+			bad = append(bad, k)
+		}
+	}
+	if len(bad) == 0 {
+		return nil
+	}
+	verb := "does"
+	if len(bad) > 1 {
+		verb = "do"
+	}
+	return fmt.Errorf("%s %s not apply to %q plugins", strings.Join(bad, ", "), verb, kind)
 }
 
 func parseSource(y *srcYAML) (Source, error) {

@@ -7,11 +7,16 @@ import (
 	"time"
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
+	mutationrulesv3 "github.com/envoyproxy/go-control-plane/envoy/config/common/mutation_rules/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
+	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	wasmfilterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/wasm/v3"
 	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
+	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
+	upstreamhttpv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/upstreams/http/v3"
 	wasmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/wasm/v3"
+	matcherv3 "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -38,9 +43,18 @@ import (
 // ["xds", "route_metadata", "filter_metadata", "envoy-control-plane.plugins",
 // <plugin name>] (its own name is the "plugin_name" property), falling back
 // to its plugin configuration (the catalog default) when absent.
+//
+// Every valid ext_proc plugin is installed the same way, in its phase's
+// slot, disabled, but directly: the ext_proc filter has a per-route config
+// (ExtProcPerRoute), which enables it on a route and carries the router's
+// effective processing mode (the catalog mode with its plugin.config
+// processing_mode override applied). Its gRPC service gets an HTTP/2
+// cluster, plugin_service__<plugin name>.
 const (
-	// pluginFilterPrefix + plugin name is a plugin's HCM filter name.
-	pluginFilterPrefix = "envoy.filters.http.wasm."
+	// pluginFilterPrefix + plugin name is a wasm plugin's HCM filter name,
+	// extProcFilterPrefix + plugin name an ext_proc plugin's.
+	pluginFilterPrefix  = "envoy.filters.http.wasm."
+	extProcFilterPrefix = "envoy.filters.http.ext_proc."
 	// wasmFilterBaseName is the extension the match_delegate wrapper
 	// delegates to.
 	wasmFilterBaseName = "envoy.filters.http.wasm"
@@ -50,6 +64,9 @@ const (
 	// pluginSourceClusterPrefix + plugin name is the cluster a remote
 	// plugin's module is fetched through.
 	pluginSourceClusterPrefix = "plugin_source__"
+	// pluginServiceClusterPrefix + plugin name is an ext_proc plugin's
+	// gRPC service cluster.
+	pluginServiceClusterPrefix = "plugin_service__"
 	// wasmRuntime is the Wasm runtime of every plugin VM.
 	wasmRuntime = "envoy.wasm.runtime.v8"
 	// pluginFetchBaseInterval and pluginFetchMaxInterval bound the backoff
@@ -60,14 +77,27 @@ const (
 
 func pluginFilterName(name string) string { return pluginFilterPrefix + name }
 
+func extProcFilterName(name string) string { return extProcFilterPrefix + name }
+
+// pluginFilterNameFor is the HCM filter name of a plugin of kind.
+func pluginFilterNameFor(kind, name string) string {
+	if kind == plugins.KindExtProc {
+		return extProcFilterName(name)
+	}
+	return pluginFilterName(name)
+}
+
 func pluginSourceClusterName(name string) string { return pluginSourceClusterPrefix + name }
 
-// configuredPlugins returns every valid wasm plugin of the catalog, sorted
-// by name (none without a catalog, or when it never loaded).
+func pluginServiceClusterName(name string) string { return pluginServiceClusterPrefix + name }
+
+// configuredPlugins returns every valid wasm and ext_proc plugin of the
+// catalog, sorted by name (none without a catalog, or when it never
+// loaded).
 func configuredPlugins(cfg *plugins.Config) []plugins.Plugin {
 	var out []plugins.Plugin
 	for _, p := range cfg.Sorted() {
-		if p.Kind == plugins.KindWasm {
+		if p.Kind == plugins.KindWasm || p.Kind == plugins.KindExtProc {
 			out = append(out, p)
 		}
 	}
@@ -79,11 +109,91 @@ func configuredPlugins(cfg *plugins.Config) []plugins.Plugin {
 func pluginHTTPFilters(plugs []plugins.Plugin, phase string) []*hcmv3.HttpFilter {
 	var out []*hcmv3.HttpFilter
 	for _, p := range plugs {
-		if p.Phase == phase {
+		if p.Phase != phase {
+			continue
+		}
+		switch p.Kind {
+		case plugins.KindWasm:
 			out = append(out, matchDelegateHTTPFilter(pluginFilterName(p.Name), wasmFilterBaseName, wasmFilterConfig(p)))
+		case plugins.KindExtProc:
+			out = append(out, disabledHTTPFilter(extProcFilterName(p.Name), extProcFilterConfig(p)))
 		}
 	}
 	return out
+}
+
+// extProcFilterConfig is an ext_proc plugin's filter config. stat_prefix
+// is the plugin name, so Envoy's per-plugin stats are
+// http.<hcm stat prefix>.ext_proc.<plugin name>.*.
+func extProcFilterConfig(p plugins.Plugin) *extprocv3.ExternalProcessor {
+	e := p.ExtProc
+	cfg := &extprocv3.ExternalProcessor{
+		GrpcService: &corev3.GrpcService{TargetSpecifier: &corev3.GrpcService_EnvoyGrpc_{EnvoyGrpc: &corev3.GrpcService_EnvoyGrpc{
+			ClusterName: pluginServiceClusterName(p.Name),
+			Authority:   extProcAuthority(e.Service),
+		}}},
+		FailureModeAllow:         p.FailureMode == plugins.FailOpen,
+		ProcessingMode:           extProcMode(e.Mode),
+		MessageTimeout:           durationpb.New(e.MessageTimeout),
+		StatPrefix:               p.Name,
+		MutationRules:            extProcMutationRules(e.Mutations),
+		DisableImmediateResponse: !e.Mutations.ImmediateResponse,
+	}
+	if e.MaxMessageTimeout > 0 {
+		cfg.MaxMessageTimeout = durationpb.New(e.MaxMessageTimeout)
+	}
+	return cfg
+}
+
+// extProcAuthority is the :authority of the gRPC calls: the TLS server
+// name, or the service host:port.
+func extProcAuthority(s plugins.Service) string {
+	if s.TLS {
+		return s.ServerName
+	}
+	return s.Authority()
+}
+
+func extProcMode(m plugins.ProcessingMode) *extprocv3.ProcessingMode {
+	header := func(v string) extprocv3.ProcessingMode_HeaderSendMode {
+		if v == plugins.HeaderSkip {
+			return extprocv3.ProcessingMode_SKIP
+		}
+		return extprocv3.ProcessingMode_SEND
+	}
+	body := func(v string) extprocv3.ProcessingMode_BodySendMode {
+		switch v {
+		case plugins.BodyBuffered:
+			return extprocv3.ProcessingMode_BUFFERED
+		case plugins.BodyStreamed:
+			return extprocv3.ProcessingMode_STREAMED
+		}
+		return extprocv3.ProcessingMode_NONE
+	}
+	return &extprocv3.ProcessingMode{
+		RequestHeaderMode:   header(m.RequestHeaders),
+		ResponseHeaderMode:  header(m.ResponseHeaders),
+		RequestBodyMode:     body(m.RequestBody),
+		ResponseBodyMode:    body(m.ResponseBody),
+		RequestTrailerMode:  extprocv3.ProcessingMode_SKIP,
+		ResponseTrailerMode: extprocv3.ProcessingMode_SKIP,
+	}
+}
+
+func extProcMutationRules(m plugins.MutationRules) *mutationrulesv3.HeaderMutationRules {
+	r := &mutationrulesv3.HeaderMutationRules{
+		DisallowAll:     wrapperspb.Bool(!m.Headers),
+		AllowAllRouting: wrapperspb.Bool(m.RoutingHeaders),
+		AllowEnvoy:      wrapperspb.Bool(m.EnvoyHeaders),
+		DisallowIsError: wrapperspb.Bool(m.RejectDisallowed),
+	}
+	if m.Allow != "" {
+		r.AllowExpression = &matcherv3.RegexMatcher{Regex: m.Allow}
+	}
+	if m.Deny != "" {
+		r.DisallowExpression = &matcherv3.RegexMatcher{Regex: m.Deny}
+	}
+	return r
 }
 
 // wasmFilterConfig is a plugin's wasm filter config. PluginConfig.name is
@@ -134,11 +244,15 @@ func pluginCode(p plugins.Plugin) *corev3.AsyncDataSource {
 	}}}
 }
 
-// pluginClusters returns the source clusters of the remote plugins, in name
-// order.
+// pluginClusters returns the source clusters of the remote wasm plugins and
+// the service clusters of the ext_proc plugins, in name order.
 func pluginClusters(plugs []plugins.Plugin) []*clusterv3.Cluster {
 	var out []*clusterv3.Cluster
 	for _, p := range plugs {
+		if p.ExtProc != nil {
+			out = append(out, extProcCluster(p))
+			continue
+		}
 		if !p.Source.IsRemote() {
 			continue
 		}
@@ -149,6 +263,37 @@ func pluginClusters(plugs []plugins.Plugin) []*clusterv3.Cluster {
 		}))
 	}
 	return out
+}
+
+// extProcCluster is an ext_proc plugin's gRPC service cluster: HTTP/2,
+// with TLS (ALPN h2, SNI and SAN pinned to the server name) when
+// configured.
+func extProcCluster(p plugins.Plugin) *clusterv3.Cluster {
+	s := p.ExtProc.Service
+	c := buildAuthCluster(pluginServiceClusterName(p.Name), &authService{
+		address:    s.Authority(),
+		serverName: s.ServerName,
+		useTLS:     s.TLS,
+	})
+	c.TypedExtensionProtocolOptions = map[string]*anypb.Any{
+		httpProtocolOptionsName: mustAny(&upstreamhttpv3.HttpProtocolOptions{
+			UpstreamProtocolOptions: &upstreamhttpv3.HttpProtocolOptions_ExplicitHttpConfig_{ExplicitHttpConfig: &upstreamhttpv3.HttpProtocolOptions_ExplicitHttpConfig{
+				ProtocolConfig: &upstreamhttpv3.HttpProtocolOptions_ExplicitHttpConfig_Http2ProtocolOptions{Http2ProtocolOptions: &corev3.Http2ProtocolOptions{}},
+			}},
+		}),
+	}
+	if c.TransportSocket != nil {
+		tlsCtx := &tlsv3.UpstreamTlsContext{}
+		if err := c.TransportSocket.GetTypedConfig().UnmarshalTo(tlsCtx); err != nil {
+			panic(fmt.Sprintf("xds: ext_proc cluster TLS context: %v", err))
+		}
+		if tlsCtx.CommonTlsContext == nil {
+			tlsCtx.CommonTlsContext = &tlsv3.CommonTlsContext{}
+		}
+		tlsCtx.CommonTlsContext.AlpnProtocols = []string{"h2"}
+		c.TransportSocket.ConfigType = &corev3.TransportSocket_TypedConfig{TypedConfig: mustAny(tlsCtx)}
+	}
+	return c
 }
 
 // filterPluginRoutes rejects (only) the routers whose plugin middlewares
@@ -192,29 +337,50 @@ func resolveRoutePlugins(chain []model.Middleware, cat *plugins.Config) ([]model
 		if err != nil {
 			return nil, fmt.Errorf("middleware %q: %w", m.Name, err)
 		}
-		merged, err := p.MergedConfigJSON(m.Plugin.Config)
-		if err != nil {
-			return nil, fmt.Errorf("middleware %q plugin.config: %w", m.Name, err)
+		pm := *m.Plugin
+		pm.ResolvedKind = p.Kind
+		if p.Kind == plugins.KindExtProc {
+			mode, err := p.RouteProcessingMode(m.Plugin.Config)
+			if err != nil {
+				return nil, fmt.Errorf("middleware %q plugin.config: %w", m.Name, err)
+			}
+			pm.ResolvedConfig, pm.BuffersBody = mode.ResolvedJSON(), mode.BuffersBody()
+		} else {
+			merged, err := p.MergedConfigJSON(m.Plugin.Config)
+			if err != nil {
+				return nil, fmt.Errorf("middleware %q plugin.config: %w", m.Name, err)
+			}
+			pm.ResolvedConfig = merged
 		}
 		if out == nil {
 			out = append([]model.Middleware(nil), chain...)
 		}
-		pm := *m.Plugin
-		pm.ResolvedConfig = merged
 		out[i].Plugin = &pm
 	}
 	return out, nil
 }
 
 // applyRoutePlugin enables a resolved plugin middleware on a generated
-// route and writes its merged config to the route metadata.
-func applyRoutePlugin(er *routev3.Route, pm *model.PluginMiddleware) {
+// route: a wasm plugin with its merged config written to the route
+// metadata, an ext_proc plugin with its processing mode in its per-route
+// config.
+func applyRoutePlugin(er *routev3.Route, pm *model.PluginMiddleware) error {
 	if er.TypedPerFilterConfig == nil {
 		er.TypedPerFilterConfig = map[string]*anypb.Any{}
 	}
+	if pm.ResolvedKind == plugins.KindExtProc {
+		mode, err := plugins.ResolvedProcessingMode(pm.ResolvedConfig)
+		if err != nil {
+			return fmt.Errorf("plugin %q: %w", pm.Name, err)
+		}
+		er.TypedPerFilterConfig[extProcFilterName(pm.Name)] = mustAny(&extprocv3.ExtProcPerRoute{
+			Override: &extprocv3.ExtProcPerRoute_Overrides{Overrides: &extprocv3.ExtProcOverrides{ProcessingMode: extProcMode(mode)}},
+		})
+		return nil
+	}
 	er.TypedPerFilterConfig[pluginFilterName(pm.Name)] = matchDelegateRouteEnable()
 	if pm.ResolvedConfig == "" {
-		return
+		return nil
 	}
 	if er.Metadata == nil {
 		er.Metadata = &corev3.Metadata{}
@@ -228,13 +394,14 @@ func applyRoutePlugin(er *routev3.Route, pm *model.PluginMiddleware) {
 		er.Metadata.FilterMetadata[pluginMetadataNamespace] = st
 	}
 	st.Fields[pm.Name] = structpb.NewStringValue(pm.ResolvedConfig)
+	return nil
 }
 
 // resetRoutePlugins removes what applyRoutePlugin wrote, so a recompiled
 // route never keeps a stale plugin enable.
 func resetRoutePlugins(er *routev3.Route) {
 	for name := range er.TypedPerFilterConfig {
-		if strings.HasPrefix(name, pluginFilterPrefix) {
+		if strings.HasPrefix(name, pluginFilterPrefix) || strings.HasPrefix(name, extProcFilterPrefix) {
 			delete(er.TypedPerFilterConfig, name)
 		}
 	}

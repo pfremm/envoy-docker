@@ -4,4 +4,7 @@ plugins:
     source: {path: /etc/envoy/plugins/wasm_header.wasm}
     config: {header: x-plugin-test, value: default}
   - name: later
+    kind: dynamic_module
+  - name: ext-proc-header
     kind: ext_proc
+    service: {address: "ext-proc:9000"}

@@ -131,7 +131,9 @@ func applyRouteMiddlewares(er *routev3.Route, chain []model.Middleware) error {
 			}
 			er.TypedPerFilterConfig[grpcWebFilterName] = matchDelegateRouteEnable()
 		case m.Plugin != nil:
-			applyRoutePlugin(er, m.Plugin)
+			if err := applyRoutePlugin(er, m.Plugin); err != nil {
+				return err
+			}
 		case m.CircuitBreaker != nil:
 			// Circuit breakers are cluster-scoped; handled in cluster building.
 		case m.Errors != nil:
