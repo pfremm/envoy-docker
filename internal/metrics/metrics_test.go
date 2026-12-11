@@ -206,6 +206,7 @@ func TestNilReceiverIsNoOp(t *testing.T) {
 	m.XDSStreamClosed("", false)
 	m.DockerEvent("start")
 	m.DockerScanSucceeded(time.Now())
+	m.StaticConfigReloaded(true)
 
 	var c *RouterCounts
 	c.RoutersAccepted(ProtocolHTTP, 1)
@@ -222,6 +223,7 @@ func TestHandlerServesExposition(t *testing.T) {
 	m.XDSStreamOpened("", false)
 	m.DockerEvent("start")
 	m.DockerScanSucceeded(time.Now())
+	m.StaticConfigReloaded(false)
 
 	rec := httptest.NewRecorder()
 	m.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
@@ -242,6 +244,9 @@ func TestHandlerServesExposition(t *testing.T) {
 		`envoy_cp_xds_streams{type="ads"} 1`,
 		"envoy_cp_docker_last_successful_scan_timestamp_seconds",
 		`envoy_cp_docker_events_total{action="start"} 1`,
+		`envoy_cp_static_config_reloads_total{result="failure"} 1`,
+		`envoy_cp_static_config_reloads_total{result="success"} 0`,
+		"envoy_cp_static_config_last_reload_success 0",
 		"go_goroutines",
 		"process_",
 	} {
@@ -313,5 +318,37 @@ func TestResourceType(t *testing.T) {
 		if got := ResourceType(url); got != want {
 			t.Errorf("ResourceType(%q) = %q, want %q", url, got, want)
 		}
+	}
+}
+
+func TestStaticConfigReloads(t *testing.T) {
+	m := New()
+	// Both results are exported (as 0), and the gauge starts at 1: startup
+	// exits on a broken file.
+	for _, r := range []string{"success", "failure"} {
+		if got := testutil.ToFloat64(m.staticReloads.WithLabelValues(r)); got != 0 {
+			t.Errorf("pre-created %s series = %v, want 0", r, got)
+		}
+	}
+	if got := testutil.ToFloat64(m.staticLastReloadSuccess); got != 1 {
+		t.Errorf("initial last_reload_success = %v, want 1", got)
+	}
+
+	m.StaticConfigReloaded(true)
+	m.StaticConfigReloaded(false)
+	m.StaticConfigReloaded(false)
+	if got := testutil.ToFloat64(m.staticLastReloadSuccess); got != 0 {
+		t.Errorf("last_reload_success after a failure = %v, want 0", got)
+	}
+	m.StaticConfigReloaded(true)
+
+	if got := testutil.ToFloat64(m.staticReloads.WithLabelValues("success")); got != 2 {
+		t.Errorf("reloads{success} = %v, want 2", got)
+	}
+	if got := testutil.ToFloat64(m.staticReloads.WithLabelValues("failure")); got != 2 {
+		t.Errorf("reloads{failure} = %v, want 2", got)
+	}
+	if got := testutil.ToFloat64(m.staticLastReloadSuccess); got != 1 {
+		t.Errorf("last_reload_success after recovery = %v, want 1", got)
 	}
 }

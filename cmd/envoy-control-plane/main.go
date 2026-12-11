@@ -52,10 +52,17 @@ func run(logger *slog.Logger) error {
 		m = metrics.New()
 	}
 
-	staticRoutes, rejected, err := staticconfig.Load(cfg.StaticConfigPath)
+	// The static routes file must load at startup. Later it is re-read
+	// whenever it changes (Watch) and on every docker scan (the resync
+	// fallback); a reload that fails keeps the last good routes.
+	staticReloader, err := staticconfig.NewReloader(cfg.StaticConfigPath, logger)
 	if err != nil {
 		return fmt.Errorf("loading static config: %w", err)
 	}
+	if m != nil {
+		staticReloader.SetObserver(m)
+	}
+	staticRoutes, rejected, _ := staticReloader.Current()
 	for _, r := range rejected {
 		logger.Error("rejecting static router", "origin", r.Origin, "subdomain", r.Subdomain, "reason", r.Reason)
 	}
@@ -143,9 +150,15 @@ func run(logger *slog.Logger) error {
 		// rejections that never reach the build, plus what Merge and the
 		// build itself drop.
 		routers := &routerAccounting{RouterCounts: &metrics.RouterCounts{}}
+		staticRoutes, rejected, staticErr := staticReloader.Current()
 		routers.RoutersRejected(metrics.SourceStatic, metrics.ReasonStaticConfig, len(rejected))
 		for _, r := range rejected {
 			routers.RouterRejectedRecord(r.Record())
+		}
+		// A failed reload is a file, not a router: it shows on the info
+		// page but is not counted in routers_rejected.
+		if rec := staticconfig.FileRejection(cfg.StaticConfigPath, staticErr); rec != nil {
+			routers.records = append(routers.records, *rec)
 		}
 		for reason, n := range dockerConfig.Rejected {
 			routers.RoutersRejected(metrics.SourceDocker, metrics.Reason(reason), n)
@@ -186,8 +199,22 @@ func run(logger *slog.Logger) error {
 	// Publish once immediately with just the static routes (if any), so
 	// static-only backends stay routable even if the docker daemon is
 	// unreachable or slow to answer the first scan.
-	if err := applyUpdate(model.Configuration{HTTP: model.HTTPConfiguration{Routes: map[string]model.Route{}, Services: map[string]model.HTTPService{}}}); err != nil {
+	initialConfig := model.Configuration{HTTP: model.HTTPConfiguration{Routes: map[string]model.Route{}, Services: map[string]model.HTTPService{}}}
+	if err := applyUpdate(initialConfig); err != nil {
 		logger.Error("failed to publish initial snapshot", "error", err)
+	}
+
+	// staticChanged stays nil (never ready) without a static config.
+	var staticChanged chan struct{}
+	staticWatchDone := make(chan struct{})
+	if cfg.StaticConfigPath != "" {
+		staticChanged = make(chan struct{}, 1)
+		go func() {
+			defer close(staticWatchDone)
+			_ = staticReloader.Watch(ctx, staticChanged)
+		}()
+	} else {
+		close(staticWatchDone)
 	}
 
 	watchErrCh := make(chan error, 1)
@@ -197,11 +224,14 @@ func run(logger *slog.Logger) error {
 
 	applyErrCh := make(chan error, 1)
 	go func() {
-		for routes := range updates {
-			if err := applyUpdate(routes); err != nil {
-				logger.Error("failed to apply docker route update", "error", err)
-			}
+		loop := buildLoop{
+			updates: updates,
+			changed: staticChanged,
+			reload:  staticReloader.Reload,
+			apply:   applyUpdate,
+			logger:  logger,
 		}
+		loop.run(initialConfig)
 		applyErrCh <- nil
 	}()
 
@@ -277,6 +307,7 @@ func run(logger *slog.Logger) error {
 		}
 		<-watchErrCh
 		<-applyErrCh
+		<-staticWatchDone
 		return nil
 	case err := <-watchErrCh:
 		adsServer.GracefulStopTimeout(xds.DefaultGracefulStopTimeout)
@@ -289,6 +320,44 @@ func run(logger *slog.Logger) error {
 	case err := <-metricsErrCh:
 		adsServer.GracefulStopTimeout(xds.DefaultGracefulStopTimeout)
 		return fmt.Errorf("metrics server stopped: %w", err)
+	}
+}
+
+// buildLoop serializes every snapshot build in one goroutine: one per
+// docker update, and one per static routes file change (rebuilt with the
+// last docker configuration).
+type buildLoop struct {
+	updates <-chan model.Configuration
+	// changed is notified when the static routes file changed; nil without
+	// a static config.
+	changed <-chan struct{}
+	// reload re-checks the static routes file. It runs before every docker
+	// build, so each docker event and RESYNC_INTERVAL scan also picks up
+	// file changes the watch missed (e.g. on a single-file bind mount).
+	reload func() bool
+	apply  func(model.Configuration) error
+	logger *slog.Logger
+}
+
+// run builds until updates is closed, starting from the docker
+// configuration last.
+func (l buildLoop) run(last model.Configuration) {
+	for {
+		select {
+		case dockerConfig, ok := <-l.updates:
+			if !ok {
+				return
+			}
+			l.reload()
+			last = dockerConfig
+			if err := l.apply(last); err != nil {
+				l.logger.Error("failed to apply docker route update", "error", err)
+			}
+		case <-l.changed:
+			if err := l.apply(last); err != nil {
+				l.logger.Error("failed to apply static route update", "error", err)
+			}
+		}
 	}
 }
 

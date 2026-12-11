@@ -16,6 +16,9 @@ const (
 	// KindContainer is a whole container skipped because its labels could
 	// not even be attributed to individual routers.
 	KindContainer = "container"
+	// KindFile is a whole config file that failed to reload; the last
+	// good version of it stays in use.
+	KindFile = "file"
 )
 
 // Rejection records one router, middleware or service that discovery, the

@@ -88,7 +88,12 @@ func Load(path string) (map[string]model.Route, []Rejection, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading static config %s: %w", path, err)
 	}
+	return parse(path, data)
+}
 
+// parse is Load on the already-read contents of the file at path.
+func parse(path string, data []byte) (map[string]model.Route, []Rejection, error) {
+	routes := map[string]model.Route{}
 	var parsed fileFormat
 	if err := yaml.Unmarshal(data, &parsed); err != nil {
 		return nil, nil, fmt.Errorf("parsing static config %s: %w", path, err)

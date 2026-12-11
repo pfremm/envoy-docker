@@ -1,13 +1,14 @@
 // Package metrics exposes the control plane's Prometheus metrics: snapshot
 // builds and publishes, accepted/rejected routers, connected xDS streams,
-// Envoy ACKs/NACKs and docker event/scan activity.
+// Envoy ACKs/NACKs, docker event/scan activity and static routes file
+// reloads.
 //
 // Every label value comes from a small fixed set defined here (reason
 // classes, resource types, stream types, docker actions): never a router,
 // container, host name, Envoy node ID or error string, so the series count stays bounded
 // and nothing operator- or label-derived leaks through /metrics.
 //
-// Lower packages (xds, dockerwatch) declare tiny observer interfaces that
+// Lower packages (xds, dockerwatch, staticconfig) declare tiny observer interfaces that
 // *Metrics satisfies, and import this package only for its label constants;
 // this package imports nothing from the rest of the module. Every recording
 // method is nil-receiver safe, so callers pass a nil *Metrics when metrics
@@ -229,6 +230,9 @@ type Metrics struct {
 
 	dockerLastScan prometheus.Gauge
 	dockerEvents   *prometheus.CounterVec
+
+	staticReloads           *prometheus.CounterVec
+	staticLastReloadSuccess prometheus.Gauge
 }
 
 // New creates a Metrics with its own registry holding the Go runtime and
@@ -297,6 +301,14 @@ func New() *Metrics {
 			Namespace: namespace, Name: "docker_events_total",
 			Help: "Docker events received, by normalised action.",
 		}, []string{"action"}),
+		staticReloads: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace, Name: "static_config_reloads_total",
+			Help: "Static routes file reloads that re-parsed changed content (success) or newly failed (failure); unchanged content is not counted.",
+		}, []string{"result"}),
+		staticLastReloadSuccess: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: namespace, Name: "static_config_last_reload_success",
+			Help: "1 when the latest static routes file (re)load succeeded, 0 while the last good config is kept after a failed reload.",
+		}),
 	}
 	m.registry.MustRegister(
 		collectors.NewGoCollector(),
@@ -306,12 +318,19 @@ func New() *Metrics {
 		m.routersAccepted, m.routersRejected,
 		m.xdsStreams, m.xdsAcks, m.xdsNacks, m.xdsNacking,
 		m.dockerLastScan, m.dockerEvents,
+		m.staticReloads, m.staticLastReloadSuccess,
 	)
 	// Pre-create the fixed-label series so they are exported (as 0) before
 	// the first observation.
 	for _, r := range []string{"published", "unchanged"} {
 		m.publishes.WithLabelValues(r)
 	}
+	for _, r := range []string{"success", "failure"} {
+		m.staticReloads.WithLabelValues(r)
+	}
+	// Startup exits on a broken static file, so a running control plane
+	// starts from a good load.
+	m.staticLastReloadSuccess.Set(1)
 	for _, p := range []Protocol{ProtocolHTTP, ProtocolTCP} {
 		m.routersAccepted.WithLabelValues(string(p))
 	}
@@ -457,4 +476,19 @@ func (m *Metrics) DockerScanSucceeded(at time.Time) {
 		return
 	}
 	m.dockerLastScan.Set(float64(at.UnixNano()) / 1e9)
+}
+
+// StaticConfigReloaded records one static routes file reload that re-parsed
+// changed content (ok) or newly failed (!ok, the last good config is kept).
+func (m *Metrics) StaticConfigReloaded(ok bool) {
+	if m == nil {
+		return
+	}
+	if ok {
+		m.staticReloads.WithLabelValues("success").Inc()
+		m.staticLastReloadSuccess.Set(1)
+	} else {
+		m.staticReloads.WithLabelValues("failure").Inc()
+		m.staticLastReloadSuccess.Set(0)
+	}
 }
