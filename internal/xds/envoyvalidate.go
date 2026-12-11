@@ -25,6 +25,7 @@ import (
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
+	wasmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/wasm/v3"
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
 	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -270,10 +271,49 @@ func PlaceholderMissingSDSFiles(b *bootstrapv3.Bootstrap, dir string) ([]string,
 	return sortedResourceNames(p.written), nil
 }
 
+// PlaceholderMissingPluginFiles points every local Wasm plugin module in b
+// whose file does not exist (plugin catalog paths only exist inside the
+// Envoy container) at PlaceholderWasmModule written to dir, descending into
+// Any-packed typed configs. Envoy's validate mode loads the module (an
+// invalid one fails with "Unable to create Wasm plugin"), so the placeholder
+// is a real, do-nothing proxy-wasm module. It returns the replaced paths,
+// sorted and distinct.
+func PlaceholderMissingPluginFiles(b *bootstrapv3.Bootstrap, dir string) ([]string, error) {
+	p := &sdsPlaceholders{dir: dir, written: map[string]string{}, wasm: true}
+	if _, err := p.walk(b.ProtoReflect()); err != nil {
+		return nil, err
+	}
+	return sortedResourceNames(p.written), nil
+}
+
+// PlaceholderWasmModule is the smallest module Envoy v1.37 accepts as a
+// proxy-wasm plugin: it exports memory, proxy_abi_version_0_2_1 and
+// proxy_on_memory_allocate, and nothing else (every other callback is
+// optional), so the plugin does nothing.
+var PlaceholderWasmModule = []byte{
+	0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic, version 1
+	// type section: () -> (), (i32) -> i32
+	0x01, 0x09, 0x02, 0x60, 0x00, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x7f,
+	// function section: two functions of types 0 and 1
+	0x03, 0x03, 0x02, 0x00, 0x01,
+	// memory section: one memory of at least one page
+	0x05, 0x03, 0x01, 0x00, 0x01,
+	// export section
+	0x07, 0x3f, 0x03,
+	0x06, 'm', 'e', 'm', 'o', 'r', 'y', 0x02, 0x00,
+	0x17, 'p', 'r', 'o', 'x', 'y', '_', 'a', 'b', 'i', '_', 'v', 'e', 'r', 's', 'i', 'o', 'n', '_', '0', '_', '2', '_', '1', 0x00, 0x00,
+	0x18, 'p', 'r', 'o', 'x', 'y', '_', 'o', 'n', '_', 'm', 'e', 'm', 'o', 'r', 'y', '_', 'a', 'l', 'l', 'o', 'c', 'a', 't', 'e', 0x00, 0x01,
+	// code section: an empty body, and one returning i32 0
+	0x0a, 0x09, 0x02, 0x02, 0x00, 0x0b, 0x04, 0x00, 0x41, 0x00, 0x0b,
+}
+
+// sdsPlaceholders rewrites missing SDS secret files, or (wasm) missing
+// local Wasm modules, to placeholders.
 type sdsPlaceholders struct {
 	dir string
 	// written maps a replaced path to its placeholder file.
 	written map[string]string
+	wasm    bool
 }
 
 // walk rewrites m in place and reports whether anything changed.
@@ -313,9 +353,28 @@ func (p *sdsPlaceholders) walk(m protoreflect.Message) (bool, error) {
 
 func (p *sdsPlaceholders) visit(m protoreflect.Message) (bool, error) {
 	switch msg := m.Interface().(type) {
+	case *wasmv3.VmConfig:
+		local := msg.GetCode().GetLocal()
+		path := local.GetFilename()
+		if !p.wasm || path == "" {
+			return false, nil
+		}
+		if _, err := os.Stat(path); err == nil {
+			return false, nil
+		}
+		placeholder, ok := p.written[path]
+		if !ok {
+			placeholder = filepath.Join(p.dir, fmt.Sprintf("wasm-placeholder-%d.wasm", len(p.written)))
+			if err := os.WriteFile(placeholder, PlaceholderWasmModule, 0o644); err != nil {
+				return false, err
+			}
+			p.written[path] = placeholder
+		}
+		local.Specifier = &corev3.DataSource_Filename{Filename: placeholder}
+		return true, nil
 	case *tlsv3.SdsSecretConfig:
 		path := msg.GetSdsConfig().GetPathConfigSource().GetPath()
-		if path == "" {
+		if p.wasm || path == "" {
 			return false, nil
 		}
 		if _, err := os.Stat(path); err == nil {

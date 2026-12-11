@@ -30,6 +30,7 @@ import (
 	"github.com/bryanpfremm/envoy-control-plane/internal/metrics"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 	"github.com/bryanpfremm/envoy-control-plane/internal/pipeline"
+	"github.com/bryanpfremm/envoy-control-plane/internal/plugins"
 	"github.com/bryanpfremm/envoy-control-plane/internal/sso"
 	"github.com/bryanpfremm/envoy-control-plane/internal/staticconfig"
 	"github.com/bryanpfremm/envoy-control-plane/internal/xds"
@@ -130,6 +131,9 @@ func run(logger *slog.Logger) error {
 	// that fails to load never stops the control plane: it only rejects the
 	// sso-labeled routers.
 	ssoLoader := sso.NewLoader(cfg.SSOConfigPath, logger)
+	// The plugin catalog is re-read the same way (plugins.Loader); a file
+	// that stops loading keeps the last good catalog in use.
+	pluginLoader := plugins.NewLoader(cfg.PluginsConfigPath, logger)
 
 	snapCfg := pipeline.SnapshotConfig(&cfg, logger)
 
@@ -152,12 +156,15 @@ func run(logger *slog.Logger) error {
 	applyUpdate := func(dockerConfig model.Configuration) error {
 		start := time.Now()
 		staticRoutes, rejected, staticErr := staticReloader.Current()
+		pluginCatalog := pluginLoader.Current()
 		res, err := pipeline.Build(snapCfg, pipeline.Inputs{
 			Docker:         dockerConfig,
 			StaticRoutes:   staticRoutes,
 			StaticRejected: rejected,
 			StaticFile:     staticconfig.FileRejection(cfg.StaticConfigPath, staticErr),
 			SSO:            ssoLoader.Current(),
+			Plugins:        pluginCatalog,
+			PluginsFile:    pluginLoader.FileRejection(),
 		}, logger)
 		if err != nil {
 			m.ObserveBuild(time.Since(start), false)
@@ -181,7 +188,7 @@ func run(logger *slog.Logger) error {
 		// ones: route metadata that never reaches Envoy (e.g. the origin
 		// container name after a rename) still shows up.
 		if infoSrv != nil {
-			infoSrv.Update(buildInfoView(cfg, merged, res.Rejections, version))
+			infoSrv.Update(buildInfoView(cfg, merged, res.Rejections, res.Plugins, version))
 		}
 		return nil
 	}
@@ -353,7 +360,7 @@ func (l buildLoop) run(last model.Configuration) {
 
 // buildInfoView converts the current merged route map and the build's
 // rejection records into the read-only view the info page renders.
-func buildInfoView(cfg config.Config, routes map[string]model.Route, rejections []model.Rejection, version string) infoserver.View {
+func buildInfoView(cfg config.Config, routes map[string]model.Route, rejections []model.Rejection, plugs []pipeline.PluginStatus, version string) infoserver.View {
 	names := make([]string, 0, len(routes))
 	for name := range routes {
 		names = append(names, name)
@@ -383,6 +390,21 @@ func buildInfoView(cfg config.Config, routes map[string]model.Route, rejections 
 		rejected = append(rejected, infoserver.Rejection(r))
 	}
 
+	pluginViews := make([]infoserver.Plugin, 0, len(plugs))
+	for _, ps := range plugs {
+		p := ps.Plugin
+		pluginViews = append(pluginViews, infoserver.Plugin{
+			Name:        p.Name,
+			Kind:        p.Kind,
+			Phase:       p.Phase,
+			FailureMode: p.FailureMode,
+			Source:      p.Location(),
+			SHA256:      p.Source.SHA256,
+			VMID:        p.VMID,
+			Routers:     ps.Routers,
+		})
+	}
+
 	return infoserver.View{
 		Settings: infoserver.Settings{
 			BaseDomain:         cfg.BaseDomain,
@@ -393,9 +415,11 @@ func buildInfoView(cfg config.Config, routes map[string]model.Route, rejections 
 			CertSecretName:     cfg.CertSecretName,
 			ACMESDSClusterName: cfg.ACMESDSClusterName,
 			StaticConfigPath:   cfg.StaticConfigPath,
+			PluginsConfigPath:  cfg.PluginsConfigPath,
 			Tracing:            cfg.Tracing,
 		},
 		Routes:     views,
+		Plugins:    pluginViews,
 		Rejections: rejected,
 		Version:    version,
 		UpdatedAt:  time.Now(),

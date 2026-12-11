@@ -25,6 +25,7 @@ import (
 	"github.com/bryanpfremm/envoy-control-plane/internal/dockerwatch"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 	"github.com/bryanpfremm/envoy-control-plane/internal/pipeline"
+	"github.com/bryanpfremm/envoy-control-plane/internal/plugins"
 	"github.com/bryanpfremm/envoy-control-plane/internal/sso"
 	"github.com/bryanpfremm/envoy-control-plane/internal/staticconfig"
 	"github.com/bryanpfremm/envoy-control-plane/internal/xds"
@@ -65,14 +66,15 @@ const usage = `Usage: envoy-control-plane check [flags]
 
 Validate configuration without running the control plane: load the same
 environment settings (BASE_DOMAIN, ports, entrypoints, STATIC_CONFIG_PATH,
-SSO_CONFIG_PATH, DOCKER_NETWORK, ...), static routes, SSO profiles and
-docker-compose labels and/or live containers, build the xDS snapshot exactly
+SSO_CONFIG_PATH, PLUGINS_CONFIG_PATH, DOCKER_NETWORK, ...), static routes,
+SSO profiles, the plugin catalog and docker-compose labels and/or live containers, build the xDS snapshot exactly
 as the running control plane would, and report every accepted and rejected
 router.
 
 Flags:
   --static PATH           static routes YAML (overrides STATIC_CONFIG_PATH)
   --sso PATH              SSO profiles YAML (overrides SSO_CONFIG_PATH)
+  --plugins PATH          plugin catalog YAML (overrides PLUGINS_CONFIG_PATH)
   --compose PATH          docker-compose file; repeat to merge files like
                           docker compose -f a -f b
   --compose-project NAME  compose project name for generated container names
@@ -92,8 +94,8 @@ Flags:
 
 Exit codes:
   0  built, nothing rejected (and Envoy validation passed, if requested)
-  1  something was rejected, the SSO config has errors, or Envoy rejected
-     the config
+  1  something was rejected, the SSO config or plugin catalog has errors,
+     or Envoy rejected the config
   2  usage error, an input could not be loaded (missing file, bad YAML,
      compose parse or interpolation error, docker unreachable with
      --docker), or the snapshot build failed
@@ -106,6 +108,7 @@ func (l *stringList) Set(v string) error { *l = append(*l, v); return nil }
 
 type options struct {
 	static, sso    *string
+	plugins        *string
 	composeFiles   stringList
 	composeProject string
 	docker         bool
@@ -148,6 +151,9 @@ func Run(args []string, stdout, stderr io.Writer, lookup compose.LookupFunc) int
 	}
 	if opts.sso != nil {
 		cfg.SSOConfigPath = *opts.sso
+	}
+	if opts.plugins != nil {
+		cfg.PluginsConfigPath = *opts.plugins
 	}
 
 	staticRoutes, staticRejected, err := staticconfig.Load(cfg.StaticConfigPath)
@@ -192,11 +198,13 @@ func Run(args []string, stdout, stderr io.Writer, lookup compose.LookupFunc) int
 	// The same discovery and build as the running control plane.
 	discovered := dockerwatch.Discover(containers, cfg.DockerNetwork, logger)
 	ssoCfg := sso.NewLoader(cfg.SSOConfigPath, logger).Current()
+	pluginCfg := plugins.NewLoader(cfg.PluginsConfigPath, logger).Current()
 	res, err := pipeline.Build(pipeline.SnapshotConfig(&cfg, logger), pipeline.Inputs{
 		Docker:         discovered,
 		StaticRoutes:   staticRoutes,
 		StaticRejected: staticRejected,
 		SSO:            ssoCfg,
+		Plugins:        pluginCfg,
 	}, logger)
 	if err != nil {
 		return fail("building snapshot: %v", err)
@@ -209,6 +217,7 @@ func Run(args []string, stdout, stderr io.Writer, lookup compose.LookupFunc) int
 	rep := newReport(&cfg, discovered, res, version, composeNames)
 	rep.ReplacedContainers = replaced
 	rep.Errors = append(rep.Errors, ssoErrors(ssoCfg)...)
+	rep.Errors = append(rep.Errors, pluginErrors(pluginCfg)...)
 
 	reportOut := stdout
 	if opts.dump != "" {
@@ -254,9 +263,10 @@ func parseFlags(args []string, stdout, stderr io.Writer, lookup compose.LookupFu
 	var opts options
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var static, ssoPath string
+	var static, ssoPath, pluginsPath string
 	fs.StringVar(&static, "static", "", "")
 	fs.StringVar(&ssoPath, "sso", "", "")
+	fs.StringVar(&pluginsPath, "plugins", "", "")
 	fs.Var(&opts.composeFiles, "compose", "")
 	fs.StringVar(&opts.composeProject, "compose-project", "", "")
 	fs.BoolVar(&opts.docker, "docker", false, "")
@@ -289,6 +299,8 @@ func parseFlags(args []string, stdout, stderr io.Writer, lookup compose.LookupFu
 			opts.static = &static
 		case "sso":
 			opts.sso = &ssoPath
+		case "plugins":
+			opts.plugins = &pluginsPath
 		}
 	})
 	switch opts.dump {
@@ -346,6 +358,23 @@ func ssoErrors(c *sso.Config) []string {
 	return out
 }
 
+// pluginErrors lists what is wrong with the plugin catalog: the file failing
+// to load (every router using a plugin middleware is then rejected, as at
+// runtime) and each invalid entry.
+func pluginErrors(c *plugins.Config) []string {
+	if c == nil {
+		return nil
+	}
+	if c.LoadErr != nil {
+		return []string{model.RedactSecrets("plugins: " + c.LoadErr.Error() + " (every router using a plugin middleware is rejected)")}
+	}
+	var out []string
+	for _, name := range sortedKeys(c.Invalid) {
+		out = append(out, model.RedactSecrets(fmt.Sprintf("plugins: entry %q is invalid: %v", name, c.Invalid[name])))
+	}
+	return out
+}
+
 // EnvoyResult is the outcome of the Envoy validation.
 type EnvoyResult struct {
 	Binary string `json:"binary"`
@@ -353,6 +382,10 @@ type EnvoyResult struct {
 	// PlaceholderSecrets are the SDS secret files referenced by the
 	// config that do not exist here, validated with placeholders.
 	PlaceholderSecrets []string `json:"placeholder_secrets,omitempty"`
+	// PlaceholderPlugins are the local Wasm plugin modules referenced by
+	// the config that do not exist here, validated with a do-nothing
+	// placeholder module.
+	PlaceholderPlugins []string `json:"placeholder_plugins,omitempty"`
 	// Output is Envoy's output (only kept when it failed).
 	Output string `json:"output,omitempty"`
 }
@@ -365,12 +398,16 @@ func validateWithEnvoy(bin string, timeout time.Duration, res pipeline.Result) (
 	defer os.RemoveAll(dir)
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	// The SSO secrets' sds_path files live in the Envoy container, not
-	// here: missing ones are replaced by placeholders.
-	var placeholders []string
+	// The SSO secrets' sds_path files and the plugin catalog's local Wasm
+	// modules live in the Envoy container, not here: missing ones are
+	// replaced by placeholders.
+	var placeholders, pluginPlaceholders []string
 	var placeholderErr error
 	v, err := xds.EnvoyValidate(ctx, bin, dir, res.Snapshot, func(b *bootstrapv3.Bootstrap) {
 		placeholders, placeholderErr = xds.PlaceholderMissingSDSFiles(b, dir)
+		if placeholderErr == nil {
+			pluginPlaceholders, placeholderErr = xds.PlaceholderMissingPluginFiles(b, dir)
+		}
 	})
 	if placeholderErr != nil {
 		return nil, placeholderErr
@@ -378,7 +415,7 @@ func validateWithEnvoy(bin string, timeout time.Duration, res pipeline.Result) (
 	if err != nil {
 		return nil, err
 	}
-	out := &EnvoyResult{Binary: bin, Passed: v.Passed, PlaceholderSecrets: placeholders}
+	out := &EnvoyResult{Binary: bin, Passed: v.Passed, PlaceholderSecrets: placeholders, PlaceholderPlugins: pluginPlaceholders}
 	if !v.Passed {
 		out.Output = strings.TrimSpace(string(v.Output))
 	}

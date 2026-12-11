@@ -265,6 +265,9 @@ func (r *Report) writeText(w io.Writer) error {
 		if len(ev.PlaceholderSecrets) > 0 {
 			fmt.Fprintf(&b, "\nSDS secret files not present here, validated with placeholders: %s\n", strings.Join(ev.PlaceholderSecrets, ", "))
 		}
+		if len(ev.PlaceholderPlugins) > 0 {
+			fmt.Fprintf(&b, "\nPlugin modules not present here, validated with a do-nothing placeholder module: %s\n", strings.Join(ev.PlaceholderPlugins, ", "))
+		}
 		if ev.Passed {
 			fmt.Fprintf(&b, "\nEnvoy validation (%s): passed\n", ev.Binary)
 		} else {

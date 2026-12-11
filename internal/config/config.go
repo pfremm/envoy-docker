@@ -48,6 +48,12 @@ type Config struct {
 	// .sso label are rejected. The file is re-read on every snapshot build.
 	SSOConfigPath string
 
+	// PluginsConfigPath, if set, points at the operator's plugin catalog
+	// YAML file (see docs/LABELS.md "Plugins"). Unset means no plugins:
+	// routers using a plugin middleware are rejected. The file is re-read
+	// on every snapshot build.
+	PluginsConfigPath string
+
 	// DockerHost, if set, overrides the Docker client's default connection
 	// target (e.g. a non-default socket path).
 	DockerHost string
@@ -200,6 +206,7 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 	cfg.StaticConfigPath = getenv("STATIC_CONFIG_PATH")
 	cfg.DockerHost = getenv("DOCKER_HOST")
 	cfg.SSOConfigPath = getenv("SSO_CONFIG_PATH")
+	cfg.PluginsConfigPath = getenv("PLUGINS_CONFIG_PATH")
 
 	if v := getenv("RESYNC_INTERVAL"); v != "" {
 		d, err := time.ParseDuration(v)

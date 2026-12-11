@@ -54,6 +54,7 @@ func applyRouteMiddlewares(er *routev3.Route, chain []model.Middleware) error {
 		delete(er.TypedPerFilterConfig, grpcWebFilterName)
 		delete(er.TypedPerFilterConfig, hstsRouteFilterName)
 	}
+	resetRoutePlugins(er)
 	var mutationOps []model.Middleware
 	for _, m := range chain {
 		switch {
@@ -129,6 +130,10 @@ func applyRouteMiddlewares(er *routev3.Route, chain []model.Middleware) error {
 				er.TypedPerFilterConfig = map[string]*anypb.Any{}
 			}
 			er.TypedPerFilterConfig[grpcWebFilterName] = matchDelegateRouteEnable()
+		case m.Plugin != nil:
+			if err := applyRoutePlugin(er, m.Plugin); err != nil {
+				return err
+			}
 		case m.CircuitBreaker != nil:
 			// Circuit breakers are cluster-scoped; handled in cluster building.
 		case m.Errors != nil:

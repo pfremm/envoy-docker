@@ -1,7 +1,7 @@
 // Package pipeline is the pure part of a snapshot build, shared by the
 // running control plane and the check command so both build exactly the
 // same thing: merge the static routes over the docker-discovered ones,
-// account for every accepted and rejected router, resolve SSO and build the
+// account for every accepted and rejected router, resolve SSO and plugins and build the
 // xDS snapshot. It never publishes, serves or records metrics.
 package pipeline
 
@@ -13,6 +13,7 @@ import (
 	"github.com/bryanpfremm/envoy-control-plane/internal/config"
 	"github.com/bryanpfremm/envoy-control-plane/internal/metrics"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
+	"github.com/bryanpfremm/envoy-control-plane/internal/plugins"
 	"github.com/bryanpfremm/envoy-control-plane/internal/sso"
 	"github.com/bryanpfremm/envoy-control-plane/internal/staticconfig"
 	"github.com/bryanpfremm/envoy-control-plane/internal/xds"
@@ -51,6 +52,11 @@ type Inputs struct {
 	StaticFile     *model.Rejection
 	// SSO is the current SSO config (nil: SSO_CONFIG_PATH unset).
 	SSO *sso.Config
+	// Plugins is the current plugin catalog (nil: PLUGINS_CONFIG_PATH
+	// unset); PluginsFile, when non-nil, is the record of a catalog file
+	// that failed to (re)load (plugins.Loader.FileRejection).
+	Plugins     *plugins.Config
+	PluginsFile *model.Rejection
 }
 
 // Result is one successful build.
@@ -70,6 +76,16 @@ type Result struct {
 	// Routers is the accepted/rejected router counts for the
 	// routers_accepted/routers_rejected metrics.
 	Routers *metrics.RouterCounts
+	// Plugins lists the catalog's loaded plugins with how many published
+	// routers enable each, sorted by name.
+	Plugins []PluginStatus
+}
+
+// PluginStatus is one loaded catalog plugin and its use.
+type PluginStatus struct {
+	Plugin plugins.Plugin
+	// Routers is the number of published routers enabling it.
+	Routers int
 }
 
 // Build merges in and builds its snapshot with base (see SnapshotConfig).
@@ -91,14 +107,26 @@ func Build(base xds.Config, in Inputs, logger *slog.Logger) (Result, error) {
 		routers.RoutersRejected(metrics.SourceDocker, metrics.Reason(reason), n)
 	}
 	routers.records = append(routers.records, in.Docker.Rejections...)
+	// Invalid catalog entries and a failed catalog (re)load are not routers
+	// either: shown on the info page, never counted.
+	routers.records = append(routers.records, in.Plugins.Rejections()...)
+	if in.PluginsFile != nil {
+		routers.records = append(routers.records, *in.PluginsFile)
+	}
 	merged := xds.MergeObserved(in.Docker.HTTP.Routes, in.StaticRoutes, logger, routers)
 	httpConfig := model.HTTPConfiguration{Routes: merged, Services: in.Docker.HTTP.Services, Middlewares: in.Docker.HTTP.Middlewares}
 	buildCfg := base
 	buildCfg.SSO = in.SSO
+	buildCfg.Plugins = in.Plugins
 	buildCfg.Routers = routers
 	snap, err := xds.BuildSnapshotForConfigWithTCP("", httpConfig, in.Docker.TCP, buildCfg)
 	if err != nil {
 		return Result{}, err
+	}
+	usage := xds.PluginUsage(routers.published)
+	var statuses []PluginStatus
+	for _, p := range in.Plugins.Sorted() {
+		statuses = append(statuses, PluginStatus{Plugin: p, Routers: usage[p.Name]})
 	}
 	return Result{
 		Snapshot:     snap,
@@ -107,6 +135,7 @@ func Build(base xds.Config, in Inputs, logger *slog.Logger) (Result, error) {
 		PublishedTCP: routers.publishedTCP,
 		Rejections:   routers.records,
 		Routers:      routers.RouterCounts,
+		Plugins:      statuses,
 	}, nil
 }
 

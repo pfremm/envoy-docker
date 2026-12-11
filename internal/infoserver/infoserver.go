@@ -25,6 +25,8 @@ type Settings struct {
 	CertSecretName     string
 	ACMESDSClusterName string
 	StaticConfigPath   string
+	// PluginsConfigPath is the plugin catalog file ("" when unset).
+	PluginsConfigPath string
 	// Tracing is the OpenTelemetry tracing of the HTTPS listeners
 	// (TRACING_*).
 	Tracing tracing.Settings
@@ -37,6 +39,24 @@ type Route struct {
 	Source    string
 	Endpoints []string
 	Origin    string
+}
+
+// Plugin is one row of the Plugins table: a loaded catalog plugin. It never
+// shows the plugin's config (which may carry secrets); Source is already
+// redacted (plugins.Plugin.Location: no URL userinfo, query or fragment;
+// an ext_proc plugin shows its grpc:// or grpcs:// service address).
+type Plugin struct {
+	Name        string
+	Kind        string
+	Phase       string
+	FailureMode string
+	Source      string
+	// SHA256 is the expected module digest of a remote source ("" for a
+	// local file).
+	SHA256 string
+	VMID   string
+	// Routers is the number of published routers enabling the plugin.
+	Routers int
 }
 
 // Rejection is one row of the Rejected table: a router, middleware,
@@ -58,6 +78,8 @@ type Rejection struct {
 type View struct {
 	Settings Settings
 	Routes   []Route
+	// Plugins is the loaded plugin catalog, sorted by name.
+	Plugins []Plugin
 	// Rejections is expected sorted (model.SortRejections order).
 	Rejections []Rejection
 	Version    string
@@ -194,6 +216,7 @@ type (
 		UpdatedAt  *time.Time      `json:"updated_at"`
 		Settings   settingsJSON    `json:"settings"`
 		Routes     []routeJSON     `json:"routes"`
+		Plugins    []pluginJSON    `json:"plugins"`
 		Rejections []rejectionJSON `json:"rejections"`
 		XDSStatus  []xdsStatusJSON `json:"xds_status"`
 	}
@@ -206,7 +229,20 @@ type (
 		CertSecretName     string      `json:"cert_secret_name"`
 		ACMESDSClusterName string      `json:"acme_sds_cluster_name"`
 		StaticConfigPath   string      `json:"static_config_path"`
+		PluginsConfigPath  string      `json:"plugins_config_path"`
 		Tracing            tracingJSON `json:"tracing"`
+	}
+	// pluginJSON is one loaded catalog plugin; sha256 is "" for a local
+	// source. The config is never included.
+	pluginJSON struct {
+		Name        string `json:"name"`
+		Kind        string `json:"kind"`
+		Phase       string `json:"phase"`
+		FailureMode string `json:"failure_mode"`
+		Source      string `json:"source"`
+		SHA256      string `json:"sha256"`
+		VMID        string `json:"vm_id"`
+		Routers     int    `json:"routers"`
 	}
 	// tracingJSON is the tracing settings: otlp_endpoint and otlp_cluster
 	// are "" when unset (at most one is set; tracing is enabled iff one is).
@@ -275,6 +311,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 			CertSecretName:     p.Settings.CertSecretName,
 			ACMESDSClusterName: p.Settings.ACMESDSClusterName,
 			StaticConfigPath:   p.Settings.StaticConfigPath,
+			PluginsConfigPath:  p.Settings.PluginsConfigPath,
 			Tracing: tracingJSON{
 				Enabled:      p.Settings.Tracing.Enabled(),
 				OTLPEndpoint: p.Settings.Tracing.Endpoint,
@@ -284,12 +321,16 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 			},
 		},
 		Routes:     make([]routeJSON, 0, len(p.Routes)),
+		Plugins:    make([]pluginJSON, 0, len(p.Plugins)),
 		Rejections: make([]rejectionJSON, 0, len(p.Rejections)),
 		XDSStatus:  make([]xdsStatusJSON, 0, len(p.XDS)),
 	}
 	for _, rt := range p.Routes {
 		eps := append([]string{}, rt.Endpoints...)
 		st.Routes = append(st.Routes, routeJSON{Subdomain: rt.Subdomain, Host: rt.Host, Source: rt.Source, Endpoints: eps, Origin: rt.Origin})
+	}
+	for _, pl := range p.Plugins {
+		st.Plugins = append(st.Plugins, pluginJSON(pl))
 	}
 	for _, rj := range p.Rejections {
 		st.Rejections = append(st.Rejections, rejectionJSON(rj))
@@ -357,6 +398,7 @@ const pageHTML = `<!doctype html>
   <dt>Cert secret name</dt><dd>{{.Settings.CertSecretName}}</dd>
   <dt>ACME SDS cluster name</dt><dd>{{.Settings.ACMESDSClusterName}}</dd>
   <dt>Static config path</dt><dd>{{if .Settings.StaticConfigPath}}{{.Settings.StaticConfigPath}}{{else}}<span class="empty">none</span>{{end}}</dd>
+  <dt>Plugin catalog</dt><dd>{{if .Settings.PluginsConfigPath}}{{.Settings.PluginsConfigPath}}{{else}}<span class="empty">none</span>{{end}}</dd>
   <dt>Tracing (OpenTelemetry)</dt><dd>{{with .Settings.Tracing}}{{if .Endpoint}}collector {{.Endpoint}} (cluster {{.CollectorCluster}}), service {{.ServiceName}}, sampling {{formatSampling .Sampling}}%{{else if .Cluster}}collector cluster {{.Cluster}}, service {{.ServiceName}}, sampling {{formatSampling .Sampling}}%{{else}}<span class="empty">off</span>{{end}}{{end}}</dd>
   <dt>Snapshot version</dt><dd>{{if .Version}}{{.Version}}{{else}}<span class="empty">none published yet</span>{{end}}</dd>
   <dt>Last updated</dt><dd>{{if not .UpdatedAt.IsZero}}{{.UpdatedAt.Format "2006-01-02T15:04:05Z07:00"}}{{else}}<span class="empty">never</span>{{end}}</dd>
@@ -378,6 +420,28 @@ const pageHTML = `<!doctype html>
 </table>
 {{else}}
 <p class="empty">No routes discovered or configured yet.</p>
+{{end}}
+
+{{if or .Plugins .Settings.PluginsConfigPath}}
+<h2>Plugins ({{len .Plugins}})</h2>
+{{if .Plugins}}
+<table>
+  <tr><th>Name</th><th>Kind</th><th>Phase</th><th>Failure mode</th><th>Source</th><th>VM id</th><th>Routers</th></tr>
+  {{range .Plugins}}
+  <tr>
+    <td><code>{{.Name}}</code></td>
+    <td>{{.Kind}}</td>
+    <td>{{.Phase}}</td>
+    <td>{{.FailureMode}}</td>
+    <td><code>{{.Source}}</code>{{if .SHA256}}<br><span class="empty">sha256 {{.SHA256}}</span>{{end}}</td>
+    <td><code>{{.VMID}}</code></td>
+    <td>{{.Routers}}</td>
+  </tr>
+  {{end}}
+</table>
+{{else}}
+<p class="empty">No valid plugins in the catalog.</p>
+{{end}}
 {{end}}
 
 <h2>Rejected ({{len .Rejections}})</h2>

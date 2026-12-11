@@ -2,7 +2,9 @@ package model
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"regexp"
@@ -167,6 +169,36 @@ type GRPCWebMiddleware struct {
 	Enabled bool
 }
 
+// PluginMiddleware enables a plugin the operator declared in the plugin
+// catalog (PLUGINS_CONFIG_PATH) on the routers using it. Labels can only
+// name a declared plugin, never supply code. Config, when set, is a JSON
+// object merged over the catalog entry's default config (RFC 7386 merge
+// patch). It may carry plugin secrets: never log it; use RedactedString.
+type PluginMiddleware struct {
+	Name   string
+	Config string
+	// ResolvedKind, ResolvedConfig and BuffersBody are filled in by the
+	// snapshot build once the plugin is resolved against the catalog (empty
+	// until then): the plugin's kind; its resolved configuration as
+	// canonical JSON (a wasm plugin's merged config, an ext_proc plugin's
+	// effective processing mode); and whether that mode buffers a request
+	// or response body (which disables WebSocket upgrades on the route).
+	ResolvedKind   string
+	ResolvedConfig string
+	BuffersBody    bool
+}
+
+// pluginNameRE is the plugin name syntax of the catalog (plugins package)
+// and of plugin.name.
+var pluginNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+
+// ValidPluginName reports whether name is a valid plugin name: 1-63
+// lowercase letters, digits or '-', starting with a letter or digit.
+func ValidPluginName(name string) bool { return pluginNameRE.MatchString(name) }
+
+// MaxPluginConfigBytes bounds a plugin middleware's config label.
+const MaxPluginConfigBytes = 64 << 10
+
 // Middleware is a closed typed union. Exactly one variant must be non-nil.
 type Middleware struct {
 	Name             string
@@ -189,6 +221,7 @@ type Middleware struct {
 	Buffering        *BufferingMiddleware
 	Errors           *ErrorsMiddleware
 	GRPCWeb          *GRPCWebMiddleware
+	Plugin           *PluginMiddleware
 }
 
 func (m Middleware) Type() string {
@@ -206,6 +239,7 @@ func (m Middleware) Type() string {
 		{"compress", m.Compress != nil}, {"retry", m.Retry != nil},
 		{"circuitbreaker", m.CircuitBreaker != nil}, {"buffering", m.Buffering != nil},
 		{"errors", m.Errors != nil}, {"grpcweb", m.GRPCWeb != nil},
+		{"plugin", m.Plugin != nil},
 	}
 	found := ""
 	for _, v := range values {
@@ -236,6 +270,12 @@ func (m Middleware) RedactedString() string {
 		return fmt.Sprintf("ipdenylist(sourcerange=%v)", m.IPDenyList.SourceRange)
 	case "ratelimit":
 		return fmt.Sprintf("ratelimit(average=%d, burst=%d, period=%s)", m.RateLimit.Average, m.RateLimit.Burst, m.RateLimit.Period)
+	case "plugin":
+		cfg := "none"
+		if m.Plugin.Config != "" {
+			cfg = Redacted
+		}
+		return fmt.Sprintf("plugin(name=%q, config=%s)", m.Plugin.Name, cfg)
 	default:
 		return m.Type()
 	}
@@ -299,6 +339,7 @@ func ValidateMiddlewareChain(chain []Middleware) error {
 	corsSeen := false
 	stsSeen := ""
 	securityFilters := map[string]string{}
+	plugins := map[string]string{}
 	for _, m := range chain {
 		if err := m.Validate(); err != nil {
 			return err
@@ -356,6 +397,15 @@ func ValidateMiddlewareChain(chain []Middleware) error {
 			filter = "errors"
 		case m.GRPCWeb != nil:
 			filter = "grpcweb"
+		}
+		if m.Plugin != nil {
+			// A plugin is one filter instance with one per-route config:
+			// two middlewares enabling it on the same router would silently
+			// keep only one config.
+			if prior := plugins[m.Plugin.Name]; prior != "" {
+				return fmt.Errorf("middleware %q and %q both enable plugin %q; a router can enable a plugin only once", prior, m.Name, m.Plugin.Name)
+			}
+			plugins[m.Plugin.Name] = m.Name
 		}
 		if filter != "" {
 			if prior := securityFilters[filter]; prior != "" {
@@ -660,6 +710,38 @@ func (m Middleware) Validate() error {
 		if !m.GRPCWeb.Enabled {
 			return fmt.Errorf("middleware %q grpcweb.enabled must be true (or omit the middleware)", m.Name)
 		}
+	case "plugin":
+		if m.Plugin.Name == "" {
+			return fmt.Errorf("middleware %q plugin.name is required (a plugin declared in the operator's plugin catalog)", m.Name)
+		}
+		if !ValidPluginName(m.Plugin.Name) {
+			return fmt.Errorf("middleware %q plugin.name %q is invalid (use 1-63 lowercase letters, digits or '-')", m.Name, m.Plugin.Name)
+		}
+		if m.Plugin.Config != "" {
+			// Do not echo the value: it may carry plugin secrets.
+			if len(m.Plugin.Config) > MaxPluginConfigBytes {
+				return fmt.Errorf("middleware %q plugin.config is larger than %d bytes", m.Name, MaxPluginConfigBytes)
+			}
+			if err := validateJSONObject(m.Plugin.Config); err != nil {
+				return fmt.Errorf("middleware %q plugin.config: %w", m.Name, err)
+			}
+		}
+	}
+	return nil
+}
+
+// validateJSONObject checks that raw is exactly one JSON object.
+func validateJSONObject(raw string) error {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return fmt.Errorf("must be a JSON object: %v", err)
+	}
+	if _, ok := v.(map[string]any); !ok {
+		return fmt.Errorf("must be a JSON object")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return fmt.Errorf("must be a single JSON object")
 	}
 	return nil
 }

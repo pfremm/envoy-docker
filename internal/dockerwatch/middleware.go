@@ -496,6 +496,15 @@ func buildMiddleware(d middlewareDraft) (model.Middleware, error) {
 			return m, err
 		}
 		m.GRPCWeb = &model.GRPCWebMiddleware{Enabled: enabled}
+	case "plugin":
+		// Not onlyFields: it would accept a dotted sub-field such as
+		// plugin.config.x, but plugin.config is one whole JSON object.
+		for field := range d.fields {
+			if field != "name" && field != "config" {
+				return m, fmt.Errorf("middleware %q type plugin has unknown field %q (plugin.config takes the whole JSON object)", d.name, field)
+			}
+		}
+		m.Plugin = &model.PluginMiddleware{Name: strings.TrimSpace(scalar("name")), Config: scalar("config")}
 	default:
 		return m, fmt.Errorf("middleware %q has unknown type %q", d.name, d.typ)
 	}

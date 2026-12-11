@@ -123,6 +123,8 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 	httpCfg.Routes = report.dropped(httpCfg.Routes, kept, why, metrics.ReasonConflict)
 	kept, why = filterSSORoutes(httpCfg.Routes, cfg, cfg.Logger)
 	httpCfg.Routes = report.dropped(httpCfg.Routes, kept, why, metrics.ReasonSSO)
+	kept, why = filterPluginRoutes(httpCfg.Routes, cfg, cfg.Logger)
+	httpCfg.Routes = report.dropped(httpCfg.Routes, kept, why, metrics.ReasonPlugin)
 	kept, why = rejectConflictingRoutes(httpCfg.Routes, true, cfg.Logger)
 	httpCfg.Routes = report.dropped(httpCfg.Routes, kept, why, metrics.ReasonConflict)
 	byEntrypoint, entrypointNames := groupRoutesByEntrypoint(httpCfg.Routes, cfg, cfg.Logger)
@@ -316,6 +318,14 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 		clusterNames[c.Name] = "SSO profile IdP cluster"
 		clusterResources = append(clusterResources, c)
 	}
+	plugs := configuredPlugins(cfg.Plugins)
+	for _, c := range pluginClusters(plugs) {
+		if prior, exists := clusterNames[c.Name]; exists {
+			return nil, fmt.Errorf("xDS cluster name %q collides between %s and a plugin source cluster", c.Name, prior)
+		}
+		clusterNames[c.Name] = "plugin source cluster"
+		clusterResources = append(clusterResources, c)
+	}
 	inheritRouteSampling(routeConfigs, tr)
 
 	tcpListeners, tcpClusters, tcpEndpoints, err := buildTCPResources(tcpCfg, cfg, cfg.Logger, report)
@@ -345,7 +355,7 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 	// its own RDS route config.
 	listeners := []cachetypes.Resource{
 		buildHTTPListener(cfg.HTTPPort, cfg.HTTPSPort, fd, al),
-		buildHTTPSListener(httpsListenerName, cfg.HTTPSPort, httpsRouteConfigName, cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd, al, tr),
+		buildHTTPSListener(httpsListenerName, cfg.HTTPSPort, httpsRouteConfigName, cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, plugs, fd, al, tr),
 	}
 	for _, ep := range entrypointNames {
 		if ep == defaultEntrypointName {
@@ -357,7 +367,7 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 		}
 		listeners = append(listeners, buildHTTPSListener(
 			httpsListenerName+"__"+ep, port, httpsRouteConfigName+"__"+ep,
-			cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd, al, tr))
+			cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, plugs, fd, al, tr))
 	}
 	listeners = append(listeners, tcpListeners...)
 
