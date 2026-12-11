@@ -1857,6 +1857,9 @@ otherwise, by design: one bad label never wedges everyone else's routes) and
 `sum(envoy_cp_xds_nacked) > 0` (Envoy rejected a pushed snapshot and keeps
 serving the previous one).
 
+The metric only says how many routers were rejected and why, by class; the
+info page's [Rejected table and `/api/state`](#info-state) say which ones.
+
 ### Envoy NACK detection {#nacks}
 
 "published snapshot" in the control plane's log only means the snapshot was
@@ -1914,9 +1917,11 @@ is the short resource type, never the node ID or error text.
 **Info page.** With `INFO_ENDPOINT_ENABLED`, the info page has an "Envoy
 config status" table with one row per node and resource type: the node
 (and whether it is connected), the last ACKed version and time, and the last
-NACK (rejected version, nonce, time and Envoy's error message). Rows whose
+NACK (rejected version, nonce, time and Envoy's error message, with secrets
+redacted as described in [Rejected routers](#info-state)). Rows whose
 latest response was NACKed are highlighted and marked `NACKED`. All values
-are HTML-escaped. The table is read live on every page load.
+are HTML-escaped. The table is read live on every page load, and is also
+the `xds_status` list of [`/api/state`](#info-state).
 
 State survives Envoy reconnects (rows of a disconnected node stay, marked
 disconnected). It is kept for at most 64 nodes (the least recently seen node
@@ -1924,6 +1929,136 @@ without an open stream is forgotten first) and 32 types per node, and
 error messages are truncated to 2 KiB. Nothing is persisted: a control-plane
 restart starts empty, and Envoy reconnecting re-ACKs (or re-NACKs) the
 current snapshot.
+
+### Rejected routers and `/api/state` {#info-state}
+
+With `INFO_ENDPOINT_ENABLED`, the info page (on `INFO_PORT`) has a
+**Rejected** table next to the routes and the Envoy config status: one row
+per router, middleware, service or container that was dropped, with
+
+| Column | Meaning |
+| --- | --- |
+| Source | `docker` or `static`. |
+| Origin | Docker: the container name and short ID (`web-1 (0123456789ab)`), or `container/router` for a router dropped by the snapshot build; static: `path[index]` of the router in the static file. |
+| Kind | `router`, `middleware`, `service`, `tcp_router`, `tcp_service`, or `container` (a container whose router labels are too broken to attribute). |
+| Name | The router, middleware or service name (a static router: its subdomain). |
+| Reason | The reason class, the same values as the `reason` label of `envoy_cp_routers_rejected` (see [the reason classes](#metrics)). |
+| Message | The human-readable reason, the error that is also logged, with secrets redacted (below). |
+
+Rows come from every place a definition is rejected: Docker discovery
+(invalid labels, invalid rules, unknown/invalid service or middleware
+references, duplicate router names, conflicting replicas, unresolvable
+container IPs; invalid or conflicting middlewares and services), the static
+config file (invalid `protocol`/`tls`/`sso`), merging (a docker router whose
+subdomain a static route claims) and the snapshot build (duplicate router
+names, SSO profiles that cannot be applied, conflicting forwardauth or
+`ipstrategy` settings, recursive `errors` middlewares, unknown entrypoints,
+untranslatable rules, overlapping TCP SNI matches). The table shows the
+latest **successful** build, like the routes; a failed build leaves the
+previous one in place. Rows are sorted by source, origin, kind, name and
+reason. When nothing was rejected the page says so explicitly ("None").
+
+Router rows are exactly what `envoy_cp_routers_rejected` counts. Middleware,
+service and container rows are extra detail: a rejected middleware or service
+is not counted itself, only the routers referencing it are (as
+`invalid_reference`), and those appear as rows too.
+
+**`GET /api/state`** returns the same state as JSON, on the same listener
+and only when the info page is enabled. Field names are a stable API:
+snake_case, every field always present, lists never `null` (empty `[]`),
+unset times `null`, times in RFC 3339. Lists keep the page's order (routes
+by subdomain key, rejections as above, `xds_status` by node then type), so
+the same state always serializes identically. Any method other than `GET`
+answers `405 Method Not Allowed`.
+
+```json
+{
+  "version": "6c1f0e8a9b2d4c37",
+  "updated_at": "2026-12-11T10:00:00Z",
+  "settings": {
+    "base_domain": "example.com",
+    "http_port": 80,
+    "https_port": 443,
+    "xds_port": 18000,
+    "docker_network": "proxy",
+    "cert_secret_name": "wildcard-cert",
+    "acme_sds_cluster_name": "acme_sds_cluster",
+    "static_config_path": "/config/static.yaml"
+  },
+  "routes": [
+    {
+      "subdomain": "app",
+      "host": "app.example.com",
+      "source": "docker",
+      "endpoints": ["172.20.0.5:8080"],
+      "origin": "app-1/web"
+    }
+  ],
+  "rejections": [
+    {
+      "source": "docker",
+      "origin": "app-1 (0123456789ab)",
+      "kind": "middleware",
+      "name": "auth",
+      "reason": "invalid_label",
+      "message": "middleware \"auth\" basicauth.users contains an htpasswd hash unsupported by this Envoy build; use {SHA}"
+    },
+    {
+      "source": "docker",
+      "origin": "app-1 (0123456789ab)",
+      "kind": "router",
+      "name": "admin",
+      "reason": "invalid_reference",
+      "message": "references invalid middleware \"auth\": middleware \"auth\" basicauth.users contains an htpasswd hash unsupported by this Envoy build; use {SHA}"
+    },
+    {
+      "source": "static",
+      "origin": "/config/static.yaml[2]",
+      "kind": "router",
+      "name": "nas",
+      "reason": "static_config",
+      "message": "unsupported protocol \"ftp\" (want http or https)"
+    }
+  ],
+  "xds_status": [
+    {
+      "node": "envoy",
+      "connected": true,
+      "type": "cluster",
+      "type_url": "type.googleapis.com/envoy.config.cluster.v3.Cluster",
+      "nacked": false,
+      "acked_version": "6c1f0e8a9b2d4c37",
+      "acked_at": "2026-12-11T10:00:01Z",
+      "nacked_version": "",
+      "nack_nonce": "",
+      "nack_error": "",
+      "nacked_at": null
+    }
+  ]
+}
+```
+
+`xds_status` is `[]` until an Envoy ACKs or NACKs; `version` is `""` and
+`updated_at` `null` before the first successful build.
+
+**Redaction.** The control plane's own messages never quote secret label
+values (basicauth errors name the field, not the `user:hash`), but messages
+can quote other label values and Envoy's NACK messages can echo config. As
+defense in depth, every rejection and NACK message is passed through one
+redaction function before it reaches the page or the JSON, replacing
+secret material with `[REDACTED]`:
+
+- once a secret-bearing word appears (case-insensitive `secret`, `passw`,
+  `token`, `key`, `users` (so basicauth `users`/`usersfile`), `credential`,
+  `authorization`, `cookie`), every later double-quoted value in the
+  message, e.g. `basicauth.users has invalid value "[REDACTED]"`;
+- unquoted `key=value` / `key: value` pairs whose key contains such a word
+  (`client_secret=[REDACTED]`);
+- `Bearer`/`Basic` credentials and the `user:password@` part of URLs.
+
+It deliberately over-redacts. Names, origins and reason classes are shown
+as is; logs are not redacted by this (they never print basicauth users).
+Everything on the page is HTML-escaped.
 
 ### Observability limitations {#observability-limitations}
 
