@@ -34,6 +34,7 @@ func SnapshotConfig(cfg *config.Config, logger *slog.Logger) xds.Config {
 		DefaultHTTPEntrypoints: cfg.DefaultHTTPEntrypoints,
 		FrontDoor:              &cfg.FrontDoor,
 		AccessLog:              &cfg.AccessLog,
+		Tracing:                &cfg.Tracing,
 		Logger:                 logger,
 	}
 }

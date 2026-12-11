@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
+	"github.com/bryanpfremm/envoy-control-plane/internal/tracing"
 )
 
 // Settings mirrors the subset of config.Config worth showing on the page.
@@ -24,6 +25,9 @@ type Settings struct {
 	CertSecretName     string
 	ACMESDSClusterName string
 	StaticConfigPath   string
+	// Tracing is the OpenTelemetry tracing of the HTTPS listeners
+	// (TRACING_*).
+	Tracing tracing.Settings
 }
 
 // Route is one row of the rendered routing table.
@@ -194,14 +198,24 @@ type (
 		XDSStatus  []xdsStatusJSON `json:"xds_status"`
 	}
 	settingsJSON struct {
-		BaseDomain         string `json:"base_domain"`
-		HTTPPort           uint32 `json:"http_port"`
-		HTTPSPort          uint32 `json:"https_port"`
-		XDSPort            uint32 `json:"xds_port"`
-		DockerNetwork      string `json:"docker_network"`
-		CertSecretName     string `json:"cert_secret_name"`
-		ACMESDSClusterName string `json:"acme_sds_cluster_name"`
-		StaticConfigPath   string `json:"static_config_path"`
+		BaseDomain         string      `json:"base_domain"`
+		HTTPPort           uint32      `json:"http_port"`
+		HTTPSPort          uint32      `json:"https_port"`
+		XDSPort            uint32      `json:"xds_port"`
+		DockerNetwork      string      `json:"docker_network"`
+		CertSecretName     string      `json:"cert_secret_name"`
+		ACMESDSClusterName string      `json:"acme_sds_cluster_name"`
+		StaticConfigPath   string      `json:"static_config_path"`
+		Tracing            tracingJSON `json:"tracing"`
+	}
+	// tracingJSON is the tracing settings: otlp_endpoint and otlp_cluster
+	// are "" when unset (at most one is set; tracing is enabled iff one is).
+	tracingJSON struct {
+		Enabled      bool    `json:"enabled"`
+		OTLPEndpoint string  `json:"otlp_endpoint"`
+		OTLPCluster  string  `json:"otlp_cluster"`
+		ServiceName  string  `json:"service_name"`
+		Sampling     float64 `json:"sampling"`
 	}
 	routeJSON struct {
 		Subdomain string   `json:"subdomain"`
@@ -261,6 +275,13 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 			CertSecretName:     p.Settings.CertSecretName,
 			ACMESDSClusterName: p.Settings.ACMESDSClusterName,
 			StaticConfigPath:   p.Settings.StaticConfigPath,
+			Tracing: tracingJSON{
+				Enabled:      p.Settings.Tracing.Enabled(),
+				OTLPEndpoint: p.Settings.Tracing.Endpoint,
+				OTLPCluster:  p.Settings.Tracing.Cluster,
+				ServiceName:  p.Settings.Tracing.ServiceName,
+				Sampling:     p.Settings.Tracing.Sampling,
+			},
 		},
 		Routes:     make([]routeJSON, 0, len(p.Routes)),
 		Rejections: make([]rejectionJSON, 0, len(p.Rejections)),
@@ -290,7 +311,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(append(body, '\n'))
 }
 
-var pageTemplate = template.Must(template.New("index").Parse(pageHTML))
+var pageTemplate = template.Must(template.New("index").Funcs(template.FuncMap{"formatSampling": tracing.FormatSampling}).Parse(pageHTML))
 
 const pageHTML = `<!doctype html>
 <html lang="en">
@@ -336,6 +357,7 @@ const pageHTML = `<!doctype html>
   <dt>Cert secret name</dt><dd>{{.Settings.CertSecretName}}</dd>
   <dt>ACME SDS cluster name</dt><dd>{{.Settings.ACMESDSClusterName}}</dd>
   <dt>Static config path</dt><dd>{{if .Settings.StaticConfigPath}}{{.Settings.StaticConfigPath}}{{else}}<span class="empty">none</span>{{end}}</dd>
+  <dt>Tracing (OpenTelemetry)</dt><dd>{{with .Settings.Tracing}}{{if .Endpoint}}collector {{.Endpoint}} (cluster {{.CollectorCluster}}), service {{.ServiceName}}, sampling {{formatSampling .Sampling}}%{{else if .Cluster}}collector cluster {{.Cluster}}, service {{.ServiceName}}, sampling {{formatSampling .Sampling}}%{{else}}<span class="empty">off</span>{{end}}{{end}}</dd>
   <dt>Snapshot version</dt><dd>{{if .Version}}{{.Version}}{{else}}<span class="empty">none published yet</span>{{end}}</dd>
   <dt>Last updated</dt><dd>{{if not .UpdatedAt.IsZero}}{{.UpdatedAt.Format "2006-01-02T15:04:05Z07:00"}}{{else}}<span class="empty">never</span>{{end}}</dd>
 </dl>

@@ -609,7 +609,11 @@ func discoverCounted(containers []container.Summary, defaultNetwork string, logg
 			}
 			route := model.Route{Subdomain: r.subdomain, Source: model.SourceDocker, Origin: name + "/" + rn, Rule: r.rule, RuleExpr: r.ruleExpr, Priority: r.priority, PrioritySet: r.prioritySet, RouterName: rn, ServiceName: r.service, Timeout: r.timeout, IdleTimeout: r.idleTimeout, WebSocketDisabled: r.websocketDisabled, Retry: r.retry, MiddlewareNames: append([]string(nil), r.middlewares...), Middlewares: resolvedMiddlewares, DiscoveryNetwork: effectiveNetwork, Entrypoints: append([]string(nil), r.entrypoints...), SSOProfile: r.ssoProfile}
 			if r.tracingSet || r.operationName != "" {
-				route.Tracing = &model.TracingConfig{Enabled: r.tracing, OperationName: r.operationName}
+				route.Tracing = &model.TracingConfig{OperationName: r.operationName}
+				if r.tracingSet {
+					v := r.tracing
+					route.Tracing.Enabled = &v
+				}
 			}
 			if r.accesslogSet {
 				v := r.accesslog

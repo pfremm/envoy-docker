@@ -119,10 +119,12 @@ type UpstreamTLS struct {
 // TracingConfig is the per-route tracing configuration parsed from the
 // .tracing and .tracing.operationname router labels.
 type TracingConfig struct {
-	// Enabled is the .tracing hook (true|false). When false the route
-	// disables tracing for its traffic (0% sampling); when true it forces
-	// tracing (100% sampling).
-	Enabled bool
+	// Enabled is the .tracing hook (true|false), nil when the router only
+	// sets .tracing.operationname. When false the route disables tracing
+	// for the requests it would start a trace for (0% sampling); when true
+	// it forces tracing (100% sampling); nil keeps the operator's default
+	// sampling (TRACING_SAMPLING).
+	Enabled *bool
 	// OperationName is the .tracing.operationname hook: the span operation
 	// name for this route (the per-route analog of the route decorator).
 	OperationName string

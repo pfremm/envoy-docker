@@ -47,6 +47,10 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 	if err != nil {
 		return nil, err
 	}
+	tr, err := cfg.tracing()
+	if err != nil {
+		return nil, err
+	}
 	for name, middleware := range httpCfg.Middlewares {
 		if middleware.Name != name {
 			return nil, fmt.Errorf("HTTP middleware map key %q does not match middleware name %q", name, middleware.Name)
@@ -113,7 +117,9 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 	// operator configuration, so a label can only SELECT among them, never
 	// conjure a new bound socket — and an invalid selection must not wedge
 	// the whole snapshot.
-	kept, why := dedupeRouteNames(httpCfg.Routes, cfg.Logger)
+	kept, why := reserveCollectorCluster(httpCfg.Routes, tr, cfg.Logger)
+	httpCfg.Routes = report.dropped(httpCfg.Routes, kept, why, metrics.ReasonConflict)
+	kept, why = dedupeRouteNames(httpCfg.Routes, cfg.Logger)
 	httpCfg.Routes = report.dropped(httpCfg.Routes, kept, why, metrics.ReasonConflict)
 	kept, why = filterSSORoutes(httpCfg.Routes, cfg, cfg.Logger)
 	httpCfg.Routes = report.dropped(httpCfg.Routes, kept, why, metrics.ReasonSSO)
@@ -310,6 +316,7 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 		clusterNames[c.Name] = "SSO profile IdP cluster"
 		clusterResources = append(clusterResources, c)
 	}
+	inheritRouteSampling(routeConfigs, tr)
 
 	tcpListeners, tcpClusters, tcpEndpoints, err := buildTCPResources(tcpCfg, cfg, cfg.Logger, report)
 	if err != nil {
@@ -324,6 +331,13 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 	}
 	clusterResources = append(clusterResources, tcpClusters...)
 	endpointResources = append(endpointResources, tcpEndpoints...)
+	// The tracing collector cluster, when generated, always comes last.
+	if c := collectorCluster(tr); c != nil {
+		if prior, exists := clusterNames[c.Name]; exists {
+			return nil, fmt.Errorf("xDS cluster name %q collides between %s and the tracing collector", c.Name, prior)
+		}
+		clusterResources = append(clusterResources, c)
+	}
 
 	// The default entrypoint's listeners are the legacy http_listener (plain
 	// HTTP -> HTTPS redirect) and https_listener (TLS, RDS). Each extra
@@ -331,7 +345,7 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 	// its own RDS route config.
 	listeners := []cachetypes.Resource{
 		buildHTTPListener(cfg.HTTPPort, cfg.HTTPSPort, fd, al),
-		buildHTTPSListener(httpsListenerName, cfg.HTTPSPort, httpsRouteConfigName, cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd, al),
+		buildHTTPSListener(httpsListenerName, cfg.HTTPSPort, httpsRouteConfigName, cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd, al, tr),
 	}
 	for _, ep := range entrypointNames {
 		if ep == defaultEntrypointName {
@@ -343,7 +357,7 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 		}
 		listeners = append(listeners, buildHTTPSListener(
 			httpsListenerName+"__"+ep, port, httpsRouteConfigName+"__"+ep,
-			cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd, al))
+			cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, fd, al, tr))
 	}
 	listeners = append(listeners, tcpListeners...)
 

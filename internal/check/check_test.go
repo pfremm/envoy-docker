@@ -135,20 +135,22 @@ func TestCheckLoadErrors(t *testing.T) {
 		args []string
 		want string
 	}{
-		"compose bad yaml":       {args: []string{"--compose", td("compose-invalid.yml")}, want: "parsing YAML"},
-		"compose missing":        {args: []string{"--compose", td("nope.yml")}, want: "no such file"},
-		"compose interpolation":  {args: []string{"--compose", needsVar}, want: "required variable ENABLE is missing a value: set ENABLE"},
-		"static duplicate":       {args: []string{"--static", td("static-invalid.yaml")}, want: "loading static config"},
-		"static missing":         {args: []string{"--static", td("nope.yaml")}, want: "no such file"},
-		"static from env":        {env: map[string]string{"STATIC_CONFIG_PATH": td("nope.yaml")}, want: "no such file"},
-		"no base domain":         {env: map[string]string{"BASE_DOMAIN": ""}, want: "BASE_DOMAIN is required"},
-		"bad entrypoints":        {env: map[string]string{"TCP_DEFAULT_ENTRYPOINT": "nope"}, want: "TCP_DEFAULT_ENTRYPOINT"},
-		"docker unreachable":     {env: map[string]string{"DOCKER_HOST": "unix://" + filepath.Join(dir, "no.sock")}, args: []string{"--docker"}, want: "docker: listing containers"},
-		"unknown flag":           {args: []string{"--bogus"}, want: "flag provided but not defined: -bogus"},
-		"bad dump format":        {args: []string{"--dump", "xml"}, want: "--dump must be json or yaml"},
-		"bad report format":      {args: []string{"--report", "html"}, want: "--report must be text or json"},
-		"positional argument":    {args: []string{"compose.yml"}, want: `unexpected argument "compose.yml"`},
-		"envoy binary not found": {args: []string{"--envoy-bin", filepath.Join(dir, "no-envoy")}, want: "envoy validate: running"},
+		"compose bad yaml":        {args: []string{"--compose", td("compose-invalid.yml")}, want: "parsing YAML"},
+		"compose missing":         {args: []string{"--compose", td("nope.yml")}, want: "no such file"},
+		"compose interpolation":   {args: []string{"--compose", needsVar}, want: "required variable ENABLE is missing a value: set ENABLE"},
+		"static duplicate":        {args: []string{"--static", td("static-invalid.yaml")}, want: "loading static config"},
+		"static missing":          {args: []string{"--static", td("nope.yaml")}, want: "no such file"},
+		"static from env":         {env: map[string]string{"STATIC_CONFIG_PATH": td("nope.yaml")}, want: "no such file"},
+		"no base domain":          {env: map[string]string{"BASE_DOMAIN": ""}, want: "BASE_DOMAIN is required"},
+		"bad entrypoints":         {env: map[string]string{"TCP_DEFAULT_ENTRYPOINT": "nope"}, want: "TCP_DEFAULT_ENTRYPOINT"},
+		"docker unreachable":      {env: map[string]string{"DOCKER_HOST": "unix://" + filepath.Join(dir, "no.sock")}, args: []string{"--docker"}, want: "docker: listing containers"},
+		"unknown flag":            {args: []string{"--bogus"}, want: "flag provided but not defined: -bogus"},
+		"bad dump format":         {args: []string{"--dump", "xml"}, want: "--dump must be json or yaml"},
+		"bad report format":       {args: []string{"--report", "html"}, want: "--report must be text or json"},
+		"positional argument":     {args: []string{"compose.yml"}, want: `unexpected argument "compose.yml"`},
+		"envoy binary not found":  {args: []string{"--envoy-bin", filepath.Join(dir, "no-envoy")}, want: "envoy validate: running"},
+		"bad tracing sampling":    {env: map[string]string{"TRACING_OTLP_ENDPOINT": "otel:4317", "TRACING_SAMPLING": "200"}, want: "TRACING_SAMPLING"},
+		"both tracing collectors": {env: map[string]string{"TRACING_OTLP_ENDPOINT": "otel:4317", "TRACING_OTLP_CLUSTER": "otel"}, want: "TRACING_OTLP_CLUSTER"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := run(t, tc.env, tc.args...)
@@ -157,6 +159,20 @@ func TestCheckLoadErrors(t *testing.T) {
 			}
 			mustContain(t, "stderr", r.stderr, tc.want)
 		})
+	}
+}
+
+// TestCheckTracing: the TRACING_* settings reach the checked snapshot
+// (the generated collector cluster, the tracer on the HTTPS listener).
+func TestCheckTracing(t *testing.T) {
+	args := []string{"--compose", td("compose.yml"), "--dump", "json"}
+	r := run(t, map[string]string{"TRACING_OTLP_ENDPOINT": "otel-collector:4317", "TRACING_SERVICE_NAME": "edge"}, args...)
+	if r.code != ExitOK {
+		t.Fatalf("exit %d:\n%s", r.code, r.stderr)
+	}
+	mustContain(t, "dump", r.stdout, `"envoy-control-plane/otel-collector"`, "envoy.tracers.opentelemetry", `"edge"`)
+	if r = run(t, nil, args...); strings.Contains(r.stdout, "envoy.tracers.opentelemetry") || strings.Contains(r.stdout, "otel-collector") {
+		t.Error("tracing in the dump while TRACING_* is unset")
 	}
 }
 

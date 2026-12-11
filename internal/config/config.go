@@ -11,6 +11,7 @@ import (
 
 	"github.com/bryanpfremm/envoy-control-plane/internal/accesslog"
 	"github.com/bryanpfremm/envoy-control-plane/internal/frontdoor"
+	"github.com/bryanpfremm/envoy-control-plane/internal/tracing"
 )
 
 type Config struct {
@@ -123,6 +124,16 @@ type Config struct {
 	// default text). Labels can only opt a router in or out (.accesslog).
 	AccessLog accesslog.Settings
 
+	// Tracing is the OpenTelemetry tracing of every generated HTTPS
+	// connection manager, from TRACING_OTLP_ENDPOINT (collector host:port,
+	// the control plane generates its cluster) or TRACING_OTLP_CLUSTER (a
+	// collector cluster of the Envoy bootstrap) — off when neither is set,
+	// an error when both are — TRACING_SERVICE_NAME (default envoy) and
+	// TRACING_SAMPLING (default random sampling percent, default 100).
+	// Labels can only override a router's own sampling and span name
+	// (.tracing, .tracing.operationname).
+	Tracing tracing.Settings
+
 	// XDSTLSCertFile, XDSTLSKeyFile and XDSTLSClientCAFile are the PEM
 	// server certificate, its key, and the CA bundle client certificates
 	// must chain to, from XDS_TLS_CERT_FILE, XDS_TLS_KEY_FILE and
@@ -156,6 +167,7 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 		MetricsPort:         9903,
 		FrontDoor:           frontdoor.Defaults(),
 		AccessLog:           accesslog.Defaults(),
+		Tracing:             tracing.Defaults(),
 	}
 
 	cfg.BaseDomain = getenv("BASE_DOMAIN")
@@ -272,6 +284,12 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 	if err := loadAccessLog(&cfg.AccessLog, getenv); err != nil {
 		return Config{}, err
 	}
+
+	tr, err := tracing.FromEnv(getenv)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.Tracing = tr
 
 	if err := loadXDSTLS(&cfg, getenv); err != nil {
 		return Config{}, err

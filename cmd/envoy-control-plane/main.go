@@ -393,6 +393,7 @@ func buildInfoView(cfg config.Config, routes map[string]model.Route, rejections 
 			CertSecretName:     cfg.CertSecretName,
 			ACMESDSClusterName: cfg.ACMESDSClusterName,
 			StaticConfigPath:   cfg.StaticConfigPath,
+			Tracing:            cfg.Tracing,
 		},
 		Routes:     views,
 		Rejections: rejected,

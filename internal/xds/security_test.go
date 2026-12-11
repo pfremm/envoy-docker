@@ -30,6 +30,7 @@ import (
 	"github.com/bryanpfremm/envoy-control-plane/internal/frontdoor"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 	"github.com/bryanpfremm/envoy-control-plane/internal/rule"
+	"github.com/bryanpfremm/envoy-control-plane/internal/tracing"
 )
 
 // unmarshalAny decodes a typed config Any into msg.
@@ -376,7 +377,7 @@ func TestComposedAuthFilterOrderAuthorizesFinalRequestAndRemovesCredentials(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	hcm := decodeHCM(t, buildHTTPSListener(httpsListenerName, 443, httpsRouteConfigName, "cert", "sds", plan, nil, frontdoor.Defaults(), accesslog.Defaults()))
+	hcm := decodeHCM(t, buildHTTPSListener(httpsListenerName, 443, httpsRouteConfigName, "cert", "sds", plan, nil, frontdoor.Defaults(), accesslog.Defaults(), tracing.Defaults()))
 	got := strings.Join(subsequence(filterNames(hcm), basicAuthFilterName, mutationFilterName, extAuthzFilterName, basicAuthRemoveFilterName, wellknown.CORS, wellknown.Router), ",")
 	want := strings.Join([]string{
 		basicAuthFilterName,

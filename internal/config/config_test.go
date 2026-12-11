@@ -9,6 +9,7 @@ import (
 
 	"github.com/bryanpfremm/envoy-control-plane/internal/accesslog"
 	"github.com/bryanpfremm/envoy-control-plane/internal/frontdoor"
+	"github.com/bryanpfremm/envoy-control-plane/internal/tracing"
 )
 
 func withEnv(t *testing.T, values map[string]string, fn func()) {
@@ -250,6 +251,42 @@ func TestLoadAccessLogErrors(t *testing.T) {
 		{map[string]string{"ACCESS_LOG_FORMAT": "yaml"}, `ACCESS_LOG_FORMAT: access log format "yaml"`},
 	} {
 		if _, err := loadAccessLogEnv(t, tc.env); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("%v: err=%v, want containing %q", tc.env, err, tc.wantErr)
+		}
+	}
+}
+
+func TestLoadTracing(t *testing.T) {
+	load := func(set map[string]string) (Config, error) {
+		env := map[string]string{"BASE_DOMAIN": "example.com", "TRACING_OTLP_ENDPOINT": "", "TRACING_OTLP_CLUSTER": "", "TRACING_SERVICE_NAME": "", "TRACING_SAMPLING": ""}
+		for k, v := range set {
+			env[k] = v
+		}
+		return LoadFrom(func(k string) string { return env[k] })
+	}
+	cfg, err := load(nil)
+	if err != nil || cfg.Tracing != tracing.Defaults() || cfg.Tracing.Enabled() {
+		t.Fatalf("default tracing = %+v, err=%v", cfg.Tracing, err)
+	}
+	cfg, err = load(map[string]string{"TRACING_OTLP_ENDPOINT": "otel-collector:4317", "TRACING_SERVICE_NAME": "edge", "TRACING_SAMPLING": "25"})
+	if want := (tracing.Settings{Endpoint: "otel-collector:4317", ServiceName: "edge", Sampling: 25}); err != nil || cfg.Tracing != want {
+		t.Fatalf("tracing = %+v, err=%v, want %+v", cfg.Tracing, err, want)
+	}
+	cfg, err = load(map[string]string{"TRACING_OTLP_CLUSTER": "otel_tls"})
+	if want := (tracing.Settings{Cluster: "otel_tls", ServiceName: "envoy", Sampling: 100}); err != nil || cfg.Tracing != want {
+		t.Fatalf("tracing = %+v, err=%v, want %+v", cfg.Tracing, err, want)
+	}
+	for _, tc := range []struct {
+		env     map[string]string
+		wantErr string
+	}{
+		{map[string]string{"TRACING_OTLP_ENDPOINT": "otel:4317", "TRACING_OTLP_CLUSTER": "otel"}, "both set"},
+		{map[string]string{"TRACING_OTLP_ENDPOINT": "otel"}, "TRACING_OTLP_ENDPOINT: "},
+		{map[string]string{"TRACING_OTLP_CLUSTER": "a b"}, "TRACING_OTLP_CLUSTER: "},
+		{map[string]string{"TRACING_SAMPLING": "150"}, "TRACING_SAMPLING: "},
+		{map[string]string{"TRACING_SAMPLING": "x"}, `TRACING_SAMPLING: "x"`},
+	} {
+		if _, err := load(tc.env); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 			t.Errorf("%v: err=%v, want containing %q", tc.env, err, tc.wantErr)
 		}
 	}

@@ -43,7 +43,8 @@ func TestCheckEnvoyFake(t *testing.T) {
 // TestCheckEnvoyValidate runs the real Envoy (ENVOY_BIN) on a fixture with
 // docker HTTP routes, a named service with a middleware, static routes
 // (one HTTPS upstream), a TCP router and an SSO router (its sds_path files
-// replaced by placeholders), then makes Envoy alone reject the config (an
+// replaced by placeholders), with and without tracing (TRACING_OTLP_ENDPOINT),
+// then makes Envoy alone reject the config (an
 // access log file in a directory that does not exist).
 func TestCheckEnvoyValidate(t *testing.T) {
 	envoyBin := os.Getenv("ENVOY_BIN")
@@ -60,6 +61,12 @@ func TestCheckEnvoyValidate(t *testing.T) {
 		"validated with placeholders: /etc/envoy/secrets/sso-nas-client.yaml, /etc/envoy/secrets/sso-nas-hmac.yaml",
 		"Envoy validation ("+envoyBin+"): passed",
 	)
+
+	r = run(t, map[string]string{"TRACING_OTLP_ENDPOINT": "otel-collector:4317", "TRACING_SAMPLING": "10"}, args...)
+	if r.code != ExitOK {
+		t.Fatalf("tracing on: exit %d:\n%s%s", r.code, r.stdout, r.stderr)
+	}
+	mustContain(t, "report", r.stdout, "Envoy validation ("+envoyBin+"): passed")
 
 	r = run(t, map[string]string{"ACCESS_LOG_PATH": filepath.Join(t.TempDir(), "missing", "access.log")}, args...)
 	if r.code != ExitRejected {

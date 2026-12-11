@@ -3,6 +3,7 @@ package dockerwatch
 import (
 	"errors"
 	"log/slog"
+	"reflect"
 	"testing"
 
 	"github.com/docker/docker/api/types/container"
@@ -18,6 +19,7 @@ import (
 	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 	"github.com/bryanpfremm/envoy-control-plane/internal/xds"
 )
 
@@ -402,3 +404,34 @@ func marshalDeterministic(res cachetypes.Resource) ([]byte, error) {
 }
 
 var errNotProtoMessage = errors.New("resource does not implement proto.Message")
+
+// TestDiscover_TracingHooks: .tracing.operationname alone leaves the
+// .tracing hook unset (nil, the operator's default sampling), unlike an
+// explicit .tracing=true|false.
+func TestDiscover_TracingHooks(t *testing.T) {
+	labels := map[string]string{"envoy.enable": "true"}
+	for name, hooks := range map[string]map[string]string{
+		"named":  {"tracing.operationname": "named-span"},
+		"forced": {"tracing": "true"},
+		"quiet":  {"tracing": "false", "tracing.operationname": "quiet-span"},
+		"plain":  {},
+	} {
+		labels["envoy.http.routers."+name+".subdomain"] = name
+		labels["envoy.http.routers."+name+".port"] = "8080"
+		for k, v := range hooks {
+			labels["envoy.http.routers."+name+"."+k] = v
+		}
+	}
+	routes := discover([]container.Summary{e2eContainer("app", "10.0.0.1", labels)}, "proxy", slog.New(slog.DiscardHandler)).Routes
+	on, off := true, false
+	for name, want := range map[string]*model.TracingConfig{
+		"named":  {OperationName: "named-span"},
+		"forced": {Enabled: &on},
+		"quiet":  {Enabled: &off, OperationName: "quiet-span"},
+		"plain":  nil,
+	} {
+		if got := routes[name].Tracing; !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: Tracing = %+v, want %+v", name, got, want)
+		}
+	}
+}

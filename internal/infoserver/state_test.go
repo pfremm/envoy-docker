@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bryanpfremm/envoy-control-plane/internal/tracing"
 )
 
 func get(t *testing.T, s *Server, method, path string) *httptest.ResponseRecorder {
@@ -110,7 +112,8 @@ func TestState_JSON(t *testing.T) {
 		t.Errorf("version/updated_at = %v/%v", doc["version"], doc["updated_at"])
 	}
 	assertKeys(t, "settings", doc["settings"].(map[string]any), "base_domain", "http_port", "https_port", "xds_port",
-		"docker_network", "cert_secret_name", "acme_sds_cluster_name", "static_config_path")
+		"docker_network", "cert_secret_name", "acme_sds_cluster_name", "static_config_path", "tracing")
+	assertKeys(t, "tracing", doc["settings"].(map[string]any)["tracing"].(map[string]any), "enabled", "otlp_endpoint", "otlp_cluster", "service_name", "sampling")
 	routes := doc["routes"].([]any)
 	assertKeys(t, "route", routes[0].(map[string]any), "subdomain", "host", "source", "endpoints", "origin")
 
@@ -180,5 +183,39 @@ func assertKeys(t *testing.T, what string, m map[string]any, keys ...string) {
 	sort.Strings(want)
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("%s keys = %v, want %v", what, got, want)
+	}
+}
+
+func TestTracingSettings(t *testing.T) {
+	for _, tc := range []struct {
+		settings tracing.Settings
+		page     string
+		json     map[string]any
+	}{
+		{tracing.Defaults(), `<dt>Tracing (OpenTelemetry)</dt><dd><span class="empty">off</span></dd>`,
+			map[string]any{"enabled": false, "otlp_endpoint": "", "otlp_cluster": "", "service_name": "envoy", "sampling": 100.0}},
+		{tracing.Settings{Endpoint: "otel-collector:4317", ServiceName: "edge", Sampling: 12.5},
+			"collector otel-collector:4317 (cluster envoy-control-plane/otel-collector), service edge, sampling 12.5%",
+			map[string]any{"enabled": true, "otlp_endpoint": "otel-collector:4317", "otlp_cluster": "", "service_name": "edge", "sampling": 12.5}},
+		{tracing.Settings{Cluster: "otel_tls", ServiceName: "envoy", Sampling: 100},
+			"collector cluster otel_tls, service envoy, sampling 100%",
+			map[string]any{"enabled": true, "otlp_endpoint": "", "otlp_cluster": "otel_tls", "service_name": "envoy", "sampling": 100.0}},
+	} {
+		s := New()
+		s.Update(View{Settings: Settings{BaseDomain: "example.com", Tracing: tc.settings}})
+		if body := get(t, s, "GET", "/").Body.String(); !strings.Contains(body, tc.page) {
+			t.Errorf("%+v: page does not contain %q", tc.settings, tc.page)
+		}
+		var doc struct {
+			Settings struct {
+				Tracing map[string]any `json:"tracing"`
+			} `json:"settings"`
+		}
+		if err := json.Unmarshal(get(t, s, "GET", "/api/state").Body.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(doc.Settings.Tracing, tc.json) {
+			t.Errorf("%+v: settings.tracing = %v, want %v", tc.settings, doc.Settings.Tracing, tc.json)
+		}
 	}
 }
