@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	endpointv3 "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
@@ -172,13 +173,23 @@ func buildTCPResources(tcpCfg model.TCPConfiguration, cfg Config, logger *slog.L
 	if report != nil {
 		report.tcpAccepted += len(served)
 		for _, name := range routerNames {
+			r := tcpCfg.Routers[name]
+			rec := model.Rejection{Source: string(metrics.SourceDocker), Origin: r.Origin, Kind: model.KindTCPRouter, Name: name}
 			switch {
 			case served[name]:
+				continue
 			case grouped[name]:
-				report.reject(metrics.SourceDocker, metrics.ReasonConflict)
+				rec.Reason = string(metrics.ReasonConflict)
+				rec.Message = "its SNI match overlaps a higher-precedence TCP router on every selected entrypoint"
 			default:
-				report.reject(metrics.SourceDocker, metrics.ReasonUnknownEntrypoint)
+				rec.Reason = string(metrics.ReasonUnknownEntrypoint)
+				eps := "none, and no default TCP entrypoint is configured"
+				if len(r.Entrypoints) > 0 {
+					eps = strings.Join(r.Entrypoints, ",")
+				}
+				rec.Message = "selects no configured TCP entrypoint (entrypoints: " + eps + ")"
 			}
+			report.reject(rec)
 		}
 	}
 	return listeners, clusters, endpoints, nil

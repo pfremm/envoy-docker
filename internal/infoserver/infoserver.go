@@ -1,13 +1,17 @@
 // Package infoserver serves an optional, read-only HTML page showing the
-// control plane's current settings, discovered/configured routes and the
-// ACK/NACK state of every connected Envoy.
+// control plane's current settings, discovered/configured routes, the
+// routers/middlewares/services that were rejected and why, and the ACK/NACK
+// state of every connected Envoy; plus the same state as JSON at /api/state.
 package infoserver
 
 import (
+	"encoding/json"
 	"html/template"
 	"net/http"
 	"sync/atomic"
 	"time"
+
+	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 )
 
 // Settings mirrors the subset of config.Config worth showing on the page.
@@ -31,13 +35,29 @@ type Route struct {
 	Origin    string
 }
 
+// Rejection is one row of the Rejected table: a router, middleware,
+// service or container dropped by discovery, the static config or the
+// snapshot build (see model.Rejection).
+type Rejection struct {
+	Source string
+	Origin string
+	Kind   string
+	Name   string
+	// Reason is the routers_rejected reason class; Message the human
+	// reason. Update redacts secrets from Message.
+	Reason  string
+	Message string
+}
+
 // View is the full snapshot of state the page renders. It's replaced
 // wholesale on every update, so rendering never observes a partial update.
 type View struct {
-	Settings  Settings
-	Routes    []Route
-	Version   string
-	UpdatedAt time.Time
+	Settings Settings
+	Routes   []Route
+	// Rejections is expected sorted (model.SortRejections order).
+	Rejections []Rejection
+	Version    string
+	UpdatedAt  time.Time
 }
 
 // XDSStatus is one row of the Envoy config status table: whether one Envoy
@@ -81,8 +101,18 @@ func New() *Server {
 	return &Server{}
 }
 
-// Update publishes a new View for subsequent requests to render.
+// Update publishes a new View for subsequent requests to render. Rejection
+// messages are redacted here (model.RedactSecrets), so neither the page
+// nor /api/state can show a secret label value.
 func (s *Server) Update(v View) {
+	if len(v.Rejections) > 0 {
+		rs := make([]Rejection, len(v.Rejections))
+		for i, r := range v.Rejections {
+			r.Message = model.RedactSecrets(r.Message)
+			rs[i] = r
+		}
+		v.Rejections = rs
+	}
 	s.view.Store(&v)
 }
 
@@ -110,11 +140,12 @@ func (s *Server) Mount(pattern string, h http.Handler) {
 	s.extra[pattern] = h
 }
 
-// Handler returns the http.Handler serving the info page at "/", plus any
-// handlers added with Mount.
+// Handler returns the http.Handler serving the info page at "/" and its
+// JSON form at "/api/state", plus any handlers added with Mount.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleIndex)
+	mux.HandleFunc("/api/state", s.handleState)
 	for pattern, h := range s.extra {
 		mux.Handle(pattern, h)
 	}
@@ -127,6 +158,16 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	p := s.current()
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := pageTemplate.Execute(w, p); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
+}
+
+// current returns the latest View plus the live xDS status, with Envoy's
+// NACK messages redacted (they can echo rejected config values).
+func (s *Server) current() page {
 	var p page
 	if v := s.view.Load(); v != nil {
 		p.View = *v
@@ -134,12 +175,119 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	if s.xds != nil {
 		p.XDSEnabled = true
 		p.XDS = s.xds()
+		for i := range p.XDS {
+			p.XDS[i].NackError = model.RedactSecrets(p.XDS[i].NackError)
+		}
 	}
+	return p
+}
 
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := pageTemplate.Execute(w, p); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+// The /api/state JSON document. Field names are a stable API: snake_case,
+// every field always present, lists never null, unset times null.
+type (
+	stateJSON struct {
+		Version    string          `json:"version"`
+		UpdatedAt  *time.Time      `json:"updated_at"`
+		Settings   settingsJSON    `json:"settings"`
+		Routes     []routeJSON     `json:"routes"`
+		Rejections []rejectionJSON `json:"rejections"`
+		XDSStatus  []xdsStatusJSON `json:"xds_status"`
 	}
+	settingsJSON struct {
+		BaseDomain         string `json:"base_domain"`
+		HTTPPort           uint32 `json:"http_port"`
+		HTTPSPort          uint32 `json:"https_port"`
+		XDSPort            uint32 `json:"xds_port"`
+		DockerNetwork      string `json:"docker_network"`
+		CertSecretName     string `json:"cert_secret_name"`
+		ACMESDSClusterName string `json:"acme_sds_cluster_name"`
+		StaticConfigPath   string `json:"static_config_path"`
+	}
+	routeJSON struct {
+		Subdomain string   `json:"subdomain"`
+		Host      string   `json:"host"`
+		Source    string   `json:"source"`
+		Endpoints []string `json:"endpoints"`
+		Origin    string   `json:"origin"`
+	}
+	rejectionJSON struct {
+		Source  string `json:"source"`
+		Origin  string `json:"origin"`
+		Kind    string `json:"kind"`
+		Name    string `json:"name"`
+		Reason  string `json:"reason"`
+		Message string `json:"message"`
+	}
+	xdsStatusJSON struct {
+		Node          string     `json:"node"`
+		Connected     bool       `json:"connected"`
+		Type          string     `json:"type"`
+		TypeURL       string     `json:"type_url"`
+		Nacked        bool       `json:"nacked"`
+		AckedVersion  string     `json:"acked_version"`
+		AckedAt       *time.Time `json:"acked_at"`
+		NackedVersion string     `json:"nacked_version"`
+		NackNonce     string     `json:"nack_nonce"`
+		NackError     string     `json:"nack_error"`
+		NackedAt      *time.Time `json:"nacked_at"`
+	}
+)
+
+func timeOrNil(t time.Time) *time.Time {
+	if t.IsZero() {
+		return nil
+	}
+	return &t
+}
+
+// handleState serves the page's state as JSON: the same View (latest
+// successful build) and live xDS status, in the same order.
+func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	p := s.current()
+	st := stateJSON{
+		Version:   p.Version,
+		UpdatedAt: timeOrNil(p.UpdatedAt),
+		Settings: settingsJSON{
+			BaseDomain:         p.Settings.BaseDomain,
+			HTTPPort:           p.Settings.HTTPPort,
+			HTTPSPort:          p.Settings.HTTPSPort,
+			XDSPort:            p.Settings.XDSPort,
+			DockerNetwork:      p.Settings.DockerNetwork,
+			CertSecretName:     p.Settings.CertSecretName,
+			ACMESDSClusterName: p.Settings.ACMESDSClusterName,
+			StaticConfigPath:   p.Settings.StaticConfigPath,
+		},
+		Routes:     make([]routeJSON, 0, len(p.Routes)),
+		Rejections: make([]rejectionJSON, 0, len(p.Rejections)),
+		XDSStatus:  make([]xdsStatusJSON, 0, len(p.XDS)),
+	}
+	for _, rt := range p.Routes {
+		eps := append([]string{}, rt.Endpoints...)
+		st.Routes = append(st.Routes, routeJSON{Subdomain: rt.Subdomain, Host: rt.Host, Source: rt.Source, Endpoints: eps, Origin: rt.Origin})
+	}
+	for _, rj := range p.Rejections {
+		st.Rejections = append(st.Rejections, rejectionJSON(rj))
+	}
+	for _, x := range p.XDS {
+		st.XDSStatus = append(st.XDSStatus, xdsStatusJSON{
+			Node: x.Node, Connected: x.Connected, Type: x.Type, TypeURL: x.TypeURL, Nacked: x.Nacked,
+			AckedVersion: x.AckedVersion, AckedAt: timeOrNil(x.AckedAt),
+			NackedVersion: x.NackedVersion, NackNonce: x.NackNonce, NackError: x.NackError, NackedAt: timeOrNil(x.NackedAt),
+		})
+	}
+	body, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(append(body, '\n'))
 }
 
 var pageTemplate = template.Must(template.New("index").Parse(pageHTML))
@@ -168,6 +316,7 @@ const pageHTML = `<!doctype html>
   .badge-static { background: rgba(124,58,237,0.15); color: #7c3aed; }
   .badge-ok { background: rgba(22,163,74,0.15); color: #16a34a; }
   .badge-nack { background: rgba(220,38,38,0.15); color: #dc2626; }
+  .badge-reason { background: rgba(217,119,6,0.15); color: #d97706; }
   tr.nacked td { background: rgba(220,38,38,0.08); }
   .error { white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85em; }
   .empty { opacity: 0.6; font-style: italic; }
@@ -176,7 +325,7 @@ const pageHTML = `<!doctype html>
 </head>
 <body>
 <h1>envoy-control-plane</h1>
-<p class="empty">Auto-refreshes every 15s. Read-only.</p>
+<p class="empty">Auto-refreshes every 15s. Read-only. As JSON: <a href="/api/state">/api/state</a>.</p>
 
 <dl>
   <dt>Base domain</dt><dd>{{.Settings.BaseDomain}}</dd>
@@ -207,6 +356,25 @@ const pageHTML = `<!doctype html>
 </table>
 {{else}}
 <p class="empty">No routes discovered or configured yet.</p>
+{{end}}
+
+<h2>Rejected ({{len .Rejections}})</h2>
+{{if .Rejections}}
+<table>
+  <tr><th>Source</th><th>Origin</th><th>Kind</th><th>Name</th><th>Reason</th><th>Message</th></tr>
+  {{range .Rejections}}
+  <tr>
+    <td><span class="badge badge-{{.Source}}">{{.Source}}</span></td>
+    <td>{{if .Origin}}{{.Origin}}{{else}}<span class="empty">unknown</span>{{end}}</td>
+    <td>{{.Kind}}</td>
+    <td><code>{{.Name}}</code></td>
+    <td><span class="badge badge-reason">{{.Reason}}</span></td>
+    <td><div class="error">{{.Message}}</div></td>
+  </tr>
+  {{end}}
+</table>
+{{else}}
+<p class="empty">None: every router, middleware and service was accepted.</p>
 {{end}}
 {{if .XDSEnabled}}
 <h2>Envoy config status ({{len .XDS}})</h2>

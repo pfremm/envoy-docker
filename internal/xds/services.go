@@ -99,8 +99,8 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 			invalidReason[key] = validationReason(err)
 		}
 	}
-	for key := range invalid {
-		report.reject(routeSource(httpCfg.Routes[key]), invalidReason[key])
+	for key, err := range invalid {
+		report.reject(routeRejection(httpCfg.Routes[key], invalidReason[key], err))
 	}
 	httpCfg.Routes = rejectRoutes(httpCfg.Routes, invalid, cfg.Logger)
 
@@ -113,9 +113,12 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 	// operator configuration, so a label can only SELECT among them, never
 	// conjure a new bound socket — and an invalid selection must not wedge
 	// the whole snapshot.
-	httpCfg.Routes = report.dropped(httpCfg.Routes, dedupeRouteNames(httpCfg.Routes, cfg.Logger), metrics.ReasonConflict)
-	httpCfg.Routes = report.dropped(httpCfg.Routes, filterSSORoutes(httpCfg.Routes, cfg, cfg.Logger), metrics.ReasonSSO)
-	httpCfg.Routes = report.dropped(httpCfg.Routes, rejectConflictingRoutes(httpCfg.Routes, true, cfg.Logger), metrics.ReasonConflict)
+	kept, why := dedupeRouteNames(httpCfg.Routes, cfg.Logger)
+	httpCfg.Routes = report.dropped(httpCfg.Routes, kept, why, metrics.ReasonConflict)
+	kept, why = filterSSORoutes(httpCfg.Routes, cfg, cfg.Logger)
+	httpCfg.Routes = report.dropped(httpCfg.Routes, kept, why, metrics.ReasonSSO)
+	kept, why = rejectConflictingRoutes(httpCfg.Routes, true, cfg.Logger)
+	httpCfg.Routes = report.dropped(httpCfg.Routes, kept, why, metrics.ReasonConflict)
 	byEntrypoint, entrypointNames := groupRoutesByEntrypoint(httpCfg.Routes, cfg, cfg.Logger)
 	// One RDS route configuration per entrypoint. The default entrypoint keeps
 	// the legacy resource name (https_routes); extra entrypoints get a

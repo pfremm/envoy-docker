@@ -138,14 +138,19 @@ func run(logger *slog.Logger) error {
 
 	applyUpdate := func(dockerConfig model.Configuration) error {
 		start := time.Now()
-		// routers collects this build's accepted/rejected router counts:
-		// the static-config and docker-discovery rejections that never
-		// reach the build, plus what Merge and the build itself drop.
-		routers := &metrics.RouterCounts{}
+		// routers collects this build's accepted/rejected router counts
+		// and rejection records: the static-config and docker-discovery
+		// rejections that never reach the build, plus what Merge and the
+		// build itself drop.
+		routers := &routerAccounting{RouterCounts: &metrics.RouterCounts{}}
 		routers.RoutersRejected(metrics.SourceStatic, metrics.ReasonStaticConfig, len(rejected))
+		for _, r := range rejected {
+			routers.RouterRejectedRecord(r.Record())
+		}
 		for reason, n := range dockerConfig.Rejected {
 			routers.RoutersRejected(metrics.SourceDocker, metrics.Reason(reason), n)
 		}
+		routers.records = append(routers.records, dockerConfig.Rejections...)
 		merged := xds.MergeObserved(dockerConfig.HTTP.Routes, staticRoutes, logger, routers)
 		httpConfig := model.HTTPConfiguration{Routes: merged, Services: dockerConfig.HTTP.Services, Middlewares: dockerConfig.HTTP.Middlewares}
 		buildCfg := snapCfg
@@ -162,7 +167,7 @@ func run(logger *slog.Logger) error {
 			return fmt.Errorf("publishing snapshot: %w", err)
 		}
 		m.ObservePublish(version, published, xds.ResourceCounts(snap), time.Now())
-		m.ObserveRouters(routers)
+		m.ObserveRouters(routers.RouterCounts)
 		if published {
 			logger.Info("published snapshot", "version", version, "routes", len(merged), "tcp_routers", len(dockerConfig.TCP.Routers))
 		} else {
@@ -173,7 +178,7 @@ func run(logger *slog.Logger) error {
 		// ones: route metadata that never reaches Envoy (e.g. the origin
 		// container name after a rename) still shows up.
 		if infoSrv != nil {
-			infoSrv.Update(buildInfoView(cfg, merged, version))
+			infoSrv.Update(buildInfoView(cfg, merged, routers.records, version))
 		}
 		return nil
 	}
@@ -287,9 +292,21 @@ func run(logger *slog.Logger) error {
 	}
 }
 
-// buildInfoView converts the current merged route map into the read-only
-// view the info page renders.
-func buildInfoView(cfg config.Config, routes map[string]model.Route, version string) infoserver.View {
+// routerAccounting is one build's router accounting: the counts for the
+// routers_rejected/routers_accepted metrics, plus the rejection records
+// (xds.RejectionObserver) for the info page.
+type routerAccounting struct {
+	*metrics.RouterCounts
+	records []model.Rejection
+}
+
+func (a *routerAccounting) RouterRejectedRecord(rec model.Rejection) {
+	a.records = append(a.records, rec)
+}
+
+// buildInfoView converts the current merged route map and the build's
+// rejection records into the read-only view the info page renders.
+func buildInfoView(cfg config.Config, routes map[string]model.Route, rejections []model.Rejection, version string) infoserver.View {
 	names := make([]string, 0, len(routes))
 	for name := range routes {
 		names = append(names, name)
@@ -312,6 +329,13 @@ func buildInfoView(cfg config.Config, routes map[string]model.Route, version str
 		})
 	}
 
+	sorted := append([]model.Rejection(nil), rejections...)
+	model.SortRejections(sorted)
+	rejected := make([]infoserver.Rejection, 0, len(sorted))
+	for _, r := range sorted {
+		rejected = append(rejected, infoserver.Rejection(r))
+	}
+
 	return infoserver.View{
 		Settings: infoserver.Settings{
 			BaseDomain:         cfg.BaseDomain,
@@ -323,9 +347,10 @@ func buildInfoView(cfg config.Config, routes map[string]model.Route, version str
 			ACMESDSClusterName: cfg.ACMESDSClusterName,
 			StaticConfigPath:   cfg.StaticConfigPath,
 		},
-		Routes:    views,
-		Version:   version,
-		UpdatedAt: time.Now(),
+		Routes:     views,
+		Rejections: rejected,
+		Version:    version,
+		UpdatedAt:  time.Now(),
 	}
 }
 

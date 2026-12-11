@@ -10,6 +10,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/bryanpfremm/envoy-control-plane/internal/metrics"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 )
 
@@ -53,6 +54,19 @@ type Rejection struct {
 	Origin    string
 	Subdomain string
 	Reason    string
+}
+
+// Record converts r into the shared rejection record (source static,
+// reason class static_config) for the info page.
+func (r Rejection) Record() model.Rejection {
+	return model.Rejection{
+		Source:  string(model.SourceStatic),
+		Origin:  r.Origin,
+		Kind:    model.KindRouter,
+		Name:    r.Subdomain,
+		Reason:  string(metrics.ReasonStaticConfig),
+		Message: r.Reason,
+	}
 }
 
 // Load reads and parses a static routers YAML file into a route map keyed

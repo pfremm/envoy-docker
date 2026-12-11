@@ -12,4 +12,8 @@ type Configuration struct {
 	// reason class (the metrics.Reason values). It only feeds the
 	// routers_rejected metric and never influences the snapshot.
 	Rejected map[string]int
+	// Rejections records every router, middleware, service or container
+	// discovery dropped, sorted (model.SortRejections), for the info page.
+	// Like Rejected it never influences the snapshot.
+	Rejections []Rejection
 }

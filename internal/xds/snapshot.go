@@ -122,10 +122,11 @@ func Merge(dockerRoutes, staticRoutes map[string]model.Route, logger *slog.Logge
 }
 
 // MergeObserved is Merge that also reports every docker route skipped for a
-// subdomain collision to obs (as a docker conflict rejection); a nil obs
-// skips the reporting.
+// subdomain collision to obs (as a docker conflict rejection, plus a
+// record when obs is a RejectionObserver); a nil obs skips the reporting.
 func MergeObserved(dockerRoutes, staticRoutes map[string]model.Route, logger *slog.Logger, obs RouterObserver) map[string]model.Route {
 	merged := make(map[string]model.Route, len(dockerRoutes)+len(staticRoutes))
+	var collisions []model.Rejection
 	for subdomain, route := range staticRoutes {
 		merged[subdomain] = route
 	}
@@ -136,10 +137,18 @@ func MergeObserved(dockerRoutes, staticRoutes map[string]model.Route, logger *sl
 				"skipped_source", route.Source, "skipped_origin", route.Origin)
 			if obs != nil {
 				obs.RoutersRejected(routeSource(route), metrics.ReasonConflict, 1)
+				collisions = append(collisions, routeRejection(route, metrics.ReasonConflict,
+					fmt.Errorf("subdomain %q is already served by the %s route from %s", subdomain, existing.Source, existing.Origin)))
 			}
 			continue
 		}
 		merged[subdomain] = route
+	}
+	if ro, ok := obs.(RejectionObserver); ok {
+		model.SortRejections(collisions)
+		for _, rec := range collisions {
+			ro.RouterRejectedRecord(rec)
+		}
 	}
 	return merged
 }
@@ -186,9 +195,12 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 		logger = cfg.Logger
 	}
 	report := newRouterReport()
-	routes = report.dropped(routes, dedupeRouteNames(routes, logger), metrics.ReasonConflict)
-	routes = report.dropped(routes, filterSSORoutes(routes, cfg, logger), metrics.ReasonSSO)
-	routes = report.dropped(routes, rejectConflictingRoutes(routes, false, logger), metrics.ReasonConflict)
+	kept, why := dedupeRouteNames(routes, logger)
+	routes = report.dropped(routes, kept, why, metrics.ReasonConflict)
+	kept, why = filterSSORoutes(routes, cfg, logger)
+	routes = report.dropped(routes, kept, why, metrics.ReasonSSO)
+	kept, why = rejectConflictingRoutes(routes, false, logger)
+	routes = report.dropped(routes, kept, why, metrics.ReasonConflict)
 	byEntrypoint, entrypointNames := groupRoutesByEntrypoint(routes, cfg, logger)
 
 	// One RDS route configuration per entrypoint. The default entrypoint
@@ -475,9 +487,12 @@ func groupRoutesByEntrypoint(routes map[string]model.Route, cfg Config, logger *
 // layer has the same guard, this one also covers the static-config path).
 // The first claimant in sorted-subdomain order wins (deterministic); later
 // routers are skipped with a warning.
-func dedupeRouteNames(routes map[string]model.Route, logger *slog.Logger) map[string]model.Route {
+//
+// It also returns why each skipped route (by key) was dropped.
+func dedupeRouteNames(routes map[string]model.Route, logger *slog.Logger) (map[string]model.Route, map[string]error) {
 	byName := map[string]string{}
 	out := make(map[string]model.Route, len(routes))
+	why := map[string]error{}
 	for _, subdomain := range sortedSubdomains(routes) {
 		route := routes[subdomain]
 		name := routeResourceName(route)
@@ -487,12 +502,13 @@ func dedupeRouteNames(routes map[string]model.Route, logger *slog.Logger) map[st
 					"router", name, "subdomain", subdomain, "origin", route.Origin,
 					"claimed_by_subdomain", prior)
 			}
+			why[subdomain] = fmt.Errorf("duplicate router name: %q is already used by subdomain %q", name, prior)
 			continue
 		}
 		byName[name] = subdomain
 		out[subdomain] = route
 	}
-	return out
+	return out, why
 }
 
 // redirectRouteClusters rewrites RouteAction.Cluster for every route whose

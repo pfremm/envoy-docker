@@ -28,15 +28,28 @@ import (
 // routers in sorted route-key order, so the result never depends on map
 // iteration order.
 //
+// It also returns why each dropped route (by key) was rejected.
+//
 // namedServices reports whether routers with a ServiceName are served by a
 // named-service cluster (BuildSnapshotForConfig) rather than their own
 // route cluster (the legacy BuildSnapshot path); it decides which route
 // cluster names a forwardauth cluster could collide with.
-func rejectConflictingRoutes(routes map[string]model.Route, namedServices bool, logger *slog.Logger) map[string]model.Route {
-	routes = rejectRoutes(routes, errorRecursionRejections(routes), logger)
-	routes = rejectRoutes(routes, forwardAuthRejections(routes, namedServices), logger)
-	routes = rejectRoutes(routes, ipStrategyRejections(routes), logger)
-	return routes
+func rejectConflictingRoutes(routes map[string]model.Route, namedServices bool, logger *slog.Logger) (map[string]model.Route, map[string]error) {
+	why := map[string]error{}
+	for _, check := range []func(map[string]model.Route) map[string]error{
+		errorRecursionRejections,
+		func(routes map[string]model.Route) map[string]error {
+			return forwardAuthRejections(routes, namedServices)
+		},
+		ipStrategyRejections,
+	} {
+		rejected := check(routes)
+		for key, err := range rejected {
+			why[key] = err
+		}
+		routes = rejectRoutes(routes, rejected, logger)
+	}
+	return routes, why
 }
 
 // rejectRoutes returns routes without the keys in rejected, logging each

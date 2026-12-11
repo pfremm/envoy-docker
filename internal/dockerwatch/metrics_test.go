@@ -157,6 +157,10 @@ func TestWatcherReportsScanAndDiscoveryRejections(t *testing.T) {
 			t.Errorf("Rejected[%s] = %d, want %d (all: %v)", k, got.Rejected[k], n, got.Rejected)
 		}
 	}
+	// The scan also carries one sorted record per rejected router.
+	if len(got.Rejections) != 3 || got.Rejections[0].Name != "api" || got.Rejections[1].Name != "r" || got.Rejections[2].Name != "web" {
+		t.Errorf("Rejections:\n%s", dumpRejections(got.Rejections))
+	}
 
 	ts := metricValue(t, m.Registry(), "envoy_cp_docker_last_successful_scan_timestamp_seconds", "", "")
 	if ts < float64(before.Unix()) || ts > float64(time.Now().Unix()+1) {

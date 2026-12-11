@@ -2,6 +2,8 @@ package xds
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 
 	"github.com/bryanpfremm/envoy-control-plane/internal/metrics"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
@@ -16,12 +18,21 @@ type RouterObserver interface {
 	RoutersRejected(source metrics.Source, reason metrics.Reason, n int)
 }
 
+// RejectionObserver is optionally implemented by a RouterObserver to also
+// receive one record per router the build (or MergeObserved) dropped, with
+// its name, origin and reason message, for the info page. The records of
+// one build arrive sorted (model.SortRejections), after its counts.
+type RejectionObserver interface {
+	RouterRejectedRecord(rec model.Rejection)
+}
+
 // routerReport collects the router accounting of one build. It only ever
 // diffs route maps that the build computes anyway, so it cannot change the
 // snapshot. A nil *routerReport ignores everything.
 type routerReport struct {
 	httpAccepted, tcpAccepted int
 	rejected                  map[metrics.Rejection]int
+	records                   []model.Rejection
 }
 
 func newRouterReport() *routerReport {
@@ -35,22 +46,49 @@ func routeSource(route model.Route) metrics.Source {
 	return metrics.SourceDocker
 }
 
-func (r *routerReport) reject(source metrics.Source, reason metrics.Reason) {
+// routeRejection is the record of an HTTP route dropped for reason. A
+// route without a router name (a static route) is named by its subdomain.
+func routeRejection(route model.Route, reason metrics.Reason, err error) model.Rejection {
+	name := route.RouterName
+	if name == "" {
+		name = route.Subdomain
+	}
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	return model.Rejection{
+		Source:  string(routeSource(route)),
+		Origin:  route.Origin,
+		Kind:    model.KindRouter,
+		Name:    name,
+		Reason:  string(reason),
+		Message: msg,
+	}
+}
+
+// reject counts and records one dropped router.
+func (r *routerReport) reject(rec model.Rejection) {
 	if r == nil {
 		return
 	}
-	r.rejected[metrics.Rejection{Source: source, Reason: reason}]++
+	r.rejected[metrics.Rejection{Source: metrics.Source(rec.Source), Reason: metrics.Reason(rec.Reason)}]++
+	r.records = append(r.records, rec)
 }
 
 // dropped counts every route of before missing from after as rejected for
-// reason, and returns after.
-func (r *routerReport) dropped(before, after map[string]model.Route, reason metrics.Reason) map[string]model.Route {
+// reason, with the message why[key] (or a generic one), and returns after.
+func (r *routerReport) dropped(before map[string]model.Route, after map[string]model.Route, why map[string]error, reason metrics.Reason) map[string]model.Route {
 	if r == nil || len(before) == len(after) {
 		return after
 	}
 	for key, route := range before {
 		if _, kept := after[key]; !kept {
-			r.reject(routeSource(route), reason)
+			err := why[key]
+			if err == nil {
+				err = errors.New("dropped by the snapshot build")
+			}
+			r.reject(routeRejection(route, reason, err))
 		}
 	}
 	return after
@@ -77,14 +115,21 @@ func (r *routerReport) unpublished(routes map[string]model.Route, byEntrypoint m
 			}
 		}
 		if grouped {
-			r.reject(routeSource(route), metrics.ReasonInvalidRule)
+			r.reject(routeRejection(route, metrics.ReasonInvalidRule,
+				errors.New("the rule or middleware chain cannot be translated to an Envoy route")))
 		} else {
-			r.reject(routeSource(route), metrics.ReasonUnknownEntrypoint)
+			eps := "the default"
+			if len(route.Entrypoints) > 0 {
+				eps = strings.Join(route.Entrypoints, ",")
+			}
+			r.reject(routeRejection(route, metrics.ReasonUnknownEntrypoint,
+				fmt.Errorf("selects no configured HTTP entrypoint (entrypoints: %s)", eps)))
 		}
 	}
 }
 
-// flush hands the counts to obs (a no-op for a nil obs).
+// flush hands the counts, then the sorted records, to obs (a no-op for a
+// nil obs).
 func (r *routerReport) flush(obs RouterObserver) {
 	if r == nil || obs == nil {
 		return
@@ -93,6 +138,12 @@ func (r *routerReport) flush(obs RouterObserver) {
 	obs.RoutersAccepted(metrics.ProtocolTCP, r.tcpAccepted)
 	for k, n := range r.rejected {
 		obs.RoutersRejected(k.Source, k.Reason, n)
+	}
+	if ro, ok := obs.(RejectionObserver); ok {
+		model.SortRejections(r.records)
+		for _, rec := range r.records {
+			ro.RouterRejectedRecord(rec)
+		}
 	}
 }
 

@@ -1,0 +1,111 @@
+package xds
+
+import (
+	"fmt"
+	"io"
+	"log/slog"
+	"strings"
+	"testing"
+
+	"github.com/bryanpfremm/envoy-control-plane/internal/metrics"
+	"github.com/bryanpfremm/envoy-control-plane/internal/model"
+)
+
+// recordingRouters is a RouterObserver that also collects the rejection
+// records (RejectionObserver), like the daemon's build accounting.
+type recordingRouters struct {
+	*metrics.RouterCounts
+	records []model.Rejection
+}
+
+func (r *recordingRouters) RouterRejectedRecord(rec model.Rejection) {
+	r.records = append(r.records, rec)
+}
+
+func rejectionRows(rs []model.Rejection) string {
+	var b strings.Builder
+	for _, r := range rs {
+		fmt.Fprintf(&b, "%s|%s|%s|%s\n", r.Source, r.Kind, r.Name, r.Reason)
+	}
+	return b.String()
+}
+
+func TestBuildRecordsRouterRejections(t *testing.T) {
+	build := func() *recordingRouters {
+		httpCfg, tcpCfg, cfg := metricsFixture()
+		obs := &recordingRouters{RouterCounts: &metrics.RouterCounts{}}
+		cfg.Routers = obs
+		if _, err := BuildSnapshotForConfigWithTCP("", httpCfg, tcpCfg, cfg); err != nil {
+			t.Fatalf("build: %v", err)
+		}
+		return obs
+	}
+	obs := build()
+
+	// Sorted by source, origin, kind, name (the fixture's routes have no
+	// origin, the TCP routers neither).
+	want := strings.Join([]string{
+		"docker|router|app|conflict",            // dup: router name app already claimed
+		"docker|router|fa-b|conflict",           // forwardauth tie lost
+		"docker|router|ip|invalid_rule",         // ClientIP untranslatable
+		"docker|router|lost|unknown_entrypoint", // entrypoint nowhere
+		"docker|router|ref|invalid_reference",   // unknown middleware
+		"docker|router|secure|sso",              // no SSO config
+		"docker|tcp_router|db2|conflict",        // overlapping SNI
+		"docker|tcp_router|remote|unknown_entrypoint",
+		"static|router|static|sso",
+	}, "\n") + "\n"
+	if got := rejectionRows(obs.records); got != want {
+		t.Errorf("records:\n%s\nwant:\n%s", got, want)
+	}
+	for _, r := range obs.records {
+		if r.Message == "" {
+			t.Errorf("record %+v has no message", r)
+		}
+	}
+	messages := map[string]string{
+		"app":    `duplicate router name: "app" is already used by subdomain "app"`,
+		"fa-b":   "conflicting address/TLS settings",
+		"lost":   "entrypoints: nowhere",
+		"ref":    `unknown middleware "missing"`,
+		"secure": `sso profile "corp" cannot be applied`,
+		"remote": "entrypoints: elsewhere",
+	}
+	for _, r := range obs.records {
+		if want, ok := messages[r.Name]; ok && !strings.Contains(r.Message, want) {
+			t.Errorf("%s message = %q, want it to contain %q", r.Name, r.Message, want)
+		}
+	}
+
+	// Every record is also counted, under the same source and reason.
+	tally := map[metrics.Rejection]int{}
+	for _, r := range obs.records {
+		tally[metrics.Rejection{Source: metrics.Source(r.Source), Reason: metrics.Reason(r.Reason)}]++
+	}
+	if fmt.Sprint(tally) != fmt.Sprint(obs.Rejected) {
+		t.Errorf("records tally %v != counts %v", tally, obs.Rejected)
+	}
+
+	// Deterministic across builds (map iteration order).
+	for i := 0; i < 5; i++ {
+		if again := build(); rejectionRows(again.records) != rejectionRows(obs.records) {
+			t.Fatalf("records differ between builds:\n%s\nvs\n%s", rejectionRows(again.records), rejectionRows(obs.records))
+		}
+	}
+}
+
+func TestMergeObservedRecordsCollisions(t *testing.T) {
+	obs := &recordingRouters{RouterCounts: &metrics.RouterCounts{}}
+	docker := map[string]model.Route{
+		"app": {Subdomain: "app", RouterName: "web", Source: model.SourceDocker, Origin: "app-1/web"},
+	}
+	static := map[string]model.Route{"app": {Subdomain: "app", Source: model.SourceStatic, Origin: "static.yaml[0]"}}
+	MergeObserved(docker, static, slog.New(slog.NewTextHandler(io.Discard, nil)), obs)
+	want := model.Rejection{
+		Source: "docker", Origin: "app-1/web", Kind: model.KindRouter, Name: "web", Reason: "conflict",
+		Message: `subdomain "app" is already served by the static route from static.yaml[0]`,
+	}
+	if len(obs.records) != 1 || obs.records[0] != want {
+		t.Fatalf("records = %+v, want [%+v]", obs.records, want)
+	}
+}
