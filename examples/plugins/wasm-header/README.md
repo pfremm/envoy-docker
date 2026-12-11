@@ -8,7 +8,7 @@ header whose name and value come from its config:
 {"header": "x-plugin-test", "value": "hello"}
 ```
 
-It honors the per-route config contract (see docs/LABELS.md "Plugins (Wasm)"):
+It honors the per-route config contract (see docs/LABELS.md "Plugins (Wasm, ext_proc)"):
 a router's merged config, written by the control plane to route metadata
 `filter_metadata["envoy-control-plane.plugins"][<plugin name>]`, wins over the
 catalog default passed as the plugin configuration.
