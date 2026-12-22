@@ -76,6 +76,18 @@ func write(t *testing.T, path, contents string) {
 	}
 }
 
+// writeAtomic replaces path by renaming a fully written temp file over it,
+// so a concurrent reload sees the old or the new content, never a partly
+// written file.
+func writeAtomic(t *testing.T, path, contents string) {
+	t.Helper()
+	tmp := path + ".tmp"
+	write(t, tmp, contents)
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func newTestReloader(t *testing.T, path string) (*Reloader, *logCapture) {
 	t.Helper()
 	logs := &logCapture{}
@@ -293,7 +305,9 @@ func TestReloader_BrokenFileKeepsLastGood(t *testing.T) {
 			r.SetObserver(obs)
 			changed := startWatch(t, r)
 
-			write(t, path, tt.contents)
+			// Atomic writes: the observer counts below must not see an
+			// in-place write's truncated file (see TestReloader_TruncatedFile*).
+			writeAtomic(t, path, tt.contents)
 			err := waitErr(t, r, changed)
 			if !strings.Contains(err.Error(), tt.wantErr) {
 				t.Errorf("load error = %v, want %q", err, tt.wantErr)
@@ -311,7 +325,7 @@ func TestReloader_BrokenFileKeepsLastGood(t *testing.T) {
 			}
 
 			// Fixing the file clears the error and notifies.
-			write(t, path, printerConfig)
+			writeAtomic(t, path, printerConfig)
 			waitRoutes(t, r, changed, "nas", "printer")
 			if _, _, err := r.Current(); err != nil || r.FileRejection() != nil {
 				t.Errorf("after fix: err = %v, FileRejection = %+v", err, r.FileRejection())
@@ -321,6 +335,107 @@ func TestReloader_BrokenFileKeepsLastGood(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestReloader_TruncatedFileKeepsLastGood: an in-place write truncates the
+// file before writing it. A reload in between (Watch's undebounced startup
+// reload, a docker-scan resync, or the watcher if the writer stalls past
+// the debounce) must not publish zero routes.
+func TestReloader_TruncatedFileKeepsLastGood(t *testing.T) {
+	for _, tt := range []struct{ name, contents string }{
+		{"empty", ""},
+		{"whitespace", "\n  \n"},
+		{"comment only", "# static routes\n"},
+		{"cut off after the key", "routers:"},
+		{"null routers", "routers: null"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := writeConfig(t, nasConfig)
+			r, _ := newTestReloader(t, path)
+			obs := &countingObserver{}
+			r.SetObserver(obs)
+
+			write(t, path, tt.contents)
+			if !r.Reload() {
+				t.Fatal("Reload() of a file without a routers list = false, want true (an error)")
+			}
+			routes, _, err := r.Current()
+			if !hasExactly(routes, "nas") {
+				t.Errorf("routes = %v, want the last good [nas]", keys(routes))
+			}
+			if err == nil || !strings.Contains(err.Error(), "no routers list") {
+				t.Errorf("load error = %v, want no routers list", err)
+			}
+			if s, f := obs.counts(); s != 0 || f != 1 {
+				t.Errorf("observer success/failure = %d/%d, want 0/1", s, f)
+			}
+
+			// The write completing recovers.
+			write(t, path, nasConfig)
+			if !r.Reload() {
+				t.Fatal("Reload() after the write completed = false, want true")
+			}
+			if routes, _, err := r.Current(); !hasExactly(routes, "nas") || err != nil {
+				t.Errorf("Current() = %v, %v", keys(routes), err)
+			}
+		})
+	}
+}
+
+// TestReloader_ExplicitEmptyRoutersClears: "routers: []" still removes all
+// routes, and a file without routes may stay without a routers list.
+func TestReloader_ExplicitEmptyRoutersClears(t *testing.T) {
+	path := writeConfig(t, nasConfig)
+	r, _ := newTestReloader(t, path)
+	write(t, path, "routers: []")
+	if !r.Reload() {
+		t.Fatal("Reload() = false, want true")
+	}
+	if routes, _, err := r.Current(); len(routes) != 0 || err != nil {
+		t.Fatalf("Current() = %v, %v, want no routes and no error", keys(routes), err)
+	}
+	write(t, path, "")
+	r.Reload()
+	if routes, _, err := r.Current(); len(routes) != 0 || err != nil {
+		t.Errorf("empty file with no last good routes: Current() = %v, %v, want no routes and no error", keys(routes), err)
+	}
+
+	// Rejected routers count as a routers list too.
+	write(t, path, `routers: [{subdomain: gopher, port: 70, addresses: ["10.0.0.3"], protocol: gopher}]`)
+	r.Reload()
+	if routes, rejections, err := r.Current(); len(routes) != 0 || len(rejections) != 1 || err != nil {
+		t.Errorf("Current() = %v, %v, %v, want one rejection", keys(routes), rejections, err)
+	}
+}
+
+// TestReloader_WatchSeesTruncatedFile holds an in-place write open between
+// the truncate and the write, so the watcher's reload deterministically
+// reads the empty file: the last good routes must stay until the write
+// lands.
+func TestReloader_WatchSeesTruncatedFile(t *testing.T) {
+	path := writeConfig(t, nasConfig)
+	r, _ := newTestReloader(t, path)
+	changed := startWatch(t, r)
+
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := waitErr(t, r, changed); !strings.Contains(err.Error(), "no routers list") {
+		t.Errorf("load error = %v, want no routers list", err)
+	}
+	if routes, _, _ := r.Current(); !hasExactly(routes, "nas") {
+		t.Fatalf("routes while the file is truncated = %v, want the last good [nas]", keys(routes))
+	}
+
+	if _, err := f.WriteString(printerConfig); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitRoutes(t, r, changed, "nas", "printer")
 }
 
 // TestReloader_RecoverToIdenticalContent: restoring exactly the last good
