@@ -9,6 +9,7 @@ Traefik-style, with no Envoy config to write.
 - [Getting started](#getting-started)
 - [Deploy stack](#deploy-stack)
 - [Examples](#examples)
+- [Plugins](#plugins)
 - [Configuration reference](#configuration-reference)
 - [Troubleshooting](#troubleshooting)
 - [Security notes](#security-notes)
@@ -84,6 +85,10 @@ covered compared to Traefik is in
   `WWW-Authenticate: Bearer resource_metadata=...` challenge on 401s.
 - [TCP routers](docs/LABELS.md#tcp-routers-raw-tcp-and-tls-passthrough):
   raw TCP and SNI-based TLS passthrough.
+- [Plugins](#plugins): operator-declared Wasm modules, ext_proc services
+  and native dynamic modules in the HTTPS filter chain, and Wasm or dynamic
+  module network filters on TCP routers; labels can only enable a declared
+  plugin and pass it a JSON config.
 - [HTTP entrypoints](docs/LABELS.md#http-entrypoints) and
   [TCP entrypoints](docs/LABELS.md#tcp-entrypoints): extra listeners the
   operator declares, which labels can select but never create.
@@ -455,6 +460,180 @@ services:
       envoy.tcp.services.imaps.loadbalancer.servers.0.port: "993"
 ```
 
+## Plugins
+
+A plugin is custom proxy code the operator lets Envoy run on routed
+traffic. The operator declares plugins in a **plugin catalog** file
+(`PLUGINS_CONFIG_PATH`); a router enables one with a `plugin` middleware
+that names a catalog entry and can pass it a JSON config. Three kinds:
+
+- `wasm`: a [proxy-wasm](https://github.com/proxy-wasm/spec) module,
+  sandboxed inside Envoy, from a file mounted into Envoy or a URL pinned by
+  `sha256`.
+- `ext_proc`: an external gRPC service Envoy streams requests and responses
+  to ([ext_proc plugins](docs/LABELS.md#ext_proc-plugins)).
+- `dynamic_module`: a native shared library loaded into the Envoy process
+  ([Dynamic modules](docs/LABELS.md#dynamic-modules-native-code)); read the
+  [trust model](#plugin-trust-model) first.
+
+Two layers: `layer: http` (the default) runs in the HTTPS filter chain, at
+the entry's `phase` (`pre_auth`, `post_auth` or `pre_router`), for HTTP
+routers that use it via `envoy.http.middlewares.<m>.plugin.*`.
+`layer: network` runs on the connections of
+[TCP routers](docs/LABELS.md#tcp-routers-raw-tcp-and-tls-passthrough) that
+use it via `envoy.tcp.middlewares.<m>.plugin.*`, and exists for `wasm` and
+`dynamic_module` only. A plugin named from the wrong layer, an undeclared
+plugin or a missing catalog rejects only the routers using it.
+
+### Example: an HTTP and a TCP Wasm plugin
+
+Build the two example modules (Rust with the `wasm32-wasip1` target,
+`rustup target add wasm32-wasip1`) and copy them into `plugins/` next to
+the compose file (here the deploy stack's, from the repository root):
+
+```sh
+examples/plugins/wasm-header/build.sh
+examples/plugins/wasm-tcp-stats/build.sh
+mkdir -p deploy/plugins deploy/plugins-config
+cp examples/plugins/wasm-header/target/wasm32-wasip1/release/wasm_header.wasm \
+   examples/plugins/wasm-tcp-stats/target/wasm32-wasip1/release/wasm_tcp_stats.wasm deploy/plugins/
+```
+
+The catalog, `deploy/plugins-config/plugins.yaml`. `source.path` is a path
+**inside the Envoy container**: Envoy reads the module, the control plane
+only reads the catalog.
+
+```yaml
+plugins:
+  # Adds a response header on the HTTP routers enabling it.
+  - name: wasm-header
+    kind: wasm
+    source: {path: /etc/envoy/plugins/wasm_header.wasm}
+    config: {header: x-plugin-test, value: default}
+  # Counts and logs each TCP connection's bytes, never changes them.
+  - name: tcp-stats
+    kind: wasm
+    layer: network
+    source: {path: /etc/envoy/plugins/wasm_tcp_stats.wasm}
+    failure_mode: open
+    config: {tag: tcp}
+```
+
+Neither compose file sets `PLUGINS_CONFIG_PATH` or mounts modules into
+Envoy; add these lines to the existing services (`deploy/` has no TCP
+entrypoint either; `docker-compose.example.yml` already declares
+`db=5432` and publishes the port, so skip those two lines there). Mount the catalog's
+directory rather than the file (a single-file bind mount misses saves that
+replace the file); it must be readable by the control plane's uid `65532`.
+The catalog is re-read on every snapshot build (each docker event and
+`RESYNC_INTERVAL`), not watched.
+
+```yaml
+services:
+  envoy-control-plane:
+    environment:
+      PLUGINS_CONFIG_PATH: /etc/envoy-control-plane/plugins/plugins.yaml
+      TCP_ENTRYPOINTS: "db=5432"     # for the TCP router below
+    volumes:
+      - ./plugins-config:/etc/envoy-control-plane/plugins:ro
+  envoy:
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./plugins:/etc/envoy/plugins:ro
+```
+
+Then the labels (as in [Examples](#examples), each container also needs
+`networks: [proxy]`). `plugin.config` is merged over the catalog `config`
+as a JSON merge patch. In `docker-compose.example.yml`, add the three
+`dbstats` labels to its `postgres` service instead of a second `HostSNI(*)`
+router on `db`:
+
+```yaml
+services:
+  app:
+    image: traefik/whoami
+    labels:
+      envoy.enable: "true"
+      envoy.http.routers.app.subdomain: app
+      envoy.http.routers.app.port: "80"
+      envoy.http.routers.app.middlewares: banner
+      envoy.http.middlewares.banner.plugin.name: wasm-header
+      envoy.http.middlewares.banner.plugin.config: '{"value":"app"}'
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: example
+    labels:
+      envoy.enable: "true"
+      envoy.tcp.routers.db.rule: "HostSNI(*)"
+      envoy.tcp.routers.db.entrypoints: db
+      envoy.tcp.routers.db.service: db
+      envoy.tcp.routers.db.middlewares: dbstats
+      envoy.tcp.middlewares.dbstats.plugin.name: tcp-stats
+      envoy.tcp.middlewares.dbstats.plugin.config: '{"tag":"db"}'
+      envoy.tcp.services.db.loadbalancer.servers.0.port: "5432"
+```
+
+`https://app.example.com` responses carry `x-plugin-test: app`; each
+connection to port 5432 logs a `wasm-tcp-stats: tag=db ...` line in Envoy's
+log and counts into `wasmcustom.tcp_stats.db.*`. Validate the catalog and
+labels before deploying (`check`, see "Validating configuration before
+deploying" in [docs/LABELS.md](docs/LABELS.md); `--envoy-bin` also runs
+`envoy --mode validate`, with a placeholder for modules not present
+locally):
+
+```sh
+BASE_DOMAIN=example.com DOCKER_NETWORK=proxy TCP_ENTRYPOINTS=db=5432 \
+  envoy-control-plane check --plugins plugins-config/plugins.yaml \
+  --compose docker-compose.yml --envoy-bin /path/to/envoy
+```
+
+Other example plugins: an ext_proc server
+([`examples/plugins/ext-proc-header`](examples/plugins/ext-proc-header), Go)
+and a dynamic module
+([`examples/plugins/dynamic-module-header`](examples/plugins/dynamic-module-header),
+Rust, `make build`, needs clang/libclang). Every catalog field, the phases,
+the per-router config contracts, hot updates over ECDS and failure modes are
+in [docs/LABELS.md "Plugins"](docs/LABELS.md#plugins-wasm-ext_proc) and
+[Network (TCP) plugins](docs/LABELS.md#network-tcp-plugins).
+
+### Deploying plugins
+
+- **Restart Envoy with the current bootstrap before using wasm plugins.**
+  The bundled templates create one V8 Wasm VM at startup (the
+  `envoy.bootstrap.wasm` bootstrap extension); without it, on CPUs with
+  memory protection keys, Envoy crashes when its first Wasm VM is created
+  while it is serving. The compose stacks render the bootstrap from the
+  mounted template at every start, so an existing deployment needs the
+  updated `envoy/bootstrap*.yaml.tmpl` and an Envoy restart. See
+  [Plugin config delivery](docs/LABELS.md#plugin-config-delivery-ecds).
+- **Dynamic modules need exact versions.** A module only works with the
+  Envoy release it was built for: set `ENVOY_VERSION` (e.g. `1.37.0`) on the
+  control plane and `envoy_version: "1.37.0"` on the entry (they must match,
+  or the entry is rejected), and run that exact Envoy image tag,
+  `envoyproxy/envoy:v1.37.0`, not the `v1.37-latest` both compose files
+  use, which moves to new patch releases. Envoy also needs
+  `ENVOY_DYNAMIC_MODULES_SEARCH_PATH` and a read-only mount of the module
+  directory (commented out in `docker-compose.example.yml`).
+
+### Plugin trust model
+
+- Only the operator's catalog can load code. Labels can only name a
+  declared plugin of the right layer and pass it a JSON config; they can
+  never point Envoy at a module, library or service, or change a plugin's
+  phase, failure mode, timeouts or mutation rules.
+- `wasm` modules run sandboxed in a Wasm VM. A remote (`url`) module
+  requires its `sha256`, which Envoy verifies.
+- `dynamic_module` libraries are **native, unsandboxed code inside the
+  Envoy process**: they can read the TLS private keys, SSO secrets and every
+  request of every router, and a crash takes Envoy down whatever the
+  `failure_mode`. Envoy checks no signature or digest. Mount them read-only
+  from a build you trust, and prefer wasm.
+- Every plugin sees the traffic of the routes using it, and an ext_proc
+  service receives it over the network. A `pre_auth` plugin also sees
+  requests no SSO, basic auth or IP list has checked yet.
+
 ## Configuration reference
 
 ### envoy-control-plane
@@ -473,6 +652,8 @@ All configuration is read from environment variables at startup
 | `ACME_SDS_CLUSTER_NAME` | `acme_sds_cluster` | Name of the Envoy bootstrap cluster that reaches envoy-acme. Must match the Envoy container's `ACME_SDS_CLUSTER_NAME`. |
 | `STATIC_CONFIG_PATH` | *(empty: none)* | Path of the static routes YAML file. Read once at startup. File-level errors (bad YAML, missing fields, duplicate subdomains) stop the control plane; an invalid `protocol`/`tls`/`sso` only rejects that router. |
 | `SSO_CONFIG_PATH` | *(empty: SSO off)* | Path of the SSO profiles YAML file. Re-read on every snapshot build. While unset, routers with an `sso` label are skipped. |
+| `PLUGINS_CONFIG_PATH` | *(empty: no plugins)* | Path of the [plugin catalog](#plugins) YAML file. Re-read on every snapshot build; a broken edit keeps the last good catalog. While unset, routers using a `plugin` middleware are rejected. |
+| `ENVOY_VERSION` | *(empty)* | Exact version (`x.y.z`, a leading `v` is stripped) of the Envoy being configured, e.g. `1.37.0`. Required by `dynamic_module` plugins, which must match it; anything less exact (`1.37`, `v1.37-latest`) stops the control plane at startup. An Envoy connecting with another version is logged as an error. |
 | `DOCKER_HOST` | *(Docker client default)* | Docker API endpoint, e.g. `tcp://docker-socket-proxy:2375` (the deploy stack's value). The Docker client also honors `DOCKER_TLS_VERIFY`, `DOCKER_CERT_PATH` and `DOCKER_API_VERSION`. |
 | `RESYNC_INTERVAL` | `30s` | Full Docker resync interval, in addition to reacting to Docker events. Go duration syntax (`30s`, `2m`). |
 | `DOCKER_EVENT_DEBOUNCE` | `300ms` | Trailing debounce of relevant container events: a burst triggers one rescan, at most 10x this value after its first event. `0` rescans on every event; negative is an error. Go duration syntax. |
@@ -705,6 +886,9 @@ docker compose logs envoy-acme
   `token_secret`) and `envoy-acme/sites.yaml` (DNS provider credentials)
   hold secrets: mode `0600`, never committed. `deploy/.gitignore` and the
   root `.gitignore` exclude the default locations.
+- **Plugins.** Only the operator's catalog can load code; labels can only
+  enable a declared plugin. Dynamic modules are unsandboxed native code in
+  the Envoy process. See [Plugin trust model](#plugin-trust-model).
 - **Labels are untrusted input.** Containers can only select entrypoints and
   SSO profiles the operator configured; labels cannot open new ports or
   define SSO profiles. Anyone who can start containers with labels on this
