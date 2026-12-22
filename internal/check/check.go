@@ -195,7 +195,10 @@ func Run(args []string, stdout, stderr io.Writer, lookup compose.LookupFunc) int
 		}
 	}
 
-	// The same discovery and build as the running control plane.
+	// The same discovery and build as the running control plane, with
+	// every wasm plugin at retry attempt 0: once the control plane retried
+	// a plugin Envoy could not load (e.g. once per new remote module), its
+	// /api/state version differs from this one.
 	discovered := dockerwatch.Discover(containers, cfg.DockerNetwork, logger)
 	ssoCfg := sso.NewLoader(cfg.SSOConfigPath, logger).Current()
 	pluginCfg := plugins.NewLoader(cfg.PluginsConfigPath, logger).Current()

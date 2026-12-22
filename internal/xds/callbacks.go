@@ -19,6 +19,14 @@ type StreamObserver interface {
 	XDSStreamClosed(typeURL string, delta bool)
 }
 
+// NackListener is told about every NACK Envoy sends: the type URL, the
+// rejected version ("" if the response is no longer known) and Envoy's
+// error message. It is called on the stream's goroutine, so it must not
+// block. *PluginRetrier implements it.
+type NackListener interface {
+	EnvoyNacked(typeURL, version, errorDetail string)
+}
+
 // Callbacks implements the go-control-plane server callbacks: it reports
 // stream lifecycles to an optional StreamObserver and feeds every request
 // and response to an AckTracker, which detects (and logs) Envoy's ACKs
@@ -27,6 +35,8 @@ type StreamObserver interface {
 type Callbacks struct {
 	observer StreamObserver
 	acks     *AckTracker
+	// nacks is set before the server starts (SetNackListener).
+	nacks NackListener
 
 	mu sync.Mutex
 	// sotw and delta map an open stream's ID to the type URL it was
@@ -48,6 +58,21 @@ func NewCallbacks(logger *slog.Logger, streams StreamObserver, acks AckObserver)
 		acks:     NewAckTracker(logger, acks),
 		sotw:     map[int64]string{},
 		delta:    map[int64]string{},
+	}
+}
+
+// SetNackListener installs l to be told about every NACK. Call it before
+// the server serves its first stream.
+func (c *Callbacks) SetNackListener(l NackListener) {
+	if c != nil {
+		c.nacks = l
+	}
+}
+
+// nacked tells the NackListener about a NACK.
+func (c *Callbacks) nacked(typeURL, version string, req Request) {
+	if req.Nack && c.nacks != nil {
+		c.nacks.EnvoyNacked(typeURL, version, req.ErrorDetail)
 	}
 }
 
@@ -135,12 +160,14 @@ func (c *Callbacks) OnDeltaStreamClosed(id int64, _ *corev3.Node) {
 // version (after the tracker recorded the original): the cache then holds
 // the watch until the next snapshot is published, and still answers at
 // once if the snapshot already moved on. Envoy keeps serving its last
-// accepted config of that type meanwhile.
+// accepted config of that type meanwhile. An ECDS NACK is first answered
+// with a bounded number of re-sends (see AckTracker.Request). Every NACK
+// is then passed to the NackListener.
 func (c *Callbacks) OnStreamRequest(id int64, req *discoverygrpc.DiscoveryRequest) error {
 	if c == nil {
 		return nil
 	}
-	rejected, hold := c.acks.Request(id, false, Request{
+	r := Request{
 		NodeID:        req.GetNode().GetId(),
 		HasNode:       req.GetNode() != nil,
 		TypeURL:       req.GetTypeUrl(),
@@ -148,7 +175,9 @@ func (c *Callbacks) OnStreamRequest(id int64, req *discoverygrpc.DiscoveryReques
 		ResponseNonce: req.GetResponseNonce(),
 		ErrorDetail:   req.GetErrorDetail().GetMessage(),
 		Nack:          req.GetErrorDetail() != nil,
-	})
+	}
+	rejected, hold := c.acks.Request(id, false, r)
+	c.nacked(req.GetTypeUrl(), rejected, r)
 	if hold {
 		req.VersionInfo = rejected
 	}
@@ -172,14 +201,16 @@ func (c *Callbacks) OnStreamDeltaRequest(id int64, req *discoverygrpc.DeltaDisco
 	if c == nil {
 		return nil
 	}
-	c.acks.Request(id, true, Request{
+	r := Request{
 		NodeID:        req.GetNode().GetId(),
 		HasNode:       req.GetNode() != nil,
 		TypeURL:       req.GetTypeUrl(),
 		ResponseNonce: req.GetResponseNonce(),
 		ErrorDetail:   req.GetErrorDetail().GetMessage(),
 		Nack:          req.GetErrorDetail() != nil,
-	})
+	}
+	rejected, _ := c.acks.Request(id, true, r)
+	c.nacked(req.GetTypeUrl(), rejected, r)
 	return nil
 }
 

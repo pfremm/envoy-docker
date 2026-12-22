@@ -57,6 +57,10 @@ type Inputs struct {
 	// that failed to (re)load (plugins.Loader.FileRejection).
 	Plugins     *plugins.Config
 	PluginsFile *model.Rejection
+	// PluginAttempts is each wasm plugin's retry attempt
+	// (xds.PluginRetrier.Attempts; nil: every plugin at attempt 0, as
+	// the check command builds).
+	PluginAttempts map[string]int
 }
 
 // Result is one successful build.
@@ -118,6 +122,7 @@ func Build(base xds.Config, in Inputs, logger *slog.Logger) (Result, error) {
 	buildCfg := base
 	buildCfg.SSO = in.SSO
 	buildCfg.Plugins = in.Plugins
+	buildCfg.PluginAttempts = in.PluginAttempts
 	buildCfg.Routers = routers
 	snap, err := xds.BuildSnapshotForConfigWithTCP("", httpConfig, in.Docker.TCP, buildCfg)
 	if err != nil {

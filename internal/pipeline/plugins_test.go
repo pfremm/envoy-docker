@@ -6,10 +6,13 @@ import (
 	"strings"
 	"testing"
 
+	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
+
 	"github.com/bryanpfremm/envoy-control-plane/internal/config"
 	"github.com/bryanpfremm/envoy-control-plane/internal/metrics"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 	"github.com/bryanpfremm/envoy-control-plane/internal/plugins"
+	"github.com/bryanpfremm/envoy-control-plane/internal/xds"
 )
 
 // TestBuildPlugins: catalog rejections and a failed catalog reload are
@@ -65,5 +68,37 @@ func TestBuildPlugins(t *testing.T) {
 	}
 	if len(res.Plugins) != 2 || res.Plugins[0].Plugin.Name != "hdr" || res.Plugins[0].Routers != 2 || res.Plugins[1].Plugin.Name != "idle" || res.Plugins[1].Routers != 0 {
 		t.Errorf("plugin statuses = %+v", res.Plugins)
+	}
+}
+
+// TestBuildPluginAttempts: Inputs.PluginAttempts reaches the build: the
+// ECDS content (and so the global version) moves.
+func TestBuildPluginAttempts(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg, err := config.LoadFrom(func(k string) string { return map[string]string{"BASE_DOMAIN": "example.com"}[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := plugins.Parse("/etc/plugins.yaml", []byte("plugins:\n  - {name: hdr, kind: wasm, source: {path: /p/hdr.wasm}}\n"))
+	build := func(attempts map[string]int) (string, string, int) {
+		t.Helper()
+		res, err := Build(SnapshotConfig(&cfg, logger), Inputs{Plugins: cat, PluginAttempts: attempts}, logger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := xds.SnapshotVersion(res.Snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e, err := xds.ExtensionConfigVersion(res.Snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v, e, len(res.Snapshot.GetResources(resourcev3.ListenerType))
+	}
+	v0, e0, l0 := build(nil)
+	v1, e1, l1 := build(map[string]int{"hdr": 1})
+	if v0 == v1 || e0 == e1 || l0 != l1 {
+		t.Fatalf("attempt not applied: %s/%s -> %s/%s", v0, e0, v1, e1)
 	}
 }

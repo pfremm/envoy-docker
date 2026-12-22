@@ -124,6 +124,19 @@ func run(logger *slog.Logger) error {
 		streamObs, ackObs = m, m
 	}
 	callbacks := xds.NewCallbacks(logger, streamObs, ackObs)
+	// A wasm plugin Envoy cannot load (a remote module it is still
+	// downloading, a missing module file) is retried: its NACK nudges
+	// pluginRetry after a backoff, and buildLoop rebuilds with the
+	// retrier's attempts, which change the plugin's ECDS resource.
+	pluginRetry := make(chan struct{}, 1)
+	retrier := xds.NewPluginRetrier(logger, func() {
+		select {
+		case pluginRetry <- struct{}{}:
+		default:
+		}
+	})
+	defer retrier.Stop()
+	callbacks.SetNackListener(retrier)
 	adsServer := xds.NewServerWithCallbacks(logger, callbacks, grpcOpts...)
 
 	// SSO profiles are re-read on every snapshot build (each docker event
@@ -165,6 +178,7 @@ func run(logger *slog.Logger) error {
 			SSO:            ssoLoader.Current(),
 			Plugins:        pluginCatalog,
 			PluginsFile:    pluginLoader.FileRejection(),
+			PluginAttempts: retrier.Attempts(pluginCatalog),
 		}, logger)
 		if err != nil {
 			m.ObserveBuild(time.Since(start), false)
@@ -224,6 +238,7 @@ func run(logger *slog.Logger) error {
 		loop := buildLoop{
 			updates: updates,
 			changed: staticChanged,
+			retry:   pluginRetry,
 			reload:  staticReloader.Reload,
 			apply:   applyUpdate,
 			logger:  logger,
@@ -291,6 +306,7 @@ func run(logger *slog.Logger) error {
 	select {
 	case <-ctx.Done():
 		logger.Info("shutting down")
+		retrier.Stop()
 		adsServer.GracefulStopTimeout(xds.DefaultGracefulStopTimeout)
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -321,13 +337,16 @@ func run(logger *slog.Logger) error {
 }
 
 // buildLoop serializes every snapshot build in one goroutine: one per
-// docker update, and one per static routes file change (rebuilt with the
-// last docker configuration).
+// docker update, one per static routes file change and one per due plugin
+// retry (both rebuilt with the last docker configuration).
 type buildLoop struct {
 	updates <-chan model.Configuration
 	// changed is notified when the static routes file changed; nil without
 	// a static config.
 	changed <-chan struct{}
+	// retry is notified when a failed wasm plugin is due for a retry
+	// (xds.PluginRetrier); nil: never.
+	retry <-chan struct{}
 	// reload re-checks the static routes file. It runs before every docker
 	// build, so each docker event and RESYNC_INTERVAL scan also picks up
 	// file changes the watch missed (e.g. on a single-file bind mount).
@@ -353,6 +372,10 @@ func (l buildLoop) run(last model.Configuration) {
 		case <-l.changed:
 			if err := l.apply(last); err != nil {
 				l.logger.Error("failed to apply static route update", "error", err)
+			}
+		case <-l.retry:
+			if err := l.apply(last); err != nil {
+				l.logger.Error("failed to apply plugin retry", "error", err)
 			}
 		}
 	}
