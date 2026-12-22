@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	"gopkg.in/yaml.v3"
 
 	"github.com/bryanpfremm/envoy-control-plane/internal/metrics"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
@@ -119,6 +120,12 @@ func FileRejection(path string, loadErr error) *model.Rejection {
 // error. Content that fails to load (or a missing/unreadable file) keeps the
 // last good routes and records the error; the error is logged, counted and
 // reported as a change only when it differs from the pending one.
+//
+// An in-place write truncates the file before writing it, so a reload can
+// read it empty (or cut off after "routers:") in between. Such content
+// parses as zero routers, so while the last good load has routes, content
+// without a routers list fails to load like a deleted file does: removing
+// every static route takes an explicit "routers: []".
 func (r *Reloader) Reload() bool {
 	if r.path == "" {
 		return false
@@ -138,6 +145,9 @@ func (r *Reloader) Reload() bool {
 	if err != nil {
 		return r.failLocked(err)
 	}
+	if len(routes) == 0 && len(rejections) == 0 && len(r.routes) > 0 && !hasRoutersList(data) {
+		return r.failLocked(fmt.Errorf("static config %s has no routers list (empty or partly written?); use \"routers: []\" to remove all static routes", r.path))
+	}
 	r.routes, r.rejections, r.hash, r.loadErr = routes, rejections, sum, nil
 	for _, rej := range rejections {
 		r.logger.Error("rejecting static router", "origin", rej.Origin, "subdomain", rej.Subdomain, "reason", rej.Reason)
@@ -147,6 +157,15 @@ func (r *Reloader) Reload() bool {
 		r.observer.StaticConfigReloaded(true)
 	}
 	return true
+}
+
+// hasRoutersList reports whether data, which parses, declares a routers
+// sequence (possibly empty) rather than omitting it or leaving it null.
+func hasRoutersList(data []byte) bool {
+	var f struct {
+		Routers yaml.Node `yaml:"routers"`
+	}
+	return yaml.Unmarshal(data, &f) == nil && f.Routers.Kind == yaml.SequenceNode
 }
 
 // failLocked records a failed reload. It reports whether the error state

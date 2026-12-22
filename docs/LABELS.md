@@ -736,6 +736,13 @@ rebuild that produces the same resources is not re-pushed to Envoy.
   (origin: the path; message:
   `reload failed, keeping last good config: <error>`). Once the file is
   fixed it reloads automatically and the row disappears.
+- While static routes are live, a reload of a file with no `routers` list
+  (empty, whitespace or comments only, or `routers:` with no value) is such
+  a failed reload, not "no routes": an in-place write truncates the file
+  before writing it, and a reload landing in between must not drop every
+  route. To remove all static routes, write `routers: []` (or unset
+  `STATIC_CONFIG_PATH`). An in-place write can still briefly show this
+  error until the write completes; an atomic replace never does.
 - Per-router rejections (`rejecting static router`) are re-evaluated on
   every successful reload.
 
