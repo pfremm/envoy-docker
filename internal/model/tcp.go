@@ -18,8 +18,9 @@ const tcpRouterLabelPrefix = "envoy.tcp.routers."
 // A TCP router is the TCP analogue of an HTTP router (Route): it is
 // discovered from envoy.tcp.routers.<name>.* labels and translated by the
 // xDS layer into listener filter chains. Unlike HTTP routes it never touches
-// the HTTP connection manager: passthrough and raw chains carry only a
-// tcp_proxy (and, for passthrough, a TLS transport socket + inspector).
+// the HTTP connection manager: passthrough and raw chains carry a tcp_proxy
+// (and, for passthrough, a TLS inspector match), preceded by the network
+// filters of the router's plugin middlewares, if any.
 type TCPRouter struct {
 	// Name is the router's label name (the <name> in
 	// envoy.tcp.routers.<name>.*), used as the stable tie-breaker in
@@ -42,6 +43,12 @@ type TCPRouter struct {
 	// TLSPassthrough selects TLS passthrough (encrypted bytes forwarded
 	// untouched, matched on SNI via the TLS inspector) over raw TCP.
 	TLSPassthrough bool
+	// MiddlewareNames is the router's middlewares label, in order, and
+	// Middlewares the TCP middlewares it names, resolved (discovery fills
+	// both). Every TCP middleware is a plugin middleware: its plugin runs
+	// as a network filter before the tcp_proxy, in this order.
+	MiddlewareNames []string
+	Middlewares     []Middleware
 	// Origin is a human-readable identifier of what produced this router
 	// (container name + router name) for log messages.
 	Origin string
@@ -332,12 +339,34 @@ func DetectTCPConflicts(routers []TCPRouter, entrypoint string) error {
 	return nil
 }
 
-// TCPConfiguration is the unified TCP routing input: routers and the named
-// services they reference. It is carried alongside HTTPConfiguration in the
-// watcher's per-update payload.
+// ValidateTCPMiddlewareChain checks a TCP router's resolved middlewares:
+// each one must be a valid plugin middleware (the only TCP middleware
+// type), and a router can enable a plugin only once.
+func ValidateTCPMiddlewareChain(chain []Middleware) error {
+	seen := map[string]string{}
+	for _, m := range chain {
+		if m.Plugin == nil {
+			return fmt.Errorf("middleware %q is not a plugin middleware; TCP routers only support plugin middlewares (envoy.tcp.middlewares.<name>.plugin.name)", m.Name)
+		}
+		if err := m.Validate(); err != nil {
+			return err
+		}
+		if prior := seen[m.Plugin.Name]; prior != "" {
+			return fmt.Errorf("middleware %q and %q both enable plugin %q; a router can enable a plugin only once", prior, m.Name, m.Plugin.Name)
+		}
+		seen[m.Plugin.Name] = m.Name
+	}
+	return nil
+}
+
+// TCPConfiguration is the unified TCP routing input: routers, the named
+// services they reference and the TCP middlewares (envoy.tcp.middlewares,
+// a namespace separate from the HTTP ones). It is carried alongside
+// HTTPConfiguration in the watcher's per-update payload.
 type TCPConfiguration struct {
-	Routers  map[string]TCPRouter
-	Services map[string]TCPService
+	Routers     map[string]TCPRouter
+	Services    map[string]TCPService
+	Middlewares map[string]Middleware
 }
 
 // ResolveTCPService expands a named TCP service's weighted targets (if any)

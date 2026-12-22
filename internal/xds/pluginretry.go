@@ -61,7 +61,10 @@ const (
 // current attempts into the ECDS resources (Config.PluginAttempts), so the
 // failed plugin's resource has new bytes and Envoy tries it again. This
 // continues until it loads: a module file mounted later heals itself.
-// Every plugin using a named dynamic module is retried.
+// Every plugin using a named dynamic module is retried. Network-layer
+// plugins are retried the same way: Envoy reports them with the same
+// errors, and their ECDS resources change bytes by attempt too
+// (networkPluginExtensionConfig).
 //
 // A nil *PluginRetrier does nothing. All methods are safe for concurrent
 // use.

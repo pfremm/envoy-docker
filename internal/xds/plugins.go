@@ -82,6 +82,11 @@ import (
 // module, filter_name or envoy_version) only changes ECDS
 // (and CDS for a new source or service host), so Envoy swaps the filter
 // config in place without draining the listener.
+//
+// Everything above is about HTTP-layer plugins. A layer: network plugin is
+// never an HTTPS listener filter (httpLayerPlugins): it is a network filter
+// of the TCP routers enabling it (tcpplugins.go), with its own ECDS
+// resource, and an HTTP router enabling one is rejected.
 const (
 	// pluginFilterPrefix + plugin name is a wasm plugin's HCM filter name,
 	// extProcFilterPrefix + plugin name an ext_proc plugin's,
@@ -140,8 +145,11 @@ func pluginSourceClusterName(name string) string { return pluginSourceClusterPre
 func pluginServiceClusterName(name string) string { return pluginServiceClusterPrefix + name }
 
 // configuredPlugins returns every valid wasm, ext_proc and dynamic_module
-// plugin of the catalog, sorted by name (none without a catalog, or when it
-// never loaded).
+// plugin of the catalog, of both layers, sorted by name (none without a
+// catalog, or when it never loaded): each gets its ECDS resource (and
+// source or service cluster). Only the HTTP-layer ones (httpLayerPlugins)
+// are HTTPS listener filters; the network-layer ones are filters of the
+// TCP routers enabling them (tcpplugins.go).
 func configuredPlugins(cfg *plugins.Config) []plugins.Plugin {
 	var out []plugins.Plugin
 	for _, p := range cfg.Sorted() {
@@ -153,12 +161,23 @@ func configuredPlugins(cfg *plugins.Config) []plugins.Plugin {
 	return out
 }
 
-// pluginHTTPFilters returns the (disabled) filters of the plugins in phase,
-// in name order.
+// httpLayerPlugins returns the HTTP-layer plugins of plugs, in order.
+func httpLayerPlugins(plugs []plugins.Plugin) []plugins.Plugin {
+	var out []plugins.Plugin
+	for _, p := range plugs {
+		if !p.IsNetwork() {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// pluginHTTPFilters returns the (disabled) filters of the HTTP-layer
+// plugins in phase, in name order.
 func pluginHTTPFilters(plugs []plugins.Plugin, phase string) []*hcmv3.HttpFilter {
 	var out []*hcmv3.HttpFilter
 	for _, p := range plugs {
-		if p.Phase == phase {
+		if !p.IsNetwork() && p.Phase == phase {
 			out = append(out, pluginHTTPFilter(p))
 		}
 	}
@@ -262,8 +281,12 @@ func pluginExtensionConfigs(plugs []plugins.Plugin, attempts map[string]int) []c
 // only so the resource's bytes change: Envoy skips a resource whose hash it
 // already saw, even one it rejected, so a retry of an unchanged config must
 // not be byte-identical. Envoy resolves the extension by its type, so the
-// name is informational.
+// name is informational. A network-layer plugin has no wrapper to rename
+// (networkPluginExtensionConfig).
 func pluginExtensionConfig(p plugins.Plugin, attempt int) *corev3.TypedExtensionConfig {
+	if p.IsNetwork() {
+		return networkPluginExtensionConfig(p, attempt)
+	}
 	name := pluginFilterNameFor(p.Kind, p.Name)
 	switch p.Kind {
 	case plugins.KindExtProc:
@@ -274,7 +297,7 @@ func pluginExtensionConfig(p plugins.Plugin, attempt int) *corev3.TypedExtension
 		})}
 	}
 	return &corev3.TypedExtensionConfig{Name: name, TypedConfig: mustAny(&matchingv3.ExtensionWithMatcher{
-		ExtensionConfig: &corev3.TypedExtensionConfig{Name: innerExtensionName(wasmFilterBaseName, attempt), TypedConfig: mustAny(wasmFilterConfig(p))},
+		ExtensionConfig: &corev3.TypedExtensionConfig{Name: innerExtensionName(wasmFilterBaseName, attempt), TypedConfig: mustAny(&wasmfilterv3.Wasm{Config: wasmPluginConfig(p, p.ConfigJSON())})},
 	})}
 }
 
@@ -382,18 +405,20 @@ func extProcMutationRules(m plugins.MutationRules) *mutationrulesv3.HeaderMutati
 	return r
 }
 
-// wasmFilterConfig is a plugin's wasm filter config. PluginConfig.name is
-// the plugin name, so Envoy's per-plugin stats are wasm.<plugin name>.*
-// (vm_reload, vm_reload_failure, ...).
-func wasmFilterConfig(p plugins.Plugin) *wasmfilterv3.Wasm {
+// wasmPluginConfig is a wasm plugin's PluginConfig, the same for the HTTP
+// and the network wasm filter, with configuration as its plugin
+// configuration string. PluginConfig.name is the plugin name, so Envoy's
+// per-plugin stats are wasm.<plugin name>.* (vm_reload, vm_reload_failure,
+// ...).
+func wasmPluginConfig(p plugins.Plugin, configuration string) *wasmv3.PluginConfig {
 	policy := wasmv3.FailurePolicy_FAIL_CLOSED
 	if p.FailureMode == plugins.FailOpen {
 		policy = wasmv3.FailurePolicy_FAIL_OPEN
 	}
-	return &wasmfilterv3.Wasm{Config: &wasmv3.PluginConfig{
+	return &wasmv3.PluginConfig{
 		Name:          p.Name,
 		RootId:        p.RootID,
-		Configuration: mustAny(wrapperspb.String(p.ConfigJSON())),
+		Configuration: mustAny(wrapperspb.String(configuration)),
 		FailurePolicy: policy,
 		Vm: &wasmv3.PluginConfig_VmConfig{VmConfig: &wasmv3.VmConfig{
 			VmId:    p.VMID,
@@ -408,14 +433,14 @@ func wasmFilterConfig(p plugins.Plugin) *wasmfilterv3.Wasm {
 			// background; PluginRetrier then re-sends the config.
 			NackOnCodeCacheMiss: p.Source.IsRemote(),
 		}},
-	}}
+	}
 }
 
 // pluginCode is where Envoy loads a plugin's module from: a local file, or
 // a remote URL fetched through the plugin's source cluster, verified
 // against its sha256. The retry policy (source.retries) only applies when
 // Envoy fetches the module while a listener initializes, which an ECDS
-// update never does (see wasmFilterConfig).
+// update never does (see wasmPluginConfig).
 func pluginCode(p plugins.Plugin) *corev3.AsyncDataSource {
 	s := p.Source
 	if !s.IsRemote() {
@@ -495,8 +520,8 @@ func extProcCluster(p plugins.Plugin) *clusterv3.Cluster {
 
 // filterPluginRoutes rejects (only) the routers whose plugin middlewares
 // cannot be honored: PLUGINS_CONFIG_PATH unset, the catalog never loaded, or
-// a plugin that is not declared, invalid, or whose merged config does not
-// build. A rejected router is dropped rather than served without its
+// a plugin that is not declared, invalid, a network-layer plugin, or whose
+// merged config does not build. A rejected router is dropped rather than served without its
 // plugin, so a misconfiguration fails closed. Accepted routers get their
 // plugin middlewares' ResolvedConfig filled in (on copies: the input
 // routes and their middleware slices are not modified).
@@ -536,6 +561,10 @@ func resolveRoutePlugins(chain []model.Middleware, cat *plugins.Config) ([]model
 		p, err := cat.Lookup(m.Plugin.Name)
 		if err != nil {
 			return nil, fmt.Errorf("middleware %q: %w", m.Name, err)
+		}
+		if p.IsNetwork() {
+			return nil, fmt.Errorf("middleware %q: plugin %q is a network-layer plugin (layer: %s in the catalog): it runs on TCP connections, so only TCP routers can enable it, through an envoy.tcp.middlewares.<name>.plugin.name middleware; an HTTP router needs a catalog entry with layer: %s (the default)",
+				m.Name, p.Name, plugins.LayerNetwork, plugins.LayerHTTP)
 		}
 		pm := *m.Plugin
 		pm.ResolvedKind = p.Kind

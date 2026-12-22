@@ -103,3 +103,70 @@ func TestBuildPluginAttempts(t *testing.T) {
 		t.Fatalf("attempt not applied: %s/%s -> %s/%s", v0, e0, v1, e1)
 	}
 }
+
+// TestBuildTCPPlugins: Result.Plugins counts the served TCP routers
+// enabling a network plugin; a TCP router whose plugin cannot be applied
+// is rejected (kind tcp_router, reason plugin) and not counted.
+func TestBuildTCPPlugins(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg, err := config.LoadFrom(func(k string) string { return map[string]string{"BASE_DOMAIN": "example.com"}[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := plugins.Parse("/etc/plugins.yaml", []byte(`plugins:
+  - {name: hdr, kind: wasm, source: {path: /p/hdr.wasm}}
+  - {name: stats, kind: wasm, layer: network, source: {path: /p/stats.wasm}}
+`), plugins.Options{})
+	plugin := func(name string) []model.Middleware {
+		return []model.Middleware{{Name: name, Plugin: &model.PluginMiddleware{Name: name}}}
+	}
+	sni := func(v string) model.Rule { return model.Rule{Node: model.AtomNode(model.NewSNI(v))} }
+	router := func(name string, mws []model.Middleware) model.TCPRouter {
+		return model.TCPRouter{Name: name, Rule: sni(name + ".example.com"), RuleExpr: "HostSNI(" + name + ".example.com)", ServiceName: "db", Entrypoints: []string{"db"}, TLSPassthrough: true, Middlewares: mws, Origin: "c/" + name}
+	}
+	docker := model.Configuration{
+		HTTP: model.HTTPConfiguration{
+			Routes:      map[string]model.Route{"a": {Subdomain: "a", RouterName: "a", Source: model.SourceDocker, Endpoints: ep("10.0.0.1"), MiddlewareNames: []string{"hdr"}}},
+			Middlewares: map[string]model.Middleware{"hdr": plugin("hdr")[0]},
+		},
+		TCP: model.TCPConfiguration{
+			Routers: map[string]model.TCPRouter{
+				"one":   router("one", plugin("stats")),
+				"two":   router("two", plugin("stats")),
+				"wrong": router("wrong", plugin("hdr")),
+				"plain": router("plain", nil),
+				// Selects no configured entrypoint: not served, not counted.
+				"lost": func() model.TCPRouter {
+					r := router("lost", plugin("stats"))
+					r.Entrypoints = []string{"nope"}
+					return r
+				}(),
+			},
+			Services: map[string]model.TCPService{"db": {Name: "db", Endpoints: ep("10.0.0.9")}},
+		},
+	}
+	base := SnapshotConfig(&cfg, logger)
+	base.TCPEntrypoints = map[string]uint32{"db": 5432}
+	res, err := Build(base, Inputs{Docker: docker, Plugins: cat}, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(res.PublishedTCP, ","); got != "one,plain,two" {
+		t.Errorf("published tcp = %s", got)
+	}
+	if len(res.Plugins) != 2 || res.Plugins[0].Plugin.Name != "hdr" || res.Plugins[0].Routers != 1 || res.Plugins[1].Plugin.Name != "stats" || res.Plugins[1].Routers != 2 {
+		t.Errorf("plugin statuses = %+v", res.Plugins)
+	}
+	found := false
+	for _, r := range res.Rejections {
+		if r.Kind == model.KindTCPRouter && r.Name == "wrong" && r.Reason == string(metrics.ReasonPlugin) && strings.Contains(r.Message, "HTTP-layer plugin") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no plugin rejection of wrong: %+v", res.Rejections)
+	}
+	if n := res.Routers.Rejected[metrics.Rejection{Source: metrics.SourceDocker, Reason: metrics.ReasonPlugin}]; n != 1 {
+		t.Errorf("plugin rejections counted = %v", res.Routers.Rejected)
+	}
+}

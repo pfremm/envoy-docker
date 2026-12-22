@@ -124,3 +124,60 @@ func TestCheckDumpExtensionConfigs(t *testing.T) {
 		t.Error("check built a retry attempt")
 	}
 }
+
+// TestCheckTCPPlugins: a TCP router enabling network plugins is accepted
+// and listed with its middlewares; a TCP router naming an HTTP middleware,
+// a TCP router enabling an HTTP-layer plugin, an HTTP router enabling a
+// network plugin and a router using an invalid network entry are
+// rejected; with --envoy-bin the network wasm module (absent here) is
+// validated with the placeholder and the dynamic module is not loaded.
+func TestCheckTCPPlugins(t *testing.T) {
+	args := []string{"--compose", td("compose-tcp-plugins.yml"), "--plugins", td("plugins-tcp.yaml"), "--envoy-version", "1.37.0"}
+	envoyBin := os.Getenv("ENVOY_BIN")
+	if envoyBin != "" {
+		args = append(args, "--envoy-bin", envoyBin)
+	}
+	r := run(t, map[string]string{"ENVOY_BIN": ""}, args...)
+	if r.code != ExitRejected {
+		t.Fatalf("exit %d, want 1:\n%s%s", r.code, r.stdout, r.stderr)
+	}
+	mustContain(t, "report", r.stdout,
+		"Accepted TCP routers (1):", "MIDDLEWARES", "stats,native",
+		"Rejected (5):",
+		`references unknown tcp middleware "hdr": "hdr" is only defined as an HTTP middleware`,
+		`plugin "wasm-header" is an HTTP-layer plugin (layer: http in the catalog)`,
+		`plugin "tcp-stats" is a network-layer plugin (layer: network in the catalog)`,
+		`plugin "tcp-phase" is invalid in the catalog: phase does not apply to layer "network" plugins`,
+		`plugins: entry "tcp-phase" is invalid: phase does not apply`,
+	)
+	if envoyBin != "" {
+		mustContain(t, "report", r.stdout,
+			"Plugin modules not present here, validated with a do-nothing placeholder module: /etc/envoy/plugins/wasm_header.wasm, /etc/envoy/plugins/wasm_tcp_stats.wasm",
+			"Dynamic modules NOT validated (check never loads native code; validated with a do-nothing filter in their place): tcp-native (libtcpstats.so)",
+			"passed")
+	}
+
+	jr := run(t, map[string]string{"ENVOY_BIN": ""}, "--compose", td("compose-tcp-plugins.yml"), "--plugins", td("plugins-tcp.yaml"), "--envoy-version", "1.37.0", "--report", "json")
+	var doc struct {
+		TCPRouters []struct {
+			Router      string   `json:"router"`
+			Middlewares []string `json:"middlewares"`
+		} `json:"tcp_routers"`
+		Rejections []struct {
+			Kind, Name, Reason string
+		} `json:"rejections"`
+	}
+	if err := json.Unmarshal([]byte(jr.stdout), &doc); err != nil {
+		t.Fatalf("json report: %v\n%s", err, jr.stdout)
+	}
+	if len(doc.TCPRouters) != 1 || doc.TCPRouters[0].Router != "pg" || !reflect.DeepEqual(doc.TCPRouters[0].Middlewares, []string{"stats", "native"}) {
+		t.Errorf("tcp_routers = %+v", doc.TCPRouters)
+	}
+	var rows []string
+	for _, rj := range doc.Rejections {
+		rows = append(rows, rj.Kind+"|"+rj.Name+"|"+rj.Reason)
+	}
+	if got, want := strings.Join(rows, " "), "tcp_router|cache|invalid_reference router|web|plugin tcp_router|phased|plugin tcp_router|wrong|plugin plugin|tcp-phase|plugin"; got != want {
+		t.Errorf("rejections = %s, want %s", got, want)
+	}
+}

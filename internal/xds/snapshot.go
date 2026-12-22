@@ -353,7 +353,10 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 		clusterOwners[c.Name] = "SSO profile IdP cluster"
 		clusters = append(clusters, c)
 	}
+	// plugs (both layers) get their ECDS resources and clusters; only the
+	// HTTP-layer ones are HTTPS listener filters.
 	plugs := configuredPlugins(cfg.Plugins)
+	httpPlugs := httpLayerPlugins(plugs)
 	for _, c := range pluginClusters(plugs) {
 		if owner, exists := clusterOwners[c.Name]; exists {
 			return nil, fmt.Errorf("xDS cluster name %q collides between %s and a plugin source cluster", c.Name, owner)
@@ -368,7 +371,7 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 	// its own RDS route config.
 	listeners := []cachetypes.Resource{
 		buildHTTPListener(cfg.HTTPPort, cfg.HTTPSPort, fd, al),
-		buildHTTPSListener(httpsListenerName, cfg.HTTPSPort, httpsRouteConfigName, cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, plugs, fd, al, tr),
+		buildHTTPSListener(httpsListenerName, cfg.HTTPSPort, httpsRouteConfigName, cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, httpPlugs, fd, al, tr),
 	}
 	for _, ep := range entrypointNames {
 		if ep == defaultEntrypointName {
@@ -380,7 +383,7 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 		}
 		listeners = append(listeners, buildHTTPSListener(
 			httpsListenerName+"__"+ep, port, httpsRouteConfigName+"__"+ep,
-			cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, plugs, fd, al, tr))
+			cfg.CertSecretName, cfg.ACMESDSClusterName, plan, ssoP.profiles, httpPlugs, fd, al, tr))
 	}
 
 	tcpListeners, tcpClusters, tcpEndpoints, err := buildTCPResources(tcpCfg, cfg, logger, report)

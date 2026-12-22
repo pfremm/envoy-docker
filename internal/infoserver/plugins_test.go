@@ -10,10 +10,11 @@ func pluginView() View {
 	return View{
 		Settings: Settings{PluginsConfigPath: "/etc/envoy-cp/plugins.yaml", EnvoyVersion: "1.37.0"},
 		Plugins: []Plugin{
-			{Name: "header", Kind: "wasm", Phase: "pre_router", FailureMode: "closed", Source: "/etc/envoy/plugins/header.wasm", VMID: "header", Routers: 2},
-			{Name: "remote", Kind: "wasm", Phase: "pre_auth", FailureMode: "open", Source: "https://plugins.example.com/remote.wasm",
+			{Name: "header", Kind: "wasm", Layer: "http", Phase: "pre_router", FailureMode: "closed", Source: "/etc/envoy/plugins/header.wasm", VMID: "header", Routers: 2},
+			{Name: "remote", Kind: "wasm", Layer: "http", Phase: "pre_auth", FailureMode: "open", Source: "https://plugins.example.com/remote.wasm",
 				SHA256: strings.Repeat("ab", 32), VMID: "shared", Routers: 0},
-			{Name: "zbanner", Kind: "dynamic_module", Phase: "pre_router", FailureMode: "open", Source: "libheader.so", Routers: 1},
+			{Name: "tcpstats", Kind: "wasm", Layer: "network", FailureMode: "open", Source: "/etc/envoy/plugins/wasm_tcp_stats.wasm", VMID: "tcpstats", Routers: 3},
+			{Name: "zbanner", Kind: "dynamic_module", Layer: "http", Phase: "pre_router", FailureMode: "open", Source: "libheader.so", Routers: 1},
 		},
 	}
 }
@@ -33,19 +34,23 @@ func TestState_JSONListsPlugins(t *testing.T) {
 		t.Errorf("envoy_version = %v", got)
 	}
 	plugs := doc["plugins"].([]any)
-	if len(plugs) != 3 {
+	if len(plugs) != 4 {
 		t.Fatalf("plugins = %v", plugs)
 	}
 	first := plugs[0].(map[string]any)
-	assertKeys(t, "plugin", first, "name", "kind", "phase", "failure_mode", "source", "sha256", "vm_id", "routers")
-	if first["name"] != "header" || first["routers"] != float64(2) || first["sha256"] != "" || first["source"] != "/etc/envoy/plugins/header.wasm" {
+	assertKeys(t, "plugin", first, "name", "kind", "layer", "phase", "failure_mode", "source", "sha256", "vm_id", "routers")
+	if first["name"] != "header" || first["layer"] != "http" || first["routers"] != float64(2) || first["sha256"] != "" || first["source"] != "/etc/envoy/plugins/header.wasm" {
 		t.Errorf("first plugin = %v", first)
 	}
 	second := plugs[1].(map[string]any)
 	if second["phase"] != "pre_auth" || second["failure_mode"] != "open" || second["vm_id"] != "shared" || second["sha256"] != strings.Repeat("ab", 32) {
 		t.Errorf("second plugin = %v", second)
 	}
-	third := plugs[2].(map[string]any)
+	network := plugs[2].(map[string]any)
+	if network["layer"] != "network" || network["phase"] != "" || network["routers"] != float64(3) {
+		t.Errorf("network plugin = %v", network)
+	}
+	third := plugs[3].(map[string]any)
 	if third["kind"] != "dynamic_module" || third["source"] != "libheader.so" || third["vm_id"] != "" || third["sha256"] != "" {
 		t.Errorf("dynamic module plugin = %v", third)
 	}
@@ -77,8 +82,9 @@ func TestHandler_RendersPlugins(t *testing.T) {
 	s.Update(pluginView())
 	body := get(t, s, "GET", "/").Body.String()
 	for _, want := range []string{
-		"<h2>Plugins (3)</h2>", "<code>libheader.so</code>", "<dt>Envoy version</dt><dd>1.37.0</dd>",
-		"<th>Name</th><th>Kind</th><th>Phase</th><th>Failure mode</th><th>Source</th><th>VM id</th><th>Routers</th>",
+		"<h2>Plugins (4)</h2>", "<code>libheader.so</code>", "<dt>Envoy version</dt><dd>1.37.0</dd>",
+		"<th>Name</th><th>Kind</th><th>Layer</th><th>Phase</th><th>Failure mode</th><th>Source</th><th>VM id</th><th>Routers</th>",
+		"<td>http</td>\n    <td>pre_router</td>", "<td>network</td>\n    <td>-</td>",
 		"<code>header</code>", "/etc/envoy/plugins/header.wasm", "https://plugins.example.com/remote.wasm",
 		"sha256 " + strings.Repeat("ab", 32), "/etc/envoy-cp/plugins.yaml",
 	} {

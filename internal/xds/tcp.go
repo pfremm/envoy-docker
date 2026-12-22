@@ -1,8 +1,9 @@
 // TCP router/service xDS generation: listener filter chains (raw TCP and
 // TLS passthrough) plus TCP cluster/endpoint resources. Never touches the
-// HTTP connection manager: a TCP filter chain carries only a tcp_proxy
-// network filter and, for passthrough, a TLS-inspector-gated filter-chain
-// match. No TCP middlewares in this milestone (fixed contract).
+// HTTP connection manager: a TCP filter chain carries a tcp_proxy network
+// filter, preceded by the network filters of the router's plugin
+// middlewares (tcpplugins.go), and, for passthrough, a TLS-inspector-gated
+// filter-chain match.
 package xds
 
 import (
@@ -21,6 +22,7 @@ import (
 
 	"github.com/bryanpfremm/envoy-control-plane/internal/metrics"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
+	"github.com/bryanpfremm/envoy-control-plane/internal/plugins"
 )
 
 // tcpListenerNamePrefix / tcpFilterChainNamePrefix name the generated
@@ -36,7 +38,9 @@ const tcpListenerNamePrefix = "tcp_listener__"
 // overlapping SNI matches — degraded to deterministic per-router skips)
 // plus the named TCP service clusters and endpoints they reference. It
 // never emits an HTTP connection manager: raw and passthrough filter chains
-// carry only a tcp_proxy network filter.
+// carry a tcp_proxy network filter, after the router's plugin filters. A
+// router whose plugin middlewares cannot be applied is skipped before any
+// of this (filterTCPPluginRouters).
 func buildTCPResources(tcpCfg model.TCPConfiguration, cfg Config, logger *slog.Logger, report *routerReport) (listeners []cachetypes.Resource, clusters []cachetypes.Resource, endpoints []cachetypes.Resource, err error) {
 	if len(tcpCfg.Routers) == 0 {
 		return nil, nil, nil, nil
@@ -65,6 +69,20 @@ func buildTCPResources(tcpCfg model.TCPConfiguration, cfg Config, logger *slog.L
 		routerNames = append(routerNames, name)
 	}
 	sort.Strings(routerNames)
+
+	// Plugins are resolved before the entrypoint grouping and the overlap
+	// resolution, so a router rejected for its plugin never wins (or
+	// loses) an SNI overlap.
+	tcpCfg.Routers = filterTCPPluginRouters(tcpCfg, cfg.Plugins, logger, report)
+	if len(tcpCfg.Routers) != len(routerNames) {
+		kept := routerNames[:0:0]
+		for _, name := range routerNames {
+			if _, ok := tcpCfg.Routers[name]; ok {
+				kept = append(kept, name)
+			}
+		}
+		routerNames = kept
+	}
 
 	// Resolve each router's effective entrypoint list (explicit, or the
 	// configured default) and group by entrypoint. A router naming an
@@ -143,7 +161,7 @@ func buildTCPResources(tcpCfg model.TCPConfiguration, cfg Config, logger *slog.L
 			continue
 		}
 
-		listener, err := buildTCPListener(ep, cfg.TCPEntrypoints[ep], ordered, tcpCfg)
+		listener, err := buildTCPListener(ep, cfg.TCPEntrypoints[ep], ordered, tcpCfg, cfg.Plugins)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -216,8 +234,11 @@ func sortedEntrypointNames(m map[string]uint32) []string {
 // on the listener-level TLS inspector to have read the SNI first; raw
 // chains match transport_protocol "raw_buffer" with no server name
 // constraint (and are validated at the model layer to be catch-all only).
-// The HTTP connection manager is never attached to any chain here.
-func buildTCPListener(entrypoint string, port uint32, routers []model.TCPRouter, tcpCfg model.TCPConfiguration) (*listenerv3.Listener, error) {
+// A router's resolved plugin middlewares put their network filters before
+// the tcp_proxy (tcpPluginFilters); a router without middlewares has the
+// tcp_proxy alone. The HTTP connection manager is never attached to any
+// chain here.
+func buildTCPListener(entrypoint string, port uint32, routers []model.TCPRouter, tcpCfg model.TCPConfiguration, cat *plugins.Config) (*listenerv3.Listener, error) {
 	needsTLSInspector := false
 	chains := make([]*listenerv3.FilterChain, 0, len(routers))
 	for _, r := range routers {
@@ -225,13 +246,17 @@ func buildTCPListener(entrypoint string, port uint32, routers []model.TCPRouter,
 		if err != nil {
 			return nil, fmt.Errorf("tcp router %q: %w", r.Name, err)
 		}
-		filter := &listenerv3.Filter{
+		filters, err := tcpPluginFilters(r, cat)
+		if err != nil {
+			return nil, fmt.Errorf("tcp router %q: %w", r.Name, err)
+		}
+		filters = append(filters, &listenerv3.Filter{
 			Name:       wellknown.TCPProxy,
 			ConfigType: &listenerv3.Filter_TypedConfig{TypedConfig: mustAny(proxy)},
-		}
+		})
 		chain := &listenerv3.FilterChain{
 			Name:    "tcp_router__" + r.Name,
-			Filters: []*listenerv3.Filter{filter},
+			Filters: filters,
 		}
 		if r.TLSPassthrough {
 			needsTLSInspector = true

@@ -28,7 +28,9 @@ import (
 	dynamicmodulefilterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/dynamic_modules/v3"
 	headermutationv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/header_mutation/v3"
 	wasmfilterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/wasm/v3"
+	netdynamicmodulev3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/dynamic_modules/v3"
 	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
+	netwasmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/wasm/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	wasmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/wasm/v3"
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
@@ -37,6 +39,8 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/anypb"
+
+	"github.com/bryanpfremm/envoy-control-plane/internal/plugins"
 )
 
 // StaticBootstrap turns an xDS snapshot into a static Envoy bootstrap for
@@ -48,7 +52,8 @@ import (
 // secrets' sds_path files) are kept as they are. HTTP filters whose config
 // is discovered (the plugins' ECDS references) get their ECDS resource's
 // config inline (inlineDiscoveredConfig), with every dynamic module
-// replaced by a no-op filter. It also returns the sorted, distinct
+// replaced by a no-op filter; so do the network plugin filters of the TCP
+// routers' filter chains. It also returns the sorted, distinct
 // listener certificate secret names certSDS must define.
 func StaticBootstrap(snap cachev3.ResourceSnapshot, certSDS string) (*bootstrapv3.Bootstrap, []string, error) {
 	routes := snap.GetResources(resourcev3.RouteType)
@@ -62,6 +67,19 @@ func StaticBootstrap(snap cachev3.ResourceSnapshot, certSDS string) (*bootstrapv
 		l := proto.Clone(listeners[name]).(*listenerv3.Listener)
 		for _, fc := range l.FilterChains {
 			for _, f := range fc.Filters {
+				if f.GetConfigDiscovery() != nil {
+					// A TCP router's network plugin filter.
+					ec, ok := extensions[f.Name].(*corev3.TypedExtensionConfig)
+					if !ok {
+						return nil, nil, fmt.Errorf("listener %s: filter %s references missing extension config", name, f.Name)
+					}
+					cfg, err := inlineDiscoveredConfig(ec)
+					if err != nil {
+						return nil, nil, fmt.Errorf("listener %s: filter %s: %w", name, f.Name, err)
+					}
+					f.ConfigType = &listenerv3.Filter_TypedConfig{TypedConfig: cfg}
+					continue
+				}
 				if !f.GetTypedConfig().MessageIs(&hcmv3.HttpConnectionManager{}) {
 					continue // e.g. a TCP router's tcp_proxy
 				}
@@ -153,11 +171,27 @@ func StaticBootstrap(snap cachev3.ResourceSnapshot, certSDS string) (*bootstrapv
 // filter (in its match_delegate wrapper): validate mode would dlopen the
 // operator's native library on the machine running the validation, running
 // its code there, or fail because it is not installed there. The module
-// itself is therefore never validated (see DynamicModulePlugins).
+// itself is therefore never validated (see DynamicModulePlugins). A
+// network dynamic module is replaced by the network plugins' no-op, an
+// RBAC filter without rules, and a network wasm plugin gets the same
+// nack_on_code_cache_miss treatment as an HTTP one.
 func inlineDiscoveredConfig(ec *corev3.TypedExtensionConfig) (*anypb.Any, error) {
 	cfg := proto.Clone(ec.GetTypedConfig()).(*anypb.Any)
 	if cfg.MessageIs(&dynamicmodulefilterv3.DynamicModuleFilter{}) {
 		return mustAny(&headermutationv3.HeaderMutation{}), nil
+	}
+	if cfg.MessageIs(&netdynamicmodulev3.DynamicModuleNetworkFilter{}) {
+		return mustAny(noopNetworkPluginConfig(plugins.Plugin{Name: strings.TrimPrefix(ec.GetName(), networkDynamicModuleFilterPrefix)})), nil
+	}
+	if cfg.MessageIs(&netwasmv3.Wasm{}) {
+		w := &netwasmv3.Wasm{}
+		if err := cfg.UnmarshalTo(w); err != nil {
+			return nil, err
+		}
+		if vm := w.GetConfig().GetVmConfig(); vm != nil {
+			vm.NackOnCodeCacheMiss = false
+		}
+		return mustAny(w), nil
 	}
 	if !cfg.MessageIs(&matchingv3.ExtensionWithMatcher{}) {
 		return cfg, nil
@@ -185,9 +219,10 @@ func inlineDiscoveredConfig(ec *corev3.TypedExtensionConfig) (*anypb.Any, error)
 	return mustAny(ewm), nil
 }
 
-// DynamicModulePlugins lists the dynamic modules of snap's ECDS resources,
-// as "<plugin> (lib<module>.so)" sorted by plugin: what StaticBootstrap
-// replaces by a no-op filter, so validating it never validates them.
+// DynamicModulePlugins lists the dynamic modules of snap's ECDS resources
+// (HTTP and network ones), as "<plugin> (lib<module>.so)" sorted by
+// plugin: what StaticBootstrap replaces by a no-op filter, so validating it
+// never validates them.
 func DynamicModulePlugins(snap cachev3.ResourceSnapshot) []string {
 	extensions := snap.GetResources(resourcev3.ExtensionConfigType)
 	var out []string
@@ -205,11 +240,16 @@ func DynamicModulePlugins(snap cachev3.ResourceSnapshot) []string {
 			cfg = ewm.GetExtensionConfig().GetTypedConfig()
 		}
 		dm := &dynamicmodulefilterv3.DynamicModuleFilter{}
-		if !cfg.MessageIs(dm) || cfg.UnmarshalTo(dm) != nil {
+		if cfg.MessageIs(dm) && cfg.UnmarshalTo(dm) == nil {
+			out = append(out, fmt.Sprintf("%s (lib%s.so)", strings.TrimPrefix(name, dynamicModuleFilterPrefix), dm.GetDynamicModuleConfig().GetName()))
 			continue
 		}
-		out = append(out, fmt.Sprintf("%s (lib%s.so)", strings.TrimPrefix(name, dynamicModuleFilterPrefix), dm.GetDynamicModuleConfig().GetName()))
+		ndm := &netdynamicmodulev3.DynamicModuleNetworkFilter{}
+		if cfg.MessageIs(ndm) && cfg.UnmarshalTo(ndm) == nil {
+			out = append(out, fmt.Sprintf("%s (lib%s.so)", strings.TrimPrefix(name, networkDynamicModuleFilterPrefix), ndm.GetDynamicModuleConfig().GetName()))
+		}
 	}
+	sort.Strings(out)
 	return out
 }
 

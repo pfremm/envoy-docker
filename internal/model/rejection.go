@@ -13,6 +13,8 @@ const (
 	KindService    = "service"
 	KindTCPRouter  = "tcp_router"
 	KindTCPService = "tcp_service"
+	// KindTCPMiddleware is an envoy.tcp.middlewares definition.
+	KindTCPMiddleware = "tcp_middleware"
 	// KindContainer is a whole container skipped because its labels could
 	// not even be attributed to individual routers.
 	KindContainer = "container"

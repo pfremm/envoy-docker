@@ -422,6 +422,7 @@ func buildInfoView(cfg config.Config, routes map[string]model.Route, rejections 
 		pluginViews = append(pluginViews, infoserver.Plugin{
 			Name:        p.Name,
 			Kind:        p.Kind,
+			Layer:       p.Layer,
 			Phase:       p.Phase,
 			FailureMode: p.FailureMode,
 			Source:      p.Location(),

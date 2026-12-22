@@ -59,9 +59,12 @@ type TCPRow struct {
 	Endpoints   []string `json:"endpoints"`
 	Entrypoints []string `json:"entrypoints"`
 	// Mode is tls-passthrough or raw.
-	Mode   string `json:"mode"`
-	Source string `json:"source"`
-	Origin string `json:"origin"`
+	Mode string `json:"mode"`
+	// Middlewares is the router's middlewares label: its network plugins,
+	// in order.
+	Middlewares []string `json:"middlewares,omitempty"`
+	Source      string   `json:"source"`
+	Origin      string   `json:"origin"`
 }
 
 // Rejection is one rejection record, its message redacted.
@@ -149,6 +152,7 @@ func newReport(cfg *config.Config, discovered model.Configuration, res pipeline.
 			Endpoints:   []string{},
 			Entrypoints: r.Entrypoints,
 			Mode:        "raw",
+			Middlewares: r.MiddlewareNames,
 			Source:      source(string(model.SourceDocker), r.Origin),
 			Origin:      r.Origin,
 		}
@@ -239,9 +243,9 @@ func (r *Report) writeText(w io.Writer) error {
 		fmt.Fprintf(&b, "\nAccepted TCP routers (%d):\n", len(r.TCPRouters))
 		rows := make([][]string, 0, len(r.TCPRouters))
 		for _, rt := range r.TCPRouters {
-			rows = append(rows, []string{rt.Router, rt.Rule, rt.Service, list(rt.Endpoints), list(rt.Entrypoints), rt.Mode, rt.Source, rt.Origin})
+			rows = append(rows, []string{rt.Router, rt.Rule, rt.Service, list(rt.Endpoints), list(rt.Entrypoints), rt.Mode, list(rt.Middlewares), rt.Source, rt.Origin})
 		}
-		tw("ROUTER\tRULE\tSERVICE\tENDPOINTS\tENTRYPOINTS\tMODE\tSOURCE\tORIGIN", rows)
+		tw("ROUTER\tRULE\tSERVICE\tENDPOINTS\tENTRYPOINTS\tMODE\tMIDDLEWARES\tSOURCE\tORIGIN", rows)
 	}
 
 	fmt.Fprintf(&b, "\nRejected (%d):\n", len(r.Rejections))

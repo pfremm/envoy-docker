@@ -9,7 +9,10 @@ import (
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 )
 
-const middlewarePrefix = "envoy.http.middlewares."
+const (
+	middlewarePrefix    = "envoy.http.middlewares."
+	tcpMiddlewarePrefix = "envoy.tcp.middlewares."
+)
 
 type middlewareDraft struct {
 	name, typ string
@@ -97,6 +100,31 @@ func listField(d middlewareDraft, base string) ([]string, error) {
 }
 
 func parseMiddlewares(labels map[string]string) (map[string]model.Middleware, map[string]error, error) {
+	return parseMiddlewareLabels(labels, middlewarePrefix, buildMiddleware)
+}
+
+// parseTCPMiddlewares parses the envoy.tcp.middlewares.<name>.<type>.<field>
+// labels: the same shape as the HTTP ones, but plugin is the only type.
+func parseTCPMiddlewares(labels map[string]string) (map[string]model.Middleware, map[string]error, error) {
+	return parseMiddlewareLabels(labels, tcpMiddlewarePrefix, buildTCPMiddleware)
+}
+
+// buildTCPMiddleware builds a TCP middleware: a plugin middleware enabling
+// a network-layer plugin, with the same fields and validation as the HTTP
+// plugin middleware.
+func buildTCPMiddleware(d middlewareDraft) (model.Middleware, error) {
+	if d.typ != "plugin" {
+		return model.Middleware{Name: d.name}, fmt.Errorf("tcp middleware %q has type %q; plugin is the only TCP middleware type (%s%s.plugin.name enables a network-layer plugin of the catalog)", d.name, d.typ, tcpMiddlewarePrefix, d.name)
+	}
+	return buildMiddleware(d)
+}
+
+// parseMiddlewareLabels parses the middleware labels under prefix into one
+// middleware per name, built by build. Return shape mirrors parseRouters:
+// valid middlewares, a name -> error map for middlewares rejected on their
+// own, and a structural error (empty middleware name) that skips the whole
+// container.
+func parseMiddlewareLabels(labels map[string]string, prefix string, build func(middlewareDraft) (model.Middleware, error)) (map[string]model.Middleware, map[string]error, error) {
 	drafts := map[string]middlewareDraft{}
 	bad := map[string]error{}
 	keys := make([]string, 0, len(labels))
@@ -105,10 +133,10 @@ func parseMiddlewares(labels map[string]string) (map[string]model.Middleware, ma
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		if !strings.HasPrefix(key, middlewarePrefix) {
+		if !strings.HasPrefix(key, prefix) {
 			continue
 		}
-		rest := strings.TrimPrefix(key, middlewarePrefix)
+		rest := strings.TrimPrefix(key, prefix)
 		name, rest, ok := strings.Cut(rest, ".")
 		if !ok || name == "" {
 			return nil, nil, fmt.Errorf("middleware label %q has an empty or missing middleware name", key)
@@ -139,7 +167,7 @@ func parseMiddlewares(labels map[string]string) (map[string]model.Middleware, ma
 			continue
 		}
 		d := drafts[name]
-		m, err := buildMiddleware(d)
+		m, err := build(d)
 		if err == nil {
 			err = m.Validate()
 		}

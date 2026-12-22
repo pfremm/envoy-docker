@@ -1,0 +1,49 @@
+name: demo
+services:
+  pg:
+    image: postgres
+    labels:
+      envoy.enable: "true"
+      envoy.tcp.routers.pg.rule: HostSNI(*)
+      envoy.tcp.routers.pg.entrypoints: db
+      envoy.tcp.routers.pg.service: pg
+      envoy.tcp.routers.pg.middlewares: stats,native
+      envoy.tcp.services.pg.loadbalancer.servers.0.port: "5432"
+      envoy.tcp.middlewares.stats.plugin.name: tcp-stats
+      envoy.tcp.middlewares.stats.plugin.config: '{"tag":"db","env":"%ENVIRONMENT(HOME)%","pct":"100%","bs":"\\%"}'
+      envoy.tcp.middlewares.native.plugin.name: tcp-native
+  cache:
+    image: redis
+    labels:
+      envoy.enable: "true"
+      envoy.tcp.routers.cache.rule: HostSNI(cache.example.com)
+      envoy.tcp.routers.cache.tls.passthrough: "true"
+      envoy.tcp.routers.cache.entrypoints: db
+      envoy.tcp.routers.cache.service: cache
+      envoy.tcp.routers.cache.middlewares: hdr
+      envoy.tcp.services.cache.loadbalancer.servers.0.port: "6379"
+      envoy.http.middlewares.hdr.plugin.name: wasm-header
+  wrong:
+    image: redis
+    labels:
+      envoy.enable: "true"
+      envoy.tcp.routers.wrong.rule: HostSNI(wrong.example.com)
+      envoy.tcp.routers.wrong.tls.passthrough: "true"
+      envoy.tcp.routers.wrong.entrypoints: db
+      envoy.tcp.routers.wrong.service: cache
+      envoy.tcp.routers.wrong.middlewares: httpplugin
+      envoy.tcp.middlewares.httpplugin.plugin.name: wasm-header
+      envoy.tcp.routers.phased.rule: HostSNI(phased.example.com)
+      envoy.tcp.routers.phased.tls.passthrough: "true"
+      envoy.tcp.routers.phased.entrypoints: db
+      envoy.tcp.routers.phased.service: cache
+      envoy.tcp.routers.phased.middlewares: phased
+      envoy.tcp.middlewares.phased.plugin.name: tcp-phase
+  web:
+    image: traefik/whoami
+    labels:
+      envoy.enable: "true"
+      envoy.http.routers.web.subdomain: web
+      envoy.http.routers.web.port: "80"
+      envoy.http.routers.web.middlewares: netplugin
+      envoy.http.middlewares.netplugin.plugin.name: tcp-stats

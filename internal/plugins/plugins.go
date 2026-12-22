@@ -8,7 +8,9 @@
 // and its default configuration).
 // Middlewares of type plugin (envoy.http.middlewares.<m>.plugin.name) enable
 // a declared plugin on the routers that use them; labels can only reference
-// a plugin by name, never supply code.
+// a plugin by name, never supply code. A wasm or dynamic_module entry with
+// layer: network is a network filter instead, enabled on TCP routers by
+// envoy.tcp.middlewares.<m>.plugin.name.
 //
 // Validation is per entry: one broken entry is recorded with its error and
 // never prevents the others from loading, so only the routers whose
@@ -41,6 +43,16 @@ const (
 	KindWasm          = "wasm"
 	KindExtProc       = "ext_proc"
 	KindDynamicModule = "dynamic_module"
+)
+
+// Layers: where a plugin runs. An HTTP-layer plugin is an HTTP filter of
+// the HTTPS listeners, enabled per router by an envoy.http.middlewares
+// plugin middleware; a network-layer plugin is a network filter of the TCP
+// routers' filter chains, enabled by an envoy.tcp.middlewares one. Only
+// wasm and dynamic_module plugins exist at the network layer.
+const (
+	LayerHTTP    = "http"
+	LayerNetwork = "network"
 )
 
 // Phases: the slot of the fixed HTTPS filter chain a plugin runs in.
@@ -133,8 +145,13 @@ func (s Source) key() string {
 // are the wasm fields; ExtProc is set (only) for an ext_proc plugin, and
 // DynamicModule (with Config) only for a dynamic_module plugin.
 type Plugin struct {
-	Name          string
-	Kind          string
+	Name string
+	Kind string
+	// Layer is LayerHTTP or LayerNetwork, never empty.
+	Layer string
+	// Phase is the HTTPS filter chain slot of an HTTP-layer plugin, ""
+	// for a network-layer one (which runs in the order of its TCP
+	// router's middlewares label).
 	Phase         string
 	FailureMode   string
 	Source        Source
@@ -148,6 +165,9 @@ type Plugin struct {
 	// nil.
 	Config map[string]any
 }
+
+// IsNetwork reports whether p is a network-layer (TCP router) plugin.
+func (p Plugin) IsNetwork() bool { return p.Layer == LayerNetwork }
 
 // Location renders where the plugin's code runs, for the info page and
 // logs: the redacted module source, the ext_proc service address, or the
@@ -393,6 +413,7 @@ type entryYAML struct {
 	Name        string    `yaml:"name"`
 	Kind        string    `yaml:"kind"`
 	Source      *srcYAML  `yaml:"source"`
+	Layer       string    `yaml:"layer"`
 	Phase       string    `yaml:"phase"`
 	FailureMode string    `yaml:"failure_mode"`
 	VMID        string    `yaml:"vm_id"`
@@ -502,11 +523,29 @@ func parseEntry(node *yaml.Node, opts Options) (Plugin, string, error) {
 	default:
 		return Plugin{}, p.Name, fmt.Errorf("kind %q is invalid (use %q, %q or %q)", p.Kind, KindWasm, KindExtProc, KindDynamicModule)
 	}
-	if p.Phase == "" {
-		p.Phase = DefaultPhase
+	switch p.Layer = strings.TrimSpace(y.Layer); p.Layer {
+	case "":
+		p.Layer = LayerHTTP
+	case LayerHTTP, LayerNetwork:
+	default:
+		return Plugin{}, p.Name, fmt.Errorf("layer %q is invalid (use %q, the default, or %q)", p.Layer, LayerHTTP, LayerNetwork)
 	}
-	if !contains(Phases, p.Phase) {
-		return Plugin{}, p.Name, fmt.Errorf("phase %q is invalid (use %s)", p.Phase, strings.Join(Phases, ", "))
+	if p.Layer == LayerNetwork {
+		if p.Kind == KindExtProc {
+			return Plugin{}, p.Name, fmt.Errorf("layer %q does not apply to %q plugins: only HTTP-layer ext_proc is supported (Envoy's network ext_proc filter is not); use kind %q or %q for a TCP router plugin, or remove layer", LayerNetwork, KindExtProc, KindWasm, KindDynamicModule)
+		}
+		// A network plugin has no slot in a fixed chain: it runs where its
+		// TCP router's middlewares label puts it.
+		if p.Phase != "" {
+			return Plugin{}, p.Name, fmt.Errorf("phase does not apply to layer %q plugins: they run in the order of the TCP router's envoy.tcp.routers.<router>.middlewares label; remove phase", LayerNetwork)
+		}
+	} else {
+		if p.Phase == "" {
+			p.Phase = DefaultPhase
+		}
+		if !contains(Phases, p.Phase) {
+			return Plugin{}, p.Name, fmt.Errorf("phase %q is invalid (use %s)", p.Phase, strings.Join(Phases, ", "))
+		}
 	}
 	switch p.FailureMode {
 	case "":

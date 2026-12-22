@@ -50,8 +50,11 @@ type Route struct {
 // an ext_proc plugin shows its grpc:// or grpcs:// service address, a
 // dynamic_module plugin the lib<module>.so file Envoy loads).
 type Plugin struct {
-	Name        string
-	Kind        string
+	Name string
+	Kind string
+	// Layer is "http" or "network".
+	Layer string
+	// Phase is "" for a network-layer plugin (shown as "-").
 	Phase       string
 	FailureMode string
 	Source      string
@@ -60,7 +63,8 @@ type Plugin struct {
 	SHA256 string
 	// VMID is the Wasm VM id ("" for an ext_proc or dynamic_module plugin).
 	VMID string
-	// Routers is the number of published routers enabling the plugin.
+	// Routers is the number of published routers (HTTP or TCP) enabling
+	// the plugin.
 	Routers int
 }
 
@@ -238,12 +242,14 @@ type (
 		EnvoyVersion       string      `json:"envoy_version"`
 		Tracing            tracingJSON `json:"tracing"`
 	}
-	// pluginJSON is one loaded catalog plugin; sha256 is "" for a local
+	// pluginJSON is one loaded catalog plugin; layer is "http" or
+	// "network", phase "" for a network plugin, sha256 "" for a local
 	// source (and for ext_proc and dynamic_module plugins), vm_id "" for
 	// ext_proc and dynamic_module plugins. The config is never included.
 	pluginJSON struct {
 		Name        string `json:"name"`
 		Kind        string `json:"kind"`
+		Layer       string `json:"layer"`
 		Phase       string `json:"phase"`
 		FailureMode string `json:"failure_mode"`
 		Source      string `json:"source"`
@@ -435,12 +441,13 @@ const pageHTML = `<!doctype html>
 <h2>Plugins ({{len .Plugins}})</h2>
 {{if .Plugins}}
 <table>
-  <tr><th>Name</th><th>Kind</th><th>Phase</th><th>Failure mode</th><th>Source</th><th>VM id</th><th>Routers</th></tr>
+  <tr><th>Name</th><th>Kind</th><th>Layer</th><th>Phase</th><th>Failure mode</th><th>Source</th><th>VM id</th><th>Routers</th></tr>
   {{range .Plugins}}
   <tr>
     <td><code>{{.Name}}</code></td>
     <td>{{.Kind}}</td>
-    <td>{{.Phase}}</td>
+    <td>{{.Layer}}</td>
+    <td>{{if .Phase}}{{.Phase}}{{else}}-{{end}}</td>
     <td>{{.FailureMode}}</td>
     <td><code>{{.Source}}</code>{{if .SHA256}}<br><span class="empty">sha256 {{.SHA256}}</span>{{end}}</td>
     <td><code>{{.VMID}}</code></td>

@@ -81,14 +81,16 @@ type Result struct {
 	// routers_accepted/routers_rejected metrics.
 	Routers *metrics.RouterCounts
 	// Plugins lists the catalog's loaded plugins with how many published
-	// routers enable each, sorted by name.
+	// routers (HTTP routers for an HTTP-layer plugin, TCP routers for a
+	// network one) enable each, sorted by name.
 	Plugins []PluginStatus
 }
 
 // PluginStatus is one loaded catalog plugin and its use.
 type PluginStatus struct {
 	Plugin plugins.Plugin
-	// Routers is the number of published routers enabling it.
+	// Routers is the number of published HTTP and TCP routers enabling
+	// it.
 	Routers int
 }
 
@@ -129,6 +131,9 @@ func Build(base xds.Config, in Inputs, logger *slog.Logger) (Result, error) {
 		return Result{}, err
 	}
 	usage := xds.PluginUsage(routers.published)
+	for name, n := range xds.TCPPluginUsage(in.Docker.TCP.Routers, routers.publishedTCP) {
+		usage[name] += n
+	}
 	var statuses []PluginStatus
 	for _, p := range in.Plugins.Sorted() {
 		statuses = append(statuses, PluginStatus{Plugin: p, Routers: usage[p.Name]})
