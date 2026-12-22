@@ -2307,10 +2307,14 @@ configs only ever change the router's filter chain.
   closes the **new connections** of the routers using it (counted in the
   listener stat `listener.<address>.network_extension_config_missing`);
   other routers are unaffected. A wasm plugin's `failure_policy` is
-  `FAIL_CLOSED`, which governs a VM failing at runtime.
+  `FAIL_CLOSED`: when its VM crashes at runtime, the connection it crashed
+  on and later ones are closed.
 - `failure_mode: open` falls back to a no-op (an RBAC network filter without
   rules, stat prefix `plugin_noop_<name>`): connections pass through
-  untouched; a wasm plugin's `failure_policy` is `FAIL_OPEN`.
+  untouched; a wasm plugin's `failure_policy` is `FAIL_OPEN`: when its VM
+  crashes at runtime, Envoy still closes the connection it crashed on, and
+  later connections pass through without the plugin (each Envoy worker
+  thread has its own VM, so this happens once per worker).
 - A dynamic module that crashes takes Envoy down, whatever the mode.
 
 **What an edit changes.**

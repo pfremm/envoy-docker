@@ -272,7 +272,7 @@ Files in `deploy/`:
 | `docker-compose.yml` | `docker-socket-proxy` (`tecnativa/docker-socket-proxy`, the only container with the Docker socket), `envoy-control-plane` (`ghcr.io/pfremm/envoy-docker:${ENVOY_DOCKER_TAG}`, non-root, reaches Docker through the proxy), `envoy` (`envoyproxy/envoy:v1.37-latest`, bootstrap rendered at start from `../envoy/bootstrap.yaml.tmpl`, or `../envoy/bootstrap-mtls.yaml.tmpl` when `BOOTSTRAP_TEMPLATE` selects it), `envoy-acme` (`ghcr.io/pfremm/envoy-acme:latest`), and a `traefik/whoami` demo at `whoami.<BASE_DOMAIN>`. Commented-out lines turn on [xDS mTLS](docs/LABELS.md#xds-mtls). |
 | `.env.example` | `BASE_DOMAIN`, `CERT_SECRET_NAME`, `ENVOY_DOCKER_TAG`, `ACME_CA_DIR`, `ENVOY_NODE_ID`. Copy to `.env`. |
 | `envoy-acme/sites.example.yaml` | envoy-acme certificate config. Copy to `envoy-acme/sites.yaml`. |
-| `config/static-routes.yaml` | Static routes (`STATIC_CONFIG_PATH`), empty by default. Read once at startup: restart `envoy-control-plane` after editing. |
+| `config/static-routes.yaml` | Static routes (`STATIC_CONFIG_PATH`), empty by default. Hot-reloaded on change; a broken edit keeps the last good routes. |
 | `.gitignore` | Keeps `.env`, `envoy-acme/sites.yaml` and `secrets/` (SSO secret files, xDS certificates) out of git. |
 
 The stack uses three networks:
@@ -650,7 +650,7 @@ All configuration is read from environment variables at startup
 | `DOCKER_NETWORK` | *(empty)* | Docker network used to resolve container IPs, unless a router sets its own `network` label. Leaving it empty means every router needs a `network` label, or it is skipped. |
 | `CERT_SECRET_NAME` | `wildcard-cert` | SDS secret name the HTTPS listeners request for their certificate. Must equal the envoy-acme site `name`. |
 | `ACME_SDS_CLUSTER_NAME` | `acme_sds_cluster` | Name of the Envoy bootstrap cluster that reaches envoy-acme. Must match the Envoy container's `ACME_SDS_CLUSTER_NAME`. |
-| `STATIC_CONFIG_PATH` | *(empty: none)* | Path of the static routes YAML file. Read once at startup. File-level errors (bad YAML, missing fields, duplicate subdomains) stop the control plane; an invalid `protocol`/`tls`/`sso` only rejects that router. |
+| `STATIC_CONFIG_PATH` | *(empty: none)* | Path of the static routes YAML file. Hot-reloaded on change. File-level errors (bad YAML, missing fields, duplicate subdomains) stop the control plane at startup, and keep the last good routes on a reload; an invalid `protocol`/`tls`/`sso` only rejects that router. |
 | `SSO_CONFIG_PATH` | *(empty: SSO off)* | Path of the SSO profiles YAML file. Re-read on every snapshot build. While unset, routers with an `sso` label are skipped. |
 | `PLUGINS_CONFIG_PATH` | *(empty: no plugins)* | Path of the [plugin catalog](#plugins) YAML file. Re-read on every snapshot build; a broken edit keeps the last good catalog. While unset, routers using a `plugin` middleware are rejected. |
 | `ENVOY_VERSION` | *(empty)* | Exact version (`x.y.z`, a leading `v` is stripped) of the Envoy being configured, e.g. `1.37.0`. Required by `dynamic_module` plugins, which must match it; anything less exact (`1.37`, `v1.37-latest`) stops the control plane at startup. An Envoy connecting with another version is logged as an error. |
