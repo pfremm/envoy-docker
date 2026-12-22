@@ -1967,7 +1967,9 @@ second or two; use a local `path` to avoid that.
 **Retry.** When Envoy cannot load a wasm plugin (a module being downloaded,
 a missing module file, a failed fetch), the control plane re-sends that
 plugin's config after 1s, 2s, 4s ... up to 60s, until it loads: a module
-file mounted later heals itself. Each retry renames the wrapped extension to
+file mounted later heals itself. Any snapshot build in between (a docker
+event, `RESYNC_INTERVAL`) retries it sooner, so with the default 30s resync a
+failing plugin is retried at least every 30s. Each retry renames the wrapped extension to
 `envoy.filters.http.wasm.retry-<n>` (Envoy skips a config whose bytes it has
 seen before, even a rejected one), which changes only that plugin's ECDS
 resource. The backoff starts over when the plugin's own config changes or
