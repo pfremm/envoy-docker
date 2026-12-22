@@ -11,6 +11,7 @@ import (
 
 	cachetypes "github.com/envoyproxy/go-control-plane/pkg/cache/types"
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
+	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -39,6 +40,19 @@ func snapshotTypeURLs() []string {
 // to 16 hex characters. Two snapshots with identical resources get the same
 // version regardless of map iteration order during the build.
 func SnapshotVersion(snap cachev3.ResourceSnapshot) (string, error) {
+	return contentHash(snap, snapshotTypeURLs())
+}
+
+// ExtensionConfigVersion is the content hash (as in SnapshotVersion) of
+// snap's ECDS resources only: the version the Publisher gives the ECDS
+// type, so that Envoy is only re-sent the plugin configs when one of them
+// changed, not on every route change.
+func ExtensionConfigVersion(snap cachev3.ResourceSnapshot) (string, error) {
+	return contentHash(snap, []string{resourcev3.ExtensionConfigType})
+}
+
+// contentHash hashes snap's resources of typeURLs (sorted).
+func contentHash(snap cachev3.ResourceSnapshot, typeURLs []string) (string, error) {
 	h := sha256.New()
 	writeField := func(b []byte) {
 		var n [8]byte
@@ -47,7 +61,7 @@ func SnapshotVersion(snap cachev3.ResourceSnapshot) (string, error) {
 		h.Write(b)
 	}
 	opts := proto.MarshalOptions{Deterministic: true}
-	for _, typeURL := range snapshotTypeURLs() {
+	for _, typeURL := range typeURLs {
 		resources := snap.GetResources(typeURL)
 		if len(resources) == 0 {
 			continue
@@ -94,7 +108,8 @@ func NewPublisher(setter SnapshotSetter) *Publisher {
 // that hash equals the last successfully published one. It returns the
 // content-hash version and whether SetSnapshot was called and succeeded. A
 // failed SetSnapshot does not record the hash, so the next Publish of the
-// same content retries.
+// same content retries. The ECDS type alone is versioned with
+// ExtensionConfigVersion (see withVersion).
 func (p *Publisher) Publish(ctx context.Context, snap cachev3.ResourceSnapshot) (version string, published bool, err error) {
 	version, err = SnapshotVersion(snap)
 	if err != nil {
@@ -118,7 +133,11 @@ func (p *Publisher) Publish(ctx context.Context, snap cachev3.ResourceSnapshot) 
 }
 
 // withVersion returns a snapshot with snap's resources and the given
-// version.
+// version, except for the ECDS type, which gets its own content hash
+// (ExtensionConfigVersion). The snapshot cache compares the version per
+// type, so with the global version an unrelated route change would re-send
+// every plugin config: harmless when Envoy finds the same bytes, but a
+// needless re-evaluation of a plugin Envoy rejected before.
 func withVersion(snap cachev3.ResourceSnapshot, version string) (*cachev3.Snapshot, error) {
 	resources := map[string][]cachetypes.Resource{}
 	for _, typeURL := range snapshotTypeURLs() {
@@ -141,6 +160,11 @@ func withVersion(snap cachev3.ResourceSnapshot, version string) (*cachev3.Snapsh
 	if err != nil {
 		return nil, fmt.Errorf("building snapshot: %w", err)
 	}
+	ecds, err := ExtensionConfigVersion(snap)
+	if err != nil {
+		return nil, err
+	}
+	out.Resources[cachetypes.ExtensionConfig].Version = ecds
 	return out, nil
 }
 

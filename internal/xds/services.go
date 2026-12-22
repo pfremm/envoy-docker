@@ -377,10 +377,11 @@ func BuildSnapshotForConfigWithTCP(version string, httpCfg model.HTTPConfigurati
 	}
 
 	resources := map[resourcev3.Type][]cachetypes.Resource{
-		resourcev3.ClusterType:  clusterResources,
-		resourcev3.EndpointType: endpointResources,
-		resourcev3.RouteType:    routeConfigResources,
-		resourcev3.ListenerType: listeners,
+		resourcev3.ClusterType:         clusterResources,
+		resourcev3.EndpointType:        endpointResources,
+		resourcev3.RouteType:           routeConfigResources,
+		resourcev3.ListenerType:        listeners,
+		resourcev3.ExtensionConfigType: pluginExtensionConfigs(plugs, cfg.PluginAttempts),
 	}
 	snap, err := cachev3.NewSnapshot(version, resources)
 	if err != nil {

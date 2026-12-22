@@ -7,6 +7,14 @@ import (
 	"testing"
 
 	bootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
+	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	matchingv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/common/matching/v3"
+	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
+	cachetypes "github.com/envoyproxy/go-control-plane/pkg/cache/types"
+	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
+	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 	"github.com/bryanpfremm/envoy-control-plane/internal/plugins"
@@ -141,4 +149,92 @@ func TestEnvoyValidatesExtProcSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	runEnvoyValidate(t, envoyBin, dir, snap)
+}
+
+// TestEnvoyValidatesPluginDefaultsAndRetryNames validates, with `envoy
+// --mode validate`, (1) the no-op default configs of failure_mode: open
+// plugins of both kinds, by serving each plugin's default_config as its
+// config, and (2) retried plugins, whose wrapped wasm extension is named
+// envoy.filters.http.wasm.retry-<n> (Envoy resolves it by type). Same
+// environment as TestEnvoyValidatesHTTPSStaticRoutes.
+func TestEnvoyValidatesPluginDefaultsAndRetryNames(t *testing.T) {
+	envoyBin := os.Getenv("ENVOY_BIN")
+	if envoyBin == "" {
+		t.Skip("ENVOY_BIN not set")
+	}
+	dir := t.TempDir()
+	module := filepath.Join(dir, "plugin.wasm")
+	if err := os.WriteFile(module, xds.PlaceholderWasmModule, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cat := plugins.Parse("plugins.yaml", []byte(`plugins:
+  - {name: w, kind: wasm, failure_mode: open, source: {path: `+module+`}}
+  - {name: p, kind: ext_proc, failure_mode: open, service: {address: "127.0.0.1:9000"}}
+  - name: remote
+    kind: wasm
+    source: {url: "https://plugins.example.com/remote.wasm", sha256: "`+strings.Repeat("0", 64)+`"}
+`))
+	if len(cat.Plugins) != 3 {
+		t.Fatalf("catalog: %v", cat.Invalid)
+	}
+	route := func(name string, plugs ...string) model.Route {
+		r := model.Route{Subdomain: name, RouterName: name, Source: model.SourceDocker, Endpoints: []model.Endpoint{{Address: "127.0.0.1", Port: 1}}}
+		for _, p := range plugs {
+			r.Middlewares = append(r.Middlewares, model.Middleware{Name: name + p, Plugin: &model.PluginMiddleware{Name: p}})
+		}
+		return r
+	}
+	routes := model.HTTPConfiguration{Routes: map[string]model.Route{
+		"a": route("a", "w", "remote"),
+		// A route override of the processing mode on top of the no-op.
+		"b": {Subdomain: "b", RouterName: "b", Source: model.SourceDocker, Endpoints: []model.Endpoint{{Address: "127.0.0.1", Port: 1}},
+			Middlewares: []model.Middleware{{Name: "bp", Plugin: &model.PluginMiddleware{Name: "p", Config: `{"processing_mode":{"request_body":"buffered","response_headers":"send"}}`}}}},
+	}}
+	cfg := xds.Config{
+		BaseDomain: "example.com", HTTPPort: envPort(t, "ENVOY_VALIDATE_HTTP_PORT", 18080), HTTPSPort: envPort(t, "ENVOY_VALIDATE_HTTPS_PORT", 18443),
+		CertSecretName: "cert", ACMESDSClusterName: "acme", Plugins: cat,
+		PluginAttempts: map[string]int{"w": 1, "remote": 7},
+	}
+	snap, err := xds.BuildSnapshotForConfig("1", routes, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecds := snap.GetResources(resourcev3.ExtensionConfigType)
+	for name, want := range map[string]string{"envoy.filters.http.wasm.w": "envoy.filters.http.wasm.retry-1", "envoy.filters.http.wasm.remote": "envoy.filters.http.wasm.retry-7"} {
+		ewm := &matchingv3.ExtensionWithMatcher{}
+		mustUnmarshal(t, ecds[name].(*corev3.TypedExtensionConfig).GetTypedConfig(), ewm)
+		if got := ewm.GetExtensionConfig().GetName(); got != want {
+			t.Fatalf("%s wraps %s, want %s", name, got, want)
+		}
+	}
+	runEnvoyValidate(t, envoyBin, dir, snap)
+
+	// Serve each open plugin's default_config (taken from the listener)
+	// as its ECDS config.
+	listener := snap.GetResources(resourcev3.ListenerType)["https_listener"].(*listenerv3.Listener)
+	hcm := &hcmv3.HttpConnectionManager{}
+	mustUnmarshal(t, listener.GetFilterChains()[0].GetFilters()[0].GetTypedConfig(), hcm)
+	defaults := map[string]*anypb.Any{}
+	for _, f := range hcm.GetHttpFilters() {
+		if d := f.GetConfigDiscovery().GetDefaultConfig(); d != nil {
+			defaults[f.Name] = d
+		}
+	}
+	if len(defaults) != 2 {
+		t.Fatalf("default configs %v", defaults)
+	}
+	resources := map[resourcev3.Type][]cachetypes.Resource{}
+	for _, typeURL := range []string{resourcev3.ListenerType, resourcev3.RouteType, resourcev3.ClusterType, resourcev3.EndpointType, resourcev3.ExtensionConfigType} {
+		for name, r := range snap.GetResources(typeURL) {
+			if d, ok := defaults[name]; ok && typeURL == resourcev3.ExtensionConfigType {
+				r = &corev3.TypedExtensionConfig{Name: name, TypedConfig: d}
+			}
+			resources[typeURL] = append(resources[typeURL], r)
+		}
+	}
+	noop, err := cachev3.NewSnapshot("1", resources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runEnvoyValidate(t, envoyBin, t.TempDir(), noop)
 }

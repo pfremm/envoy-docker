@@ -101,6 +101,11 @@ type Config struct {
 	// Plugins is the operator's plugin catalog (PLUGINS_CONFIG_PATH). Nil
 	// means no catalog: routers using a plugin middleware are rejected.
 	Plugins *plugins.Config
+	// PluginAttempts holds each wasm plugin's retry attempt (by plugin
+	// name; absent is 0), baked into its ECDS resource so a retry of a
+	// config Envoy rejected changes the resource's bytes (see
+	// PluginRetrier). It never changes a Listener.
+	PluginAttempts map[string]int
 
 	// FrontDoor is the operator's listener-level hardening (path
 	// normalization, request header limits, downstream TLS policy, global
@@ -406,10 +411,11 @@ func BuildSnapshotWithLoggerAndTCP(version string, routes map[string]model.Route
 	}
 
 	resources := map[resourcev3.Type][]cachetypes.Resource{
-		resourcev3.ClusterType:  clusters,
-		resourcev3.EndpointType: endpoints,
-		resourcev3.RouteType:    routeConfigResources,
-		resourcev3.ListenerType: listeners,
+		resourcev3.ClusterType:         clusters,
+		resourcev3.EndpointType:        endpoints,
+		resourcev3.RouteType:           routeConfigResources,
+		resourcev3.ListenerType:        listeners,
+		resourcev3.ExtensionConfigType: pluginExtensionConfigs(plugs, cfg.PluginAttempts),
 	}
 
 	snap, err := cachev3.NewSnapshot(version, resources)

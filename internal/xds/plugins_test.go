@@ -7,10 +7,10 @@ import (
 	"testing"
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
+	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	matchingv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/common/matching/v3"
 	wasmfilterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/wasm/v3"
-	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	wasmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/wasm/v3"
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
 	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
@@ -64,14 +64,31 @@ func pluginTestConfig(cat *plugins.Config) Config {
 	return Config{BaseDomain: "example.com", HTTPPort: 80, HTTPSPort: 443, Plugins: cat}
 }
 
-func wasmOf(t *testing.T, f *hcmv3.HttpFilter) *wasmv3.PluginConfig {
+// extensionConfig returns snap's ECDS resource name.
+func extensionConfig(t *testing.T, snap cachev3.ResourceSnapshot, name string) *corev3.TypedExtensionConfig {
 	t.Helper()
-	ewm := &matchingv3.ExtensionWithMatcher{}
-	if err := f.GetTypedConfig().UnmarshalTo(ewm); err != nil {
-		t.Fatalf("%s is not a match_delegate wrapper: %v", f.Name, err)
+	ec, ok := snap.GetResources(resourcev3.ExtensionConfigType)[name].(*corev3.TypedExtensionConfig)
+	if !ok || ec.Name != name {
+		t.Fatalf("no extension config %s in %v", name, sortedResourceNames(snap.GetResources(resourcev3.ExtensionConfigType)))
 	}
-	if ewm.GetExtensionConfig().GetName() != wasmFilterBaseName || ewm.XdsMatcher != nil || ewm.Matcher != nil {
-		t.Fatalf("%s wrapper = %v", f.Name, ewm)
+	return ec
+}
+
+// wasmOf decodes a wasm plugin's ECDS resource (at attempt 0).
+func wasmOf(t *testing.T, snap cachev3.ResourceSnapshot, plugin string) *wasmv3.PluginConfig {
+	t.Helper()
+	return wasmOfAttempt(t, snap, plugin, 0)
+}
+
+func wasmOfAttempt(t *testing.T, snap cachev3.ResourceSnapshot, plugin string, attempt int) *wasmv3.PluginConfig {
+	t.Helper()
+	name := pluginFilterName(plugin)
+	ewm := &matchingv3.ExtensionWithMatcher{}
+	if err := extensionConfig(t, snap, name).GetTypedConfig().UnmarshalTo(ewm); err != nil {
+		t.Fatalf("%s is not a match_delegate wrapper: %v", name, err)
+	}
+	if ewm.GetExtensionConfig().GetName() != wasmInnerName(attempt) || ewm.XdsMatcher != nil || ewm.Matcher != nil {
+		t.Fatalf("%s wrapper = %v", name, ewm)
 	}
 	w := &wasmfilterv3.Wasm{}
 	if err := ewm.GetExtensionConfig().GetTypedConfig().UnmarshalTo(w); err != nil {
@@ -111,7 +128,7 @@ func TestPluginFiltersInstalledOncePerPhaseDisabled(t *testing.T) {
 	if !hdrF.Disabled {
 		t.Error("plugin filter enabled listener-wide")
 	}
-	hdr := wasmOf(t, hdrF)
+	hdr := wasmOf(t, snap, "hdr")
 	cfgStr := &wrapperspb.StringValue{}
 	if err := hdr.GetConfiguration().UnmarshalTo(cfgStr); err != nil {
 		t.Fatal(err)
@@ -119,16 +136,17 @@ func TestPluginFiltersInstalledOncePerPhaseDisabled(t *testing.T) {
 	if hdr.Name != "hdr" || hdr.RootId != "" || hdr.FailurePolicy != wasmv3.FailurePolicy_FAIL_CLOSED ||
 		cfgStr.Value != `{"header":"x-plugin-test","value":"default"}` ||
 		hdr.GetVmConfig().GetVmId() != "hdr" || hdr.GetVmConfig().GetRuntime() != wasmRuntime ||
-		hdr.GetVmConfig().GetCode().GetLocal().GetFilename() != "/etc/envoy/plugins/hdr.wasm" {
+		hdr.GetVmConfig().GetCode().GetLocal().GetFilename() != "/etc/envoy/plugins/hdr.wasm" || hdr.GetVmConfig().GetNackOnCodeCacheMiss() {
 		t.Errorf("hdr plugin config = %v", hdr)
 	}
 
-	early := wasmOf(t, httpFilterByName(t, hcm, pluginFilterName("early")))
+	early := wasmOf(t, snap, "early")
 	remote := early.GetVmConfig().GetCode().GetRemote()
 	if early.FailurePolicy != wasmv3.FailurePolicy_FAIL_OPEN || early.RootId != "early_root" || early.GetVmConfig().GetVmId() != "shared" ||
 		remote.GetSha256() != testPluginSHA || remote.GetHttpUri().GetUri() != "https://plugins.example.com/early.wasm" ||
 		remote.GetHttpUri().GetCluster() != "plugin_source__early" || remote.GetHttpUri().GetTimeout().AsDuration().Seconds() != 7 ||
-		remote.GetRetryPolicy().GetNumRetries().GetValue() != 2 || remote.GetRetryPolicy().GetRetryBackOff().GetBaseInterval() == nil {
+		remote.GetRetryPolicy().GetNumRetries().GetValue() != 2 || remote.GetRetryPolicy().GetRetryBackOff().GetBaseInterval() == nil ||
+		!early.GetVmConfig().GetNackOnCodeCacheMiss() {
 		t.Errorf("early plugin config = %v", early)
 	}
 

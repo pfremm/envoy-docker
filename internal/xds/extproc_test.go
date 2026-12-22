@@ -73,7 +73,7 @@ func TestExtProcFilterInstalledDisabledInPhase(t *testing.T) {
 			t.Errorf("%s enabled listener-wide", name)
 		}
 		ep := &extprocv3.ExternalProcessor{}
-		if err := f.GetTypedConfig().UnmarshalTo(ep); err != nil {
+		if err := extensionConfig(t, snap, extProcFilterName(name)).GetTypedConfig().UnmarshalTo(ep); err != nil {
 			t.Fatal(err)
 		}
 		return ep

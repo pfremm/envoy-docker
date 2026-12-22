@@ -3,6 +3,7 @@ package xds
 import (
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
@@ -10,13 +11,17 @@ import (
 	mutationrulesv3 "github.com/envoyproxy/go-control-plane/envoy/config/common/mutation_rules/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
+	matchingv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/common/matching/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
+	headermutationv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/header_mutation/v3"
 	wasmfilterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/wasm/v3"
 	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	upstreamhttpv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/upstreams/http/v3"
 	wasmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/wasm/v3"
 	matcherv3 "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
+	cachetypes "github.com/envoyproxy/go-control-plane/pkg/cache/types"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -31,7 +36,7 @@ import (
 // (buildHTTPSFilters), disabled. Envoy v1.37's wasm filter has no per-route
 // config ("doesn't support virtual host or route specific configurations"),
 // so, like grpc_web and oauth2, it is wrapped in a match_delegate filter
-// (matchDelegateHTTPFilter) that routes enable with an empty
+// (ExtensionWithMatcher) that routes enable with an empty
 // ExtensionWithMatcherPerRoute. The catalog is operator config, so routers
 // enabling or disabling a plugin only change RDS, never a Listener.
 //
@@ -50,14 +55,27 @@ import (
 // effective processing mode (the catalog mode with its plugin.config
 // processing_mode override applied). Its gRPC service gets an HTTP/2
 // cluster, plugin_service__<plugin name>.
+//
+// A plugin's filter config is not inline in the listener: the listener's
+// filter is a config_discovery reference (pluginHTTPFilter) and the config
+// itself is an ECDS resource of the same name (pluginExtensionConfigs).
+// The listener therefore only depends on a plugin's name, kind, phase and
+// failure_mode; editing anything else (module, sha, config, vm_id, root_id,
+// ext_proc timeouts, modes, mutation rules, service) only changes ECDS
+// (and CDS for a new source or service host), so Envoy swaps the filter
+// config in place without draining the listener.
 const (
 	// pluginFilterPrefix + plugin name is a wasm plugin's HCM filter name,
 	// extProcFilterPrefix + plugin name an ext_proc plugin's.
 	pluginFilterPrefix  = "envoy.filters.http.wasm."
 	extProcFilterPrefix = "envoy.filters.http.ext_proc."
 	// wasmFilterBaseName is the extension the match_delegate wrapper
-	// delegates to.
+	// delegates to. A retried wasm plugin's ECDS resource names it
+	// wasmFilterBaseName + ".retry-<attempt>" (wasmInnerName).
 	wasmFilterBaseName = "envoy.filters.http.wasm"
+	// noopFilterName is the extension a wasm plugin's no-op default config
+	// delegates to.
+	noopFilterName = "envoy.filters.http.header_mutation"
 	// pluginMetadataNamespace is the route metadata namespace carrying the
 	// routers' merged plugin configs.
 	pluginMetadataNamespace = "envoy-control-plane.plugins"
@@ -109,17 +127,123 @@ func configuredPlugins(cfg *plugins.Config) []plugins.Plugin {
 func pluginHTTPFilters(plugs []plugins.Plugin, phase string) []*hcmv3.HttpFilter {
 	var out []*hcmv3.HttpFilter
 	for _, p := range plugs {
-		if p.Phase != phase {
-			continue
-		}
-		switch p.Kind {
-		case plugins.KindWasm:
-			out = append(out, matchDelegateHTTPFilter(pluginFilterName(p.Name), wasmFilterBaseName, wasmFilterConfig(p)))
-		case plugins.KindExtProc:
-			out = append(out, disabledHTTPFilter(extProcFilterName(p.Name), extProcFilterConfig(p)))
+		if p.Phase == phase {
+			out = append(out, pluginHTTPFilter(p))
 		}
 	}
 	return out
+}
+
+var (
+	wasmPluginTypeURL    = "type.googleapis.com/" + string(proto.MessageName(&matchingv3.ExtensionWithMatcher{}))
+	extProcPluginTypeURL = "type.googleapis.com/" + string(proto.MessageName(&extprocv3.ExternalProcessor{}))
+)
+
+// pluginHTTPFilter is a plugin's HCM filter: disabled, its config
+// discovered over ADS (ECDS) under the filter's own name, accepting only
+// the plugin kind's config type. It depends on nothing but the plugin's
+// name, kind, phase and failure_mode, so the listener stays byte-identical
+// across every other catalog edit.
+//
+// apply_default_config_without_warming stays false: the listener warms
+// until Envoy has the plugin's real config, so a new listener never serves
+// a moment without the plugin. A failure_mode: open plugin has a no-op
+// default_config, used when its first config is rejected or never
+// arrives: its routes then pass through, as they would with the plugin
+// failing open. A failure_mode: closed plugin has none on purpose: a filter
+// without a usable config fails the routes enabling it with a 500 (and
+// leaves every other route alone), where a no-op default would silently
+// bypass a plugin the operator wants to fail closed.
+func pluginHTTPFilter(p plugins.Plugin) *hcmv3.HttpFilter {
+	src := &corev3.ExtensionConfigSource{
+		ConfigSource: adsConfigSource(),
+		TypeUrls:     []string{wasmPluginTypeURL},
+	}
+	if p.Kind == plugins.KindExtProc {
+		src.TypeUrls = []string{extProcPluginTypeURL}
+	}
+	if p.FailureMode == plugins.FailOpen {
+		src.DefaultConfig = mustAny(noopPluginConfig(p))
+	}
+	return &hcmv3.HttpFilter{
+		Name:       pluginFilterNameFor(p.Kind, p.Name),
+		ConfigType: &hcmv3.HttpFilter_ConfigDiscovery{ConfigDiscovery: src},
+		Disabled:   true,
+	}
+}
+
+// noopPluginConfig is a plugin's do-nothing config of its kind's type, its
+// filter's default_config when it fails open. For wasm, the match_delegate
+// wrapper around an empty header_mutation filter. For ext_proc, a processor
+// that cannot affect traffic even when a route's ExtProcPerRoute turns
+// processing on: observability mode (requests are never held for the
+// processor), failure allowed, no immediate responses, every header
+// mutation disallowed, headers skipped. It uses the plugin's service
+// cluster (whose name only depends on the plugin's name) and no authority,
+// so it stays independent of the service address.
+func noopPluginConfig(p plugins.Plugin) proto.Message {
+	if p.Kind == plugins.KindExtProc {
+		return &extprocv3.ExternalProcessor{
+			GrpcService: &corev3.GrpcService{TargetSpecifier: &corev3.GrpcService_EnvoyGrpc_{EnvoyGrpc: &corev3.GrpcService_EnvoyGrpc{
+				ClusterName: pluginServiceClusterName(p.Name),
+			}}},
+			ObservabilityMode:        true,
+			FailureModeAllow:         true,
+			DisableImmediateResponse: true,
+			MutationRules:            &mutationrulesv3.HeaderMutationRules{DisallowAll: wrapperspb.Bool(true)},
+			ProcessingMode: &extprocv3.ProcessingMode{
+				RequestHeaderMode:  extprocv3.ProcessingMode_SKIP,
+				ResponseHeaderMode: extprocv3.ProcessingMode_SKIP,
+			},
+		}
+	}
+	return &matchingv3.ExtensionWithMatcher{
+		ExtensionConfig: &corev3.TypedExtensionConfig{Name: noopFilterName, TypedConfig: mustAny(&headermutationv3.HeaderMutation{})},
+	}
+}
+
+// pluginExtensionConfigs returns the ECDS resources of plugs, one per
+// plugin, named like its HCM filter and sorted by that name. attempts
+// holds each wasm plugin's retry attempt (see PluginRetrier).
+func pluginExtensionConfigs(plugs []plugins.Plugin, attempts map[string]int) []cachetypes.Resource {
+	byName := map[string]*corev3.TypedExtensionConfig{}
+	names := make([]string, 0, len(plugs))
+	for _, p := range plugs {
+		ec := pluginExtensionConfig(p, attempts[p.Name])
+		byName[ec.Name] = ec
+		names = append(names, ec.Name)
+	}
+	sort.Strings(names)
+	out := make([]cachetypes.Resource, 0, len(names))
+	for _, n := range names {
+		out = append(out, byName[n])
+	}
+	return out
+}
+
+// pluginExtensionConfig is a plugin's ECDS resource: its filter config
+// (what used to be inline in the listener). For a wasm plugin, attempt > 0
+// renames the wrapped extension (wasmInnerName), only so the resource's
+// bytes change: Envoy skips a resource whose hash it already saw, even one
+// it rejected, so a retry of an unchanged config must not be byte-identical.
+// Envoy resolves the extension by its type, so the name is informational.
+func pluginExtensionConfig(p plugins.Plugin, attempt int) *corev3.TypedExtensionConfig {
+	name := pluginFilterNameFor(p.Kind, p.Name)
+	if p.Kind == plugins.KindExtProc {
+		return &corev3.TypedExtensionConfig{Name: name, TypedConfig: mustAny(extProcFilterConfig(p))}
+	}
+	return &corev3.TypedExtensionConfig{Name: name, TypedConfig: mustAny(&matchingv3.ExtensionWithMatcher{
+		ExtensionConfig: &corev3.TypedExtensionConfig{Name: wasmInnerName(attempt), TypedConfig: mustAny(wasmFilterConfig(p))},
+	})}
+}
+
+// wasmInnerName is the match_delegate wrapper's extension name at a retry
+// attempt.
+func wasmInnerName(attempt int) string {
+	if attempt <= 0 {
+		return wasmFilterBaseName
+	}
+	return fmt.Sprintf("%s.retry-%d", wasmFilterBaseName, attempt)
 }
 
 // extProcFilterConfig is an ext_proc plugin's filter config. stat_prefix
@@ -213,13 +337,23 @@ func wasmFilterConfig(p plugins.Plugin) *wasmfilterv3.Wasm {
 			VmId:    p.VMID,
 			Runtime: wasmRuntime,
 			Code:    pluginCode(p),
+			// Over ECDS the listener is already initialized, so Envoy
+			// never fetches a remote module it does not have: without this
+			// it would ACK the config and silently run without the plugin,
+			// even failing closed. With it, Envoy NACKs the config ("Unable
+			// to create Wasm plugin <name>"), keeps the previous one
+			// serving and fetches the module into its code cache in the
+			// background; PluginRetrier then re-sends the config.
+			NackOnCodeCacheMiss: p.Source.IsRemote(),
 		}},
 	}}
 }
 
 // pluginCode is where Envoy loads a plugin's module from: a local file, or
 // a remote URL fetched through the plugin's source cluster, verified
-// against its sha256 and retried with backoff.
+// against its sha256. The retry policy (source.retries) only applies when
+// Envoy fetches the module while a listener initializes, which an ECDS
+// update never does (see wasmFilterConfig).
 func pluginCode(p plugins.Plugin) *corev3.AsyncDataSource {
 	s := p.Source
 	if !s.IsRemote() {

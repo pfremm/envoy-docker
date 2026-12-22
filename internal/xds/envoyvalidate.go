@@ -23,6 +23,8 @@ import (
 	endpointv3 "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
+	matchingv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/common/matching/v3"
+	wasmfilterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/wasm/v3"
 	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	wasmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/wasm/v3"
@@ -40,10 +42,13 @@ import (
 // assignment, and the listener certificates are read from the file-based
 // SDS resource certSDS instead of the ACME SDS cluster (which does not
 // exist outside the real deployment). Other SDS references (the SSO
-// secrets' sds_path files) are kept as they are. It also returns the
-// sorted, distinct listener certificate secret names certSDS must define.
+// secrets' sds_path files) are kept as they are. HTTP filters whose config
+// is discovered (the plugins' ECDS references) get their ECDS resource's
+// config inline (inlineDiscoveredConfig). It also returns the sorted,
+// distinct listener certificate secret names certSDS must define.
 func StaticBootstrap(snap cachev3.ResourceSnapshot, certSDS string) (*bootstrapv3.Bootstrap, []string, error) {
 	routes := snap.GetResources(resourcev3.RouteType)
+	extensions := snap.GetResources(resourcev3.ExtensionConfigType)
 	endpoints := snap.GetResources(resourcev3.EndpointType)
 	static := &bootstrapv3.Bootstrap_StaticResources{}
 	certNames := map[string]struct{}{}
@@ -66,6 +71,20 @@ func StaticBootstrap(snap cachev3.ResourceSnapshot, certSDS string) (*bootstrapv
 						return nil, nil, fmt.Errorf("listener %s references missing route config %q", name, rds.RouteConfigName)
 					}
 					hcm.RouteSpecifier = &hcmv3.HttpConnectionManager_RouteConfig{RouteConfig: rc}
+				}
+				for _, hf := range hcm.HttpFilters {
+					if hf.GetConfigDiscovery() == nil {
+						continue
+					}
+					ec, ok := extensions[hf.Name].(*corev3.TypedExtensionConfig)
+					if !ok {
+						return nil, nil, fmt.Errorf("listener %s: filter %s references missing extension config", name, hf.Name)
+					}
+					cfg, err := inlineDiscoveredConfig(ec)
+					if err != nil {
+						return nil, nil, fmt.Errorf("listener %s: filter %s: %w", name, hf.Name, err)
+					}
+					hf.ConfigType = &hcmv3.HttpFilter_TypedConfig{TypedConfig: cfg}
 				}
 				a, err := anypb.New(hcm)
 				if err != nil {
@@ -119,6 +138,34 @@ func StaticBootstrap(snap cachev3.ResourceSnapshot, certSDS string) (*bootstrapv
 		}}}},
 		StaticResources: static,
 	}, names, nil
+}
+
+// inlineDiscoveredConfig is an ECDS resource's config for a static
+// bootstrap. A wasm plugin's vm_config.nack_on_code_cache_miss is cleared:
+// it makes Envoy reject any remote module not in its code cache yet, which
+// in validate mode (no fetch ever happens) is every remote module.
+func inlineDiscoveredConfig(ec *corev3.TypedExtensionConfig) (*anypb.Any, error) {
+	cfg := proto.Clone(ec.GetTypedConfig()).(*anypb.Any)
+	if !cfg.MessageIs(&matchingv3.ExtensionWithMatcher{}) {
+		return cfg, nil
+	}
+	ewm := &matchingv3.ExtensionWithMatcher{}
+	if err := cfg.UnmarshalTo(ewm); err != nil {
+		return nil, err
+	}
+	inner := ewm.GetExtensionConfig().GetTypedConfig()
+	if !inner.MessageIs(&wasmfilterv3.Wasm{}) {
+		return cfg, nil
+	}
+	w := &wasmfilterv3.Wasm{}
+	if err := inner.UnmarshalTo(w); err != nil {
+		return nil, err
+	}
+	if vm := w.GetConfig().GetVmConfig(); vm != nil {
+		vm.NackOnCodeCacheMiss = false
+	}
+	ewm.ExtensionConfig.TypedConfig = mustAny(w)
+	return mustAny(ewm), nil
 }
 
 func sortedResourceNames[R any](m map[string]R) []string {

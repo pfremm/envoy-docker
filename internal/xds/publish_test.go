@@ -10,6 +10,7 @@ import (
 	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
+	"github.com/bryanpfremm/envoy-control-plane/internal/plugins"
 	"github.com/bryanpfremm/envoy-control-plane/internal/rule"
 )
 
@@ -233,4 +234,59 @@ type captureSetter struct{ snap cachev3.ResourceSnapshot }
 func (c *captureSetter) SetSnapshot(_ context.Context, snap cachev3.ResourceSnapshot) error {
 	c.snap = snap
 	return nil
+}
+
+// lastSetter keeps the last published snapshot.
+type lastSetter struct{ snap cachev3.ResourceSnapshot }
+
+func (l *lastSetter) SetSnapshot(_ context.Context, snap cachev3.ResourceSnapshot) error {
+	l.snap = snap
+	return nil
+}
+
+// TestPublisherVersionsECDSSeparately: the ECDS type carries the content
+// hash of the plugin configs alone, so an unrelated route change does not
+// re-send them, while every other type keeps the global version.
+func TestPublisherVersionsECDSSeparately(t *testing.T) {
+	setter := &lastSetter{}
+	pub := NewPublisher(setter)
+	cat := testPluginCatalog(t)
+	publish := func(routes map[string]model.Route, cat *plugins.Config) (global, ecds string) {
+		t.Helper()
+		snap, err := BuildSnapshotForConfig("", model.HTTPConfiguration{Routes: routes}, pluginTestConfig(cat))
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, published, err := pub.Publish(context.Background(), snap)
+		if err != nil || !published {
+			t.Fatalf("publish: %v %v", published, err)
+		}
+		want, err := ExtensionConfigVersion(snap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := setter.snap
+		for _, typeURL := range []string{resourcev3.ListenerType, resourcev3.RouteType, resourcev3.ClusterType, resourcev3.EndpointType} {
+			if got.GetVersion(typeURL) != v {
+				t.Errorf("%s version = %q, want the global %q", typeURL, got.GetVersion(typeURL), v)
+			}
+		}
+		if e := got.GetVersion(resourcev3.ExtensionConfigType); e != want || e == v || len(got.GetResources(resourcev3.ExtensionConfigType)) != 3 {
+			t.Errorf("ECDS version = %q, want %q (global %q)", e, want, v)
+		}
+		return v, got.GetVersion(resourcev3.ExtensionConfigType)
+	}
+	g1, e1 := publish(map[string]model.Route{"www": pluginRoute("www")}, cat)
+	g2, e2 := publish(map[string]model.Route{"www": pluginRoute("www"), "a": pluginRoute("a", model.PluginMiddleware{Name: "hdr"})}, cat)
+	if g1 == g2 || e1 != e2 {
+		t.Errorf("route change: global %s -> %s, ECDS %s -> %s; want global moved, ECDS kept", g1, g2, e1, e2)
+	}
+	edited := testPluginCatalog(t)
+	p := edited.Plugins["hdr"]
+	p.Config = map[string]any{"header": "x-plugin-test", "value": "edited"}
+	edited.Plugins["hdr"] = p
+	g3, e3 := publish(map[string]model.Route{"www": pluginRoute("www"), "a": pluginRoute("a", model.PluginMiddleware{Name: "hdr"})}, edited)
+	if g3 == g2 || e3 == e2 {
+		t.Errorf("plugin change: global %s -> %s, ECDS %s -> %s; want both moved", g2, g3, e2, e3)
+	}
 }

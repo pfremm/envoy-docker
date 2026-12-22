@@ -1,7 +1,10 @@
 package check
 
 import (
+	"encoding/json"
 	"os"
+	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -33,4 +36,27 @@ func TestCheckPlugins(t *testing.T) {
 		t.Fatalf("no catalog: exit %d", r.code)
 	}
 	mustContain(t, "report", r.stdout, "Rejected (2):", "PLUGINS_CONFIG_PATH is not set")
+}
+
+// TestCheckDumpExtensionConfigs: the dump lists the plugins' ECDS
+// resources, at attempt 0, under extension_configs.
+func TestCheckDumpExtensionConfigs(t *testing.T) {
+	r := run(t, nil, "--compose", td("compose-plugins.yml"), "--plugins", td("plugins.yaml"), "--dump", "json")
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(r.stdout), &doc); err != nil {
+		t.Fatalf("dump is not JSON: %v\n%s", err, r.stdout)
+	}
+	list, ok := doc["extension_configs"].([]any)
+	if !ok {
+		t.Fatalf("dump has no extension_configs: %.200s", r.stdout)
+	}
+	got := dumpNames(t, list)
+	want := []string{"envoy.filters.http.ext_proc.ext-proc-header", "envoy.filters.http.wasm.wasm-header"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("extension_configs %v, want %v", got, want)
+	}
+	mustContain(t, "dump", r.stdout, `"envoy.filters.http.wasm"`, "/etc/envoy/plugins/wasm_header.wasm", "configDiscovery")
+	if strings.Contains(r.stdout, "retry-") {
+		t.Error("check built a retry attempt")
+	}
 }
