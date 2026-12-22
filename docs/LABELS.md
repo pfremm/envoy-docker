@@ -527,7 +527,9 @@ that has such a config. Filters without a per-route config type in Envoy
 `ExtensionWithMatcherPerRoute` enables them. The listener-level configs of
 the disabled filters are fixed placeholders that never depend on labels (no
 rate-limit bucket, no RBAC rules, an inert BasicAuth user, an ext_authz
-service that is never contacted, a pass-through custom_response).
+service that is never contacted, a pass-through custom_response). Plugin
+filters carry no config at all: theirs is delivered separately over ECDS
+([Plugin config delivery](#plugin-config-delivery-ecds)).
 
 As a result, adding or removing a router (or a container) that uses
 `compress` (default settings), `grpcweb`, `buffering`, `errors`,
@@ -545,8 +547,11 @@ listener-change triggers are:
   [front-door hardening](#front-door-hardening) variables, the
   [access-log](#access-logging) variables, the SSO
   profile file (adding, removing or editing a profile rebuilds the SSO
-  filters), and the [plugin catalog](#plugins-wasm-ext_proc) (adding, removing or
-  editing a plugin rebuilds its filter).
+  filters), and the [plugin catalog](#plugins-wasm-ext_proc): adding or
+  removing a plugin, or changing its `name`, `kind`, `phase` or
+  `failure_mode`. Every other plugin edit (module, `sha256`, `config`,
+  `vm_id`, `root_id`, ext_proc service, timeouts, modes, mutation rules) only
+  changes ECDS ([Plugin config delivery](#plugin-config-delivery-ecds)).
 - **`ipstrategy`** (XFF trust depth or trusted CIDRs): original-IP detection
   (`xff_num_trusted_hops`, `use_remote_address`, the XFF original-IP
   extension) is an HTTP connection manager setting with no per-route
@@ -1727,8 +1732,8 @@ plugins:
 | --- | --- |
 | `name` | Required, unique, 1-63 lowercase letters, digits or `-`. The first entry with a name wins; a later duplicate is rejected. |
 | `kind` | `wasm` or `ext_proc` (its fields: [ext_proc plugins](#ext_proc-plugins)). `dynamic_module` is recognized but **not yet supported**: such an entry is rejected with that message (the rest of the catalog still loads). Fields of the other kind are rejected (e.g. `source` on an `ext_proc` entry). |
-| `source.path` | Absolute path of the module **inside the Envoy container**. Envoy reads it, not the control plane: mount it into Envoy (e.g. `./plugins:/etc/envoy/plugins:ro`). A missing file makes Envoy reject the listener (a NACK). |
-| `source.url` + `source.sha256` | `http://` or `https://` URL (no credentials, no fragment) and the module's lowercase hex SHA-256 (64 characters, required). Envoy fetches it itself (Envoy `RemoteDataSource`) through a generated cluster `plugin_source__<name>` (TLS with SNI for `https`), verifies the digest, and retries `retries` times with 1s-10s backoff. Pin a versioned URL: changing the content without changing `sha256` makes the fetch fail. |
+| `source.path` | Absolute path of the module **inside the Envoy container**. Envoy reads it, not the control plane: mount it into Envoy (e.g. `./plugins:/etc/envoy/plugins:ro`). A missing file makes Envoy reject the plugin's config (a NACK, `Invalid path: <path>`): the previous config of that plugin keeps serving, and the control plane retries until the file appears ([Plugin config delivery](#plugin-config-delivery-ecds)). |
+| `source.url` + `source.sha256` | `http://` or `https://` URL (no credentials, no fragment) and the module's lowercase hex SHA-256 (64 characters, required). Envoy fetches it itself (Envoy `RemoteDataSource`) through a generated cluster `plugin_source__<name>` (TLS with SNI for `https`) and verifies the digest. The fetch happens in the background when a config with a new `sha256` arrives; see [Plugin config delivery](#plugin-config-delivery-ecds) for what that means. `timeout` is per fetch. `retries` is still accepted and passed to Envoy as the source's retry policy, but Envoy does not use it for these background fetches: a failed fetch is retried by the control plane re-sending the config. Pin a versioned URL: changing the content without changing `sha256` makes the fetch fail. |
 | `phase` | Where the plugin runs, see below. |
 | `failure_mode` | `closed`: requests on routes using the plugin fail (500/503) when the VM cannot load or crashes (Envoy `failure_policy: FAIL_CLOSED`), or when an ext_proc service is unreachable, errors or times out (`failure_mode_allow: false`: 500, 504 on a timeout). `open`: they pass through the plugin untouched (`FAIL_OPEN`, `failure_mode_allow: true`). |
 | `vm_id` | Plugins with the same `vm_id` **and the same module** share one Wasm VM. Two entries with the same `vm_id` but different modules are rejected (the later one). |
@@ -1794,7 +1799,8 @@ Envoy 1.37's Wasm filter has no per-route config ("doesn't support virtual
 host or route specific configurations"), so, like `grpc_web` and `oauth2`, it
 is wrapped in `match_delegate` and a route enables it with an empty
 `ExtensionWithMatcherPerRoute`. Enabling or disabling a plugin on a router
-therefore only changes RDS; the Listener stays byte-identical.
+therefore only changes RDS; the Listener stays byte-identical. The plugin's
+own config comes over ECDS ([Plugin config delivery](#plugin-config-delivery-ecds)).
 
 **Per-route config contract.** For the same reason the merged per-router
 config cannot be a per-route filter config. It is written to the route's
@@ -1899,7 +1905,9 @@ route enables it with an `ExtProcPerRoute` whose `overrides.processing_mode`
 is the router's effective mode (always written, so the route is explicit).
 Enabling, disabling or re-moding the plugin on a router only changes RDS;
 the Listener stays byte-identical (verified on Envoy 1.37). Editing the
-catalog entry itself changes the listeners (operator config).
+catalog entry itself only changes its ECDS resource (and its cluster when the
+service address moves), unless the edit is to its `name`, `kind`, `phase`
+or `failure_mode` ([Plugin config delivery](#plugin-config-delivery-ecds)).
 
 **WebSockets and buffering.** Header phases work on upgrades: the service
 sees the handshake request and the `101` response and can add headers to
@@ -1918,6 +1926,69 @@ the service is down; `open` lets them through.
 (`streams_started`, `streams_failed`, `failure_mode_allowed`,
 `immediate_responses_sent`, `message_timeouts`, ...), e.g.
 `http.https.ext_proc.tagger.streams_started`.
+
+### Plugin config delivery (ECDS)
+
+A plugin's filter config is not part of the listener. Each plugin filter on
+the HTTPS listeners is a `config_discovery` reference, and its config is an
+xDS extension config resource (ECDS) of the same name
+(`envoy.filters.http.wasm.<name>` / `envoy.filters.http.ext_proc.<name>`),
+served on the same ADS stream. Envoy swaps an ECDS config in place, without
+draining anything.
+
+- **ECDS only:** a new module (`path`, `url`, `sha256`), `config`, `vm_id`,
+  `root_id`, and for ext_proc `service`, `processing_mode`, `timeouts` and
+  `mutation_rules`. The listeners stay byte-identical and open connections,
+  WebSockets included, are kept. A new source or service host also changes
+  that plugin's cluster (CDS); a new default `config` or `processing_mode`
+  also changes the routes enabling the plugin (RDS).
+- **Listener change** (all connections on it drain): adding or removing a
+  catalog entry, and changing a plugin's `name`, `kind`, `phase` or
+  `failure_mode`.
+
+**No usable config.** A new listener waits for its plugins' configs
+before it serves. If a plugin's first config is rejected (or never
+arrives), a `failure_mode: closed` plugin has no config, and the routes
+enabling it answer **500** until one loads; other routes are unaffected. A
+`failure_mode: open` plugin falls back to a built-in no-op config: its
+routes pass through untouched. A rejected **edit** (Envoy NACKs it) keeps the
+plugin's previous config serving.
+
+**Remote modules.** A config naming a module Envoy does not have yet is
+refused once (a NACK, `Unable to create Wasm plugin <name>`) while Envoy
+downloads the module in the background; the old module keeps serving until
+the new one is loaded. So each new `sha256` shows one NACK and one retry in
+the logs, by design (the remote config carries
+`nack_on_code_cache_miss`: without it Envoy would accept the config and
+silently run without the plugin). On a freshly started Envoy that means the
+routes of a `failure_mode: closed` remote plugin answer 500 for about a
+second or two; use a local `path` to avoid that.
+
+**Retry.** When Envoy cannot load a wasm plugin (a module being downloaded,
+a missing module file, a failed fetch), the control plane re-sends that
+plugin's config after 1s, 2s, 4s ... up to 60s, until it loads: a module
+file mounted later heals itself. Each retry renames the wrapped extension to
+`envoy.filters.http.wasm.retry-<n>` (Envoy skips a config whose bytes it has
+seen before, even a rejected one), which changes only that plugin's ECDS
+resource. The backoff starts over when the plugin's own config changes or
+after a quiet period. The control plane logs each scheduled retry at `INFO`
+(`envoy could not load wasm plugin; retrying`). `check` always builds the
+first attempt, so after a retry (e.g. once per new remote module) the
+running control plane's `/api/state` version differs from `check`'s for the
+same input.
+
+**While a plugin fails**, Envoy also refuses any listener change (a new
+entrypoint, a front-door setting, ...) with the same error, until the
+plugin loads.
+
+**Required bootstrap extension.** On CPUs with memory protection keys
+(`pku` in `/proc/cpuinfo`), Envoy crashes (SEGFAULT) when its first V8 Wasm
+VM is created after it started serving, e.g. when the first wasm plugin is
+added to a running Envoy, or a plugin whose first config was rejected is
+fixed later. The bundled bootstrap templates create one V8 VM at startup
+(the `envoy.bootstrap.wasm` bootstrap extension). **Existing deployments must
+update their rendered bootstrap and restart Envoy** before relying on wasm
+plugins.
 
 ### Example plugins
 
@@ -2243,7 +2314,7 @@ plane's log line for it.
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `envoy_cp_snapshot_builds_total` | counter | — | Snapshot build attempts: the startup static-only build plus one per docker scan (event-driven or `RESYNC_INTERVAL`) and one per static routes file change. |
+| `envoy_cp_snapshot_builds_total` | counter | — | Snapshot build attempts: the startup static-only build plus one per docker scan (event-driven or `RESYNC_INTERVAL`), one per static routes file change and one per [plugin retry](#plugin-config-delivery-ecds). |
 | `envoy_cp_snapshot_build_failures_total` | counter | — | Build attempts that failed to build or publish (the previous snapshot stays live). |
 | `envoy_cp_snapshot_build_duration_seconds` | histogram | — | Time to build and publish one update (buckets 1 ms – 10 s). |
 | `envoy_cp_snapshot_publishes_total` | counter | `result`: `published`, `unchanged` | Successful builds: `published` pushed a changed snapshot to Envoy; `unchanged` had the same content hash and was not re-pushed (see snapshot versioning). |
@@ -2255,7 +2326,7 @@ plane's log line for it.
 | `envoy_cp_xds_streams` | gauge | `type`: `ads`, `cds`, `eds`, `lds`, `rds`, `srds`, `vhds`, `sds`, `rtds`, `ecds`, `other`, and `delta_`-prefixed variants for incremental xDS | Currently open Envoy xDS streams (Envoy with the example bootstrap opens one `ads` stream). |
 | `envoy_cp_xds_ack_total` | counter | `type`: `cluster`, `endpoint`, `listener`, `route`, `scoped_route`, `virtual_host`, `secret`, `runtime`, `extension_config`, `rate_limit_config`, `other` | Responses Envoy accepted (ACKed). See [Envoy NACK detection](#nacks). |
 | `envoy_cp_xds_nack_total` | counter | `type`: as above | Responses Envoy rejected (NACKed): the config of that type was **not** applied. |
-| `envoy_cp_xds_nacked` | gauge | `type`: as above | Envoy nodes whose latest response of that type was NACKed and not yet superseded by an ACK, i.e. nodes still running an older config. |
+| `envoy_cp_xds_nacked` | gauge | `type`: as above | Envoy nodes whose latest response of that type was NACKed and not yet superseded by an ACK, i.e. nodes still running an older config. For `extension_config` (plugin configs) only an ACK of a different version counts ([ECDS](#nacks)). |
 | `envoy_cp_docker_last_successful_scan_timestamp_seconds` | gauge | — | Unix time of the last successful full container list. Alert when it falls far behind `RESYNC_INTERVAL`. |
 | `envoy_cp_docker_events_total` | counter | `action` | Docker events received, by action: `start`, `stop`, `die`, `kill`, `restart`, `pause`, `unpause`, `create`, `destroy`, `rename`, `update`, `health_status`, `attach`, `detach`, `commit`, `copy`, `export`, `oom`, `resize`, `top`, `connect`, `disconnect`, `exec_create`, `exec_start`, `exec_die`, `exec_detach`; the `: <detail>` suffix is dropped (`health_status: unhealthy` counts as `health_status`) and anything else is `other`. |
 | `envoy_cp_static_config_reloads_total` | counter | `result`: `success`, `failure` | Static routes file reloads: `success` re-parsed changed content (or recovered from a failure); `failure` is a new reload error, the last good routes stay live. Unchanged content and a repeat of the pending error are not counted. |
@@ -2325,7 +2396,8 @@ level=ERROR msg="envoy rejected xds config (NACK)" node=envoy type=type.googleap
 ```
 
 **After a NACK.** Envoy keeps serving its last accepted config of that type.
-The control plane does **not** re-send the rejected snapshot: it holds that
+The control plane does **not** re-send the rejected snapshot (ECDS aside,
+below): it holds that
 type for that node until the next snapshot is published, then sends it at
 once (if a newer snapshot was already published by the time the NACK
 arrives, it is sent immediately). `held_until_next_snapshot=true` on the
@@ -2338,6 +2410,19 @@ a nonce the control plane still remembers; for an unknown nonce
 snapshot as before. Delta xDS needs no hold: its server treats what it sent
 as delivered, so a NACK gets no re-send. The bundled bootstraps use
 state-of-the-world ADS.
+
+**ECDS (plugin configs).** Envoy applies an ECDS response one plugin at a
+time and stops at the first it rejects, so the plugins after it are not
+updated. An ECDS NACK is therefore answered with the **same** version again
+(`resent=true` on the `ERROR` line): Envoy skips the plugin it rejected
+(it remembers its hash) and applies the others. This happens at most 64
+times per version and stream, then the type is held like the others. Since
+Envoy remembers the hash of what it rejected, an ACK of a version it NACKed
+does not mean the rejected plugin runs: that node stays NACKed (also after
+a reconnect) until it ACKs a different version, e.g. the control plane's
+[retry](#plugin-config-delivery-ecds). Each NACK names one failing plugin;
+the distinct errors NACKed for one ECDS version are all kept, joined with
+`; `.
 
 Envoy NACKs the same version again only when it is sent again (e.g. after a
 reconnect): a NACK identical to the previous one for that node and type
@@ -2355,8 +2440,9 @@ version) is ACKed.
 is the short resource type, never the node ID or error text.
 
 **Info page.** With `INFO_ENDPOINT_ENABLED`, the info page has an "Envoy
-config status" table with one row per node and resource type: the node
-(and whether it is connected), the last ACKed version and time, and the last
+config status" table with one row per node and resource type (the plugins'
+ECDS configs are type `extension_config`): the node (and whether it is
+connected), the last ACKed version and time, and the last
 NACK (rejected version, nonce, time and Envoy's error message, with secrets
 redacted as described in [Rejected routers](#info-state)). Rows whose
 latest response was NACKed are highlighted and marked `NACKED`. All values
@@ -2826,7 +2912,7 @@ service/cluster and endpoints, entrypoints, middlewares, SSO profile, source
 rejection (source, origin, kind, name, reason class and message, redacted like
 the [info page](#info-state)), all sorted, then a summary with the snapshot's
 content-hash version (the version the running control plane would publish for
-the same input). Output of the example below, with one typo in a port label:
+the same input, unless it [retried a wasm plugin](#plugin-config-delivery-ecds)). Output of the example below, with one typo in a port label:
 
 ```yaml
 # docker-compose.yml
@@ -2927,7 +3013,8 @@ empty for a subdomain-only router.
 
 `--dump json|yaml` writes the generated xDS resources: an object with the
 `version`, then `listeners`, `clusters`, `routes` and `endpoints` (and any
-other type present, e.g. `secrets`), each sorted by resource name, every
+other type present, e.g. `extension_configs`, the plugins' ECDS configs),
+each sorted by resource name, every
 resource in protojson form with its `@type`. The YAML is the same document
 re-encoded with the key order kept. The dump is byte-identical across runs for
 the same input, so it can be committed and diffed. Inline secret material
@@ -2959,7 +3046,9 @@ become static with their endpoints, the listener certificate (normally from
 the envoy-acme SDS cluster) is a throwaway self-signed one, and SDS secret
 files that do not exist on this machine (the SSO profiles' `sds_path` files
 live in the Envoy container) are replaced by placeholders, which the report
-lists. Envoy's verdict is printed, with its output on failure (exit 1):
+lists. Plugin filters get their ECDS config inline (a remote module's
+`nack_on_code_cache_miss` is turned off there, since validate mode never
+fetches). Envoy's verdict is printed, with its output on failure (exit 1):
 
 ```text
 $ envoy-control-plane check --compose docker-compose.yml --static routes.yaml --envoy-bin ./envoy
