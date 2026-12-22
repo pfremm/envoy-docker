@@ -77,7 +77,7 @@ const retryCatalog = `plugins:
 `
 
 func TestPluginRetrierAttribution(t *testing.T) {
-	cat := plugins.Parse("/etc/plugins.yaml", []byte(retryCatalog))
+	cat := plugins.Parse("/etc/plugins.yaml", []byte(retryCatalog), plugins.Options{})
 	if len(cat.Plugins) != 5 {
 		t.Fatalf("catalog: %v", cat.Invalid)
 	}
@@ -115,7 +115,7 @@ func TestPluginRetrierAttribution(t *testing.T) {
 }
 
 func TestPluginRetrierCountsEachVersionOnce(t *testing.T) {
-	cat := plugins.Parse("/etc/plugins.yaml", []byte(retryCatalog))
+	cat := plugins.Parse("/etc/plugins.yaml", []byte(retryCatalog), plugins.Options{})
 	r, timers, _, _, buf := newTestRetrier()
 	r.Attempts(cat)
 	const msg = "Unable to create Wasm plugin remote"
@@ -141,7 +141,7 @@ func TestPluginRetrierCountsEachVersionOnce(t *testing.T) {
 }
 
 func TestPluginRetrierBackoff(t *testing.T) {
-	cat := plugins.Parse("/etc/plugins.yaml", []byte(retryCatalog))
+	cat := plugins.Parse("/etc/plugins.yaml", []byte(retryCatalog), plugins.Options{})
 	r, timers, clock, notified, _ := newTestRetrier()
 	r.Attempts(cat)
 	fail := func(version string) {
@@ -185,7 +185,8 @@ func TestPluginRetrierBackoff(t *testing.T) {
 	// attempt counter.
 	before := r.Attempts(cat)["auth-x"]
 	edited := plugins.Parse("/etc/plugins.yaml", []byte(strings.Replace(retryCatalog,
-		"{name: auth-x, kind: wasm, source: {path: /p/shared.wasm.bak}}", "{name: auth-x, kind: wasm, root_id: r, source: {path: /p/shared.wasm.bak}}", 1)))
+		"{name: auth-x, kind: wasm, source: {path: /p/shared.wasm.bak}}", "{name: auth-x, kind: wasm, root_id: r, source: {path: /p/shared.wasm.bak}}", 1)), plugins.Options{})
+
 	if got := r.Attempts(edited)["auth-x"]; got != before {
 		t.Fatalf("attempt %d after a config edit, want %d", got, before)
 	}
@@ -197,12 +198,12 @@ func TestPluginRetrierBackoff(t *testing.T) {
 }
 
 func TestPluginRetrierPrunesAndStops(t *testing.T) {
-	cat := plugins.Parse("/etc/plugins.yaml", []byte(retryCatalog))
+	cat := plugins.Parse("/etc/plugins.yaml", []byte(retryCatalog), plugins.Options{})
 	r, timers, _, notified, _ := newTestRetrier()
 	r.Attempts(cat)
 	r.EnvoyNacked(resourcev3.ExtensionConfigType, "v1", "Unable to create Wasm plugin remote")
 	tm := timers.last()
-	without := plugins.Parse("/etc/plugins.yaml", []byte("plugins:\n  - {name: auth, kind: wasm, source: {path: /p/shared.wasm}}\n"))
+	without := plugins.Parse("/etc/plugins.yaml", []byte("plugins:\n  - {name: auth, kind: wasm, source: {path: /p/shared.wasm}}\n"), plugins.Options{})
 	if got := r.Attempts(without); len(got) != 0 {
 		t.Fatalf("attempts %v after removal", got)
 	}
@@ -240,7 +241,7 @@ func TestPluginRetrierPrunesAndStops(t *testing.T) {
 // TestPluginRetrierAttemptsReachTheResource: the attempts returned feed the
 // build and rename only the failed plugin's wrapped extension.
 func TestPluginRetrierAttemptsReachTheResource(t *testing.T) {
-	cat := plugins.Parse("/etc/plugins.yaml", []byte(retryCatalog))
+	cat := plugins.Parse("/etc/plugins.yaml", []byte(retryCatalog), plugins.Options{})
 	r, _, _, _, _ := newTestRetrier()
 	r.Attempts(cat)
 	r.EnvoyNacked(resourcev3.ExtensionConfigType, "v1", "Unable to create Wasm plugin remote")
@@ -258,7 +259,7 @@ func TestPluginRetrierAttemptsReachTheResource(t *testing.T) {
 // TestPluginRetrierConcurrent exercises every method concurrently with real
 // timers (run with -race).
 func TestPluginRetrierConcurrent(t *testing.T) {
-	cat := plugins.Parse("/etc/plugins.yaml", []byte(retryCatalog))
+	cat := plugins.Parse("/etc/plugins.yaml", []byte(retryCatalog), plugins.Options{})
 	var notified atomic.Int32
 	r := NewPluginRetrier(nil, func() { notified.Add(1) })
 	var wg sync.WaitGroup

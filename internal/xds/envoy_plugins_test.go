@@ -1,6 +1,7 @@
 package xds_test
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,7 +45,8 @@ func TestEnvoyValidatesPluginSnapshot(t *testing.T) {
   - name: remote
     kind: wasm
     source: {url: "https://plugins.example.com/remote.wasm", sha256: "`+strings.Repeat("0", 64)+`"}
-`))
+`), plugins.Options{})
+
 	if len(cat.Plugins) != 4 {
 		t.Fatalf("catalog: %v %v", cat.LoadErr, cat.Invalid)
 	}
@@ -70,7 +72,7 @@ func TestEnvoyValidatesPluginSnapshot(t *testing.T) {
 
 	// A module path that only exists in the Envoy container fails
 	// validation unless the check command's placeholder replaces it.
-	missing := plugins.Parse("plugins.yaml", []byte("plugins:\n  - {name: p, kind: wasm, source: {path: /nonexistent/p.wasm}}\n"))
+	missing := plugins.Parse("plugins.yaml", []byte("plugins:\n  - {name: p, kind: wasm, source: {path: /nonexistent/p.wasm}}\n"), plugins.Options{})
 	snap, err = xds.BuildSnapshotForConfig("1", model.HTTPConfiguration{Routes: map[string]model.Route{"a": route("a", model.PluginMiddleware{Name: "p"})}},
 		xds.Config{BaseDomain: "example.com", HTTPPort: 18080, HTTPSPort: 18443, CertSecretName: "cert", ACMESDSClusterName: "acme", Plugins: missing})
 	if err != nil {
@@ -125,7 +127,8 @@ func TestEnvoyValidatesExtProcSnapshot(t *testing.T) {
     phase: post_auth
     service: {address: "10.0.0.7:9443", tls: true, server_name: proc.internal}
     mutation_rules: {headers: false}
-`))
+`), plugins.Options{})
+
 	if len(cat.Plugins) != 4 {
 		t.Fatalf("catalog: %v %v", cat.LoadErr, cat.Invalid)
 	}
@@ -173,7 +176,8 @@ func TestEnvoyValidatesPluginDefaultsAndRetryNames(t *testing.T) {
   - name: remote
     kind: wasm
     source: {url: "https://plugins.example.com/remote.wasm", sha256: "`+strings.Repeat("0", 64)+`"}
-`))
+`), plugins.Options{})
+
 	if len(cat.Plugins) != 3 {
 		t.Fatalf("catalog: %v", cat.Invalid)
 	}
@@ -237,4 +241,59 @@ func TestEnvoyValidatesPluginDefaultsAndRetryNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	runEnvoyValidate(t, envoyBin, t.TempDir(), noop)
+}
+
+// TestEnvoyValidatesDynamicModuleSnapshot renders dynamic_module plugins
+// (failing closed and open, in two phases, sharing a library) next to a
+// wasm plugin, with routers enabling them with and without a config
+// override, and runs `envoy --mode validate` on it. The library does not
+// exist here: xds.EnvoyValidate never loads native code, it validates the
+// config with a no-op filter in each module's place and reports them.
+// Same environment as TestEnvoyValidatesHTTPSStaticRoutes.
+func TestEnvoyValidatesDynamicModuleSnapshot(t *testing.T) {
+	envoyBin := os.Getenv("ENVOY_BIN")
+	if envoyBin == "" {
+		t.Skip("ENVOY_BIN not set")
+	}
+	dir := t.TempDir()
+	module := filepath.Join(dir, "plugin.wasm")
+	if err := os.WriteFile(module, xds.PlaceholderWasmModule, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cat := plugins.Parse("plugins.yaml", []byte(`plugins:
+  - {name: banner, kind: dynamic_module, module: nonexistent_header, envoy_version: "1.37.0", config: {header: x-a, value: b}}
+  - {name: tagger, kind: dynamic_module, module: nonexistent_header, envoy_version: "1.37.0", filter_name: tag, phase: pre_auth, failure_mode: open}
+  - {name: late, kind: wasm, source: {path: `+module+`}}
+`), plugins.Options{EnvoyVersion: "1.37.0"})
+	if len(cat.Plugins) != 3 {
+		t.Fatalf("catalog: %v %v", cat.LoadErr, cat.Invalid)
+	}
+	route := func(name string, plugs ...model.PluginMiddleware) model.Route {
+		r := model.Route{Subdomain: name, RouterName: name, Source: model.SourceDocker, Endpoints: []model.Endpoint{{Address: "127.0.0.1", Port: 1}}}
+		for i := range plugs {
+			r.Middlewares = append(r.Middlewares, model.Middleware{Name: name + plugs[i].Name, Plugin: &plugs[i]})
+		}
+		return r
+	}
+	snap, err := xds.BuildSnapshotForConfig("1", model.HTTPConfiguration{Routes: map[string]model.Route{
+		"a":     route("a", model.PluginMiddleware{Name: "banner", Config: `{"value":"route"}`}, model.PluginMiddleware{Name: "late"}),
+		"b":     route("b", model.PluginMiddleware{Name: "tagger"}, model.PluginMiddleware{Name: "banner"}),
+		"plain": route("plain"),
+	}}, xds.Config{
+		BaseDomain: "example.com", HTTPPort: envPort(t, "ENVOY_VALIDATE_HTTP_PORT", 18080), HTTPSPort: envPort(t, "ENVOY_VALIDATE_HTTPS_PORT", 18443),
+		CertSecretName: "cert", ACMESDSClusterName: "acme", Plugins: cat,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := xds.EnvoyValidate(context.Background(), envoyBin, dir, snap, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Passed {
+		t.Fatalf("envoy rejected the dynamic module snapshot:\n%s", res.Output)
+	}
+	if got := strings.Join(res.DynamicModules, ","); got != "banner (libnonexistent_header.so),tagger (libnonexistent_header.so)" {
+		t.Errorf("DynamicModules = %s", got)
+	}
 }

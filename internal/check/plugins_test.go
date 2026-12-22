@@ -9,9 +9,9 @@ import (
 )
 
 // TestCheckPlugins: a router using an undeclared plugin is rejected (only
-// it), invalid catalog entries are reported as errors, and with
-// --envoy-bin the local module path (absent here) is validated with a
-// placeholder module.
+// it), invalid catalog entries are reported as errors (a dynamic module
+// without ENVOY_VERSION), and with --envoy-bin the local module path
+// (absent here) is validated with a placeholder module.
 func TestCheckPlugins(t *testing.T) {
 	args := []string{"--compose", td("compose-plugins.yml"), "--plugins", td("plugins.yaml")}
 	if bin := os.Getenv("ENVOY_BIN"); bin != "" {
@@ -23,8 +23,8 @@ func TestCheckPlugins(t *testing.T) {
 	}
 	mustContain(t, "report", r.stdout,
 		"Accepted routes (2):", "app.example.com", "plain.example.com",
-		"Rejected (2):", "other", "testdata/plugins.yaml[1]", `plugin "not-in-catalog" is not declared in the plugin catalog`,
-		`plugins: entry "later" is invalid: kind "dynamic_module" is not yet supported`,
+		"Rejected (3):", "other", "banner", "testdata/plugins.yaml[1]", `plugin "not-in-catalog" is not declared in the plugin catalog`,
+		`plugins: entry "later" is invalid: a "dynamic_module" plugin requires ENVOY_VERSION (the exact version of the Envoy this control plane configures`,
 	)
 	if os.Getenv("ENVOY_BIN") != "" {
 		mustContain(t, "report", r.stdout, "Plugin modules not present here, validated with a do-nothing placeholder module: /etc/envoy/plugins/wasm_header.wasm", "passed")
@@ -35,7 +35,71 @@ func TestCheckPlugins(t *testing.T) {
 	if r.code != ExitRejected {
 		t.Fatalf("no catalog: exit %d", r.code)
 	}
-	mustContain(t, "report", r.stdout, "Rejected (2):", "PLUGINS_CONFIG_PATH is not set")
+	mustContain(t, "report", r.stdout, "Rejected (3):", "PLUGINS_CONFIG_PATH is not set")
+}
+
+// TestCheckDynamicModule: with --envoy-version (or ENVOY_VERSION) the
+// dynamic module entry is valid and its router accepted; --envoy-bin
+// validates it with a no-op filter in its place and says so; a version the
+// module was not built for rejects it.
+func TestCheckDynamicModule(t *testing.T) {
+	args := []string{"--compose", td("compose-plugins.yml"), "--plugins", td("plugins.yaml"), "--envoy-version", "v1.37.0"}
+	envoyBin := os.Getenv("ENVOY_BIN")
+	if envoyBin != "" {
+		args = append(args, "--envoy-bin", envoyBin)
+	}
+	// The flag overrides an invalid ENVOY_VERSION.
+	r := run(t, map[string]string{"ENVOY_BIN": "", "ENVOY_VERSION": "v1.37-latest"}, args...)
+	if r.code != ExitRejected {
+		t.Fatalf("exit %d, want 1 (the undeclared plugin):\n%s%s", r.code, r.stdout, r.stderr)
+	}
+	mustContain(t, "report", r.stdout, "Accepted routes (3):", "banner.example.com", "Rejected (1):", "not-in-catalog")
+	if strings.Contains(r.stdout, `entry "later"`) {
+		t.Errorf("later reported invalid:\n%s", r.stdout)
+	}
+	if envoyBin != "" {
+		mustContain(t, "report", r.stdout,
+			"Dynamic modules NOT validated (check never loads native code; validated with a do-nothing filter in their place): later (libheader.so)",
+			"passed")
+		jr := run(t, map[string]string{"ENVOY_BIN": "", "ENVOY_VERSION": "1.37.0"}, "--compose", td("compose-plugins.yml"), "--plugins", td("plugins.yaml"), "--envoy-bin", envoyBin, "--report", "json")
+		var doc struct {
+			EnvoyValidate struct {
+				Passed                    bool     `json:"passed"`
+				UnvalidatedDynamicModules []string `json:"unvalidated_dynamic_modules"`
+			} `json:"envoy_validate"`
+		}
+		if err := json.Unmarshal([]byte(jr.stdout), &doc); err != nil {
+			t.Fatalf("json report: %v\n%s", err, jr.stdout)
+		}
+		if !doc.EnvoyValidate.Passed || !reflect.DeepEqual(doc.EnvoyValidate.UnvalidatedDynamicModules, []string{"later (libheader.so)"}) {
+			t.Errorf("json envoy_validate = %+v\n%s", doc.EnvoyValidate, jr.stdout)
+		}
+	}
+
+	// Another Envoy version rejects the entry (and its router).
+	r = run(t, map[string]string{"ENVOY_VERSION": "1.37.11"}, "--compose", td("compose-plugins.yml"), "--plugins", td("plugins.yaml"))
+	mustContain(t, "report", r.stdout, "Rejected (3):", "envoy_version 1.37.0 does not match ENVOY_VERSION 1.37.11", "rebuild the module against Envoy 1.37.11's SDK")
+
+	// The dump carries the module's ECDS resource.
+	r = run(t, nil, "--compose", td("compose-plugins.yml"), "--plugins", td("plugins.yaml"), "--envoy-version", "1.37.0", "--dump", "json")
+	mustContain(t, "dump", r.stdout, `"envoy.filters.http.dynamic_modules.later"`, `"envoy-control-plane.dynamic_modules"`, "DynamicModuleFilter")
+}
+
+// TestCheckEnvoyVersionUsage: an inexact --envoy-version is a usage error,
+// an inexact ENVOY_VERSION a config error.
+func TestCheckEnvoyVersionUsage(t *testing.T) {
+	for _, v := range []string{"1.37", "v1.37-latest", ""} {
+		r := run(t, nil, "--compose", td("compose-plugins.yml"), "--envoy-version", v)
+		if r.code != ExitError || !strings.Contains(r.stderr, "--envoy-version") || !strings.Contains(r.stderr, "exact") || !strings.Contains(r.stderr, "Usage:") {
+			t.Errorf("--envoy-version %q: exit %d\n%s", v, r.code, r.stderr)
+		}
+	}
+	r := run(t, map[string]string{"ENVOY_VERSION": "1.37"}, "--compose", td("compose-plugins.yml"))
+	if r.code != ExitError || !strings.Contains(r.stderr, "ENVOY_VERSION") {
+		t.Errorf("ENVOY_VERSION=1.37: exit %d\n%s", r.code, r.stderr)
+	}
+	r = run(t, nil, "--help")
+	mustContain(t, "usage", r.stdout, "--envoy-version X.Y.Z")
 }
 
 // TestCheckDumpExtensionConfigs: the dump lists the plugins' ECDS

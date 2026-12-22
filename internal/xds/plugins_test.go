@@ -44,7 +44,8 @@ func testPluginCatalog(t *testing.T) *plugins.Config {
     source: {path: /etc/envoy/plugins/mid.wasm}
   - name: later
     kind: dynamic_module
-`))
+`), plugins.Options{})
+
 	if c.LoadErr != nil || len(c.Plugins) != 3 {
 		t.Fatalf("catalog: %v %v", c.LoadErr, c.Invalid)
 	}
@@ -87,7 +88,7 @@ func wasmOfAttempt(t *testing.T, snap cachev3.ResourceSnapshot, plugin string, a
 	if err := extensionConfig(t, snap, name).GetTypedConfig().UnmarshalTo(ewm); err != nil {
 		t.Fatalf("%s is not a match_delegate wrapper: %v", name, err)
 	}
-	if ewm.GetExtensionConfig().GetName() != wasmInnerName(attempt) || ewm.XdsMatcher != nil || ewm.Matcher != nil {
+	if ewm.GetExtensionConfig().GetName() != innerExtensionName(wasmFilterBaseName, attempt) || ewm.XdsMatcher != nil || ewm.Matcher != nil {
 		t.Fatalf("%s wrapper = %v", name, ewm)
 	}
 	w := &wasmfilterv3.Wasm{}
@@ -113,7 +114,7 @@ func TestPluginFiltersInstalledOncePerPhaseDisabled(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("plugin slots:\n got %v\nwant %v\n(all %v)", got, want, names)
 	}
-	// Exactly once each; the unsupported kind is not installed.
+	// Exactly once each; the invalid entry is not installed.
 	n := 0
 	for _, name := range names {
 		if strings.HasPrefix(name, pluginFilterPrefix) {
@@ -255,7 +256,7 @@ func TestPluginRoutesRejectedIndividually(t *testing.T) {
 		t.Errorf("records:\n%s\nwant:\n%s", got, want)
 	}
 	for _, r := range obs.records {
-		want := map[string]string{"unknown": `plugin "nope" is not declared in the plugin catalog`, "invalid": `plugin "later" is invalid in the catalog: kind "dynamic_module" is not yet supported`}[r.Name]
+		want := map[string]string{"unknown": `plugin "nope" is not declared in the plugin catalog`, "invalid": `plugin "later" is invalid in the catalog: module is required`}[r.Name]
 		if !strings.Contains(r.Message, want) {
 			t.Errorf("%s message = %q, want %q", r.Name, r.Message, want)
 		}

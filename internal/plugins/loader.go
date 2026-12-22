@@ -11,11 +11,11 @@ import (
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 )
 
-// Load reads and validates the plugin catalog. An empty path returns
+// Load reads and validates the plugin catalog against opts. An empty path returns
 // (nil, nil): no catalog. A file-level failure (unreadable, not YAML,
 // unknown top-level keys) is returned both as the error and in
 // Config.LoadErr.
-func Load(path string) (*Config, error) {
+func Load(path string, opts Options) (*Config, error) {
 	if path == "" {
 		return nil, nil
 	}
@@ -24,7 +24,7 @@ func Load(path string) (*Config, error) {
 		err = fmt.Errorf("reading plugin catalog %s: %w", path, err)
 		return &Config{Path: path, LoadErr: err}, err
 	}
-	cfg := Parse(path, data)
+	cfg := Parse(path, data, opts)
 	return cfg, cfg.LoadErr
 }
 
@@ -43,6 +43,7 @@ func Load(path string) (*Config, error) {
 // has a LoadErr.
 type Loader struct {
 	path   string
+	opts   Options
 	logger *slog.Logger
 
 	lastData []byte
@@ -54,13 +55,14 @@ type Loader struct {
 	fileErr error
 }
 
-// NewLoader returns a Loader for path. An empty path yields a Loader whose
-// Current is always nil (no catalog).
-func NewLoader(path string, logger *slog.Logger) *Loader {
+// NewLoader returns a Loader for path, validating the catalog against
+// opts. An empty path yields a Loader whose Current is always nil (no
+// catalog).
+func NewLoader(path string, opts Options, logger *slog.Logger) *Loader {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Loader{path: path, logger: logger}
+	return &Loader{path: path, opts: opts, logger: logger}
 }
 
 // Path returns the catalog path ("" when there is none).
@@ -93,7 +95,7 @@ func (l *Loader) Current() *Config {
 		return l.good
 	}
 	l.lastErr, l.lastData = "", data
-	cfg := Parse(l.path, data)
+	cfg := Parse(l.path, data, l.opts)
 	if cfg.LoadErr != nil {
 		l.logger.Error("plugin catalog failed to parse", "path", l.path, "error", cfg.LoadErr, "keeping_last_good", l.good != nil)
 		return l.fail(cfg.LoadErr)

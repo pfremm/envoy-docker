@@ -57,9 +57,9 @@ type Inputs struct {
 	// that failed to (re)load (plugins.Loader.FileRejection).
 	Plugins     *plugins.Config
 	PluginsFile *model.Rejection
-	// PluginAttempts is each wasm plugin's retry attempt
-	// (xds.PluginRetrier.Attempts; nil: every plugin at attempt 0, as
-	// the check command builds).
+	// PluginAttempts is each wasm and dynamic_module plugin's retry
+	// attempt (xds.PluginRetrier.Attempts; nil: every plugin at attempt 0,
+	// as the check command builds).
 	PluginAttempts map[string]int
 }
 

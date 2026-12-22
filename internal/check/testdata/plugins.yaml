@@ -5,6 +5,9 @@ plugins:
     config: {header: x-plugin-test, value: default}
   - name: later
     kind: dynamic_module
+    module: header
+    envoy_version: "1.37.0"
+    config: {header: x-banner, value: default}
   - name: ext-proc-header
     kind: ext_proc
     service: {address: "ext-proc:9000"}

@@ -75,6 +75,9 @@ Flags:
   --static PATH           static routes YAML (overrides STATIC_CONFIG_PATH)
   --sso PATH              SSO profiles YAML (overrides SSO_CONFIG_PATH)
   --plugins PATH          plugin catalog YAML (overrides PLUGINS_CONFIG_PATH)
+  --envoy-version X.Y.Z   exact version of the Envoy the config is for
+                          (overrides ENVOY_VERSION); dynamic_module plugins
+                          require it
   --compose PATH          docker-compose file; repeat to merge files like
                           docker compose -f a -f b
   --compose-project NAME  compose project name for generated container names
@@ -86,7 +89,9 @@ Flags:
   --dump-file PATH        where to write the dump (default "-": stdout; the
                           report then goes to stderr)
   --envoy-bin PATH        also run "envoy --mode validate" on the generated
-                          config (default $ENVOY_BIN)
+                          config (default $ENVOY_BIN); dynamic_module
+                          plugins are validated with a do-nothing filter in
+                          their place (check never loads native code)
   --envoy-timeout DUR     time limit for envoy --mode validate (default 60s)
   --report text|json      report format (default text)
   -v, --verbose           log discovery and build details to stderr
@@ -109,6 +114,7 @@ func (l *stringList) Set(v string) error { *l = append(*l, v); return nil }
 type options struct {
 	static, sso    *string
 	plugins        *string
+	envoyVersion   *string
 	composeFiles   stringList
 	composeProject string
 	docker         bool
@@ -139,6 +145,9 @@ func Run(args []string, stdout, stderr io.Writer, lookup compose.LookupFunc) int
 	cfg, err := config.LoadFrom(func(k string) string {
 		if serverOnlyEnv[k] {
 			return ""
+		}
+		if k == "ENVOY_VERSION" && opts.envoyVersion != nil {
+			return *opts.envoyVersion
 		}
 		v, _ := lookup(k)
 		return v
@@ -196,12 +205,12 @@ func Run(args []string, stdout, stderr io.Writer, lookup compose.LookupFunc) int
 	}
 
 	// The same discovery and build as the running control plane, with
-	// every wasm plugin at retry attempt 0: once the control plane retried
+	// every plugin at retry attempt 0: once the control plane retried
 	// a plugin Envoy could not load (e.g. once per new remote module), its
 	// /api/state version differs from this one.
 	discovered := dockerwatch.Discover(containers, cfg.DockerNetwork, logger)
 	ssoCfg := sso.NewLoader(cfg.SSOConfigPath, logger).Current()
-	pluginCfg := plugins.NewLoader(cfg.PluginsConfigPath, logger).Current()
+	pluginCfg := plugins.NewLoader(cfg.PluginsConfigPath, plugins.Options{EnvoyVersion: cfg.EnvoyVersion}, logger).Current()
 	res, err := pipeline.Build(pipeline.SnapshotConfig(&cfg, logger), pipeline.Inputs{
 		Docker:         discovered,
 		StaticRoutes:   staticRoutes,
@@ -266,10 +275,11 @@ func parseFlags(args []string, stdout, stderr io.Writer, lookup compose.LookupFu
 	var opts options
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var static, ssoPath, pluginsPath string
+	var static, ssoPath, pluginsPath, envoyVersion string
 	fs.StringVar(&static, "static", "", "")
 	fs.StringVar(&ssoPath, "sso", "", "")
 	fs.StringVar(&pluginsPath, "plugins", "", "")
+	fs.StringVar(&envoyVersion, "envoy-version", "", "")
 	fs.Var(&opts.composeFiles, "compose", "")
 	fs.StringVar(&opts.composeProject, "compose-project", "", "")
 	fs.BoolVar(&opts.docker, "docker", false, "")
@@ -304,8 +314,17 @@ func parseFlags(args []string, stdout, stderr io.Writer, lookup compose.LookupFu
 			opts.sso = &ssoPath
 		case "plugins":
 			opts.plugins = &pluginsPath
+		case "envoy-version":
+			opts.envoyVersion = &envoyVersion
 		}
 	})
+	if opts.envoyVersion != nil {
+		v, err := plugins.ParseEnvoyVersion(envoyVersion)
+		if err != nil {
+			return usageErr("--envoy-version: %v", err)
+		}
+		opts.envoyVersion = &v
+	}
 	switch opts.dump {
 	case "", "json", "yaml":
 	default:
@@ -389,6 +408,11 @@ type EnvoyResult struct {
 	// the config that do not exist here, validated with a do-nothing
 	// placeholder module.
 	PlaceholderPlugins []string `json:"placeholder_plugins,omitempty"`
+	// UnvalidatedDynamicModules are the dynamic_module plugins, as
+	// "<plugin> (lib<module>.so)": Envoy validated the config with a
+	// do-nothing filter in their place, never loading (or validating) the
+	// native modules themselves.
+	UnvalidatedDynamicModules []string `json:"unvalidated_dynamic_modules,omitempty"`
 	// Output is Envoy's output (only kept when it failed).
 	Output string `json:"output,omitempty"`
 }
@@ -403,7 +427,8 @@ func validateWithEnvoy(bin string, timeout time.Duration, res pipeline.Result) (
 	defer cancel()
 	// The SSO secrets' sds_path files and the plugin catalog's local Wasm
 	// modules live in the Envoy container, not here: missing ones are
-	// replaced by placeholders.
+	// replaced by placeholders. Dynamic modules are never loaded here
+	// (xds.StaticBootstrap replaces them).
 	var placeholders, pluginPlaceholders []string
 	var placeholderErr error
 	v, err := xds.EnvoyValidate(ctx, bin, dir, res.Snapshot, func(b *bootstrapv3.Bootstrap) {
@@ -418,7 +443,7 @@ func validateWithEnvoy(bin string, timeout time.Duration, res pipeline.Result) (
 	if err != nil {
 		return nil, err
 	}
-	out := &EnvoyResult{Binary: bin, Passed: v.Passed, PlaceholderSecrets: placeholders, PlaceholderPlugins: pluginPlaceholders}
+	out := &EnvoyResult{Binary: bin, Passed: v.Passed, PlaceholderSecrets: placeholders, PlaceholderPlugins: pluginPlaceholders, UnvalidatedDynamicModules: v.DynamicModules}
 	if !v.Passed {
 		out.Output = strings.TrimSpace(string(v.Output))
 	}

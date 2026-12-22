@@ -19,7 +19,7 @@ func TestLoaderReloadKeepsLastGood(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	l := NewLoader(path, quietLogger())
+	l := NewLoader(path, Options{}, quietLogger())
 
 	// Missing at startup: a LoadErr config and a file record.
 	c := l.Current()
@@ -78,11 +78,28 @@ func TestLoaderReloadKeepsLastGood(t *testing.T) {
 }
 
 func TestLoaderNoPath(t *testing.T) {
-	l := NewLoader("", nil)
+	l := NewLoader("", Options{}, nil)
 	if l.Current() != nil || l.FileRejection() != nil {
 		t.Error("empty path loaded something")
 	}
-	if c, err := Load(""); c != nil || err != nil {
+	if c, err := Load("", Options{}); c != nil || err != nil {
 		t.Error("Load(\"\") not nil")
+	}
+}
+
+// TestLoaderPassesOptions: the loader validates against its Options.
+func TestLoaderPassesOptions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "plugins.yaml")
+	if err := os.WriteFile(path, []byte("plugins:\n  - {name: d, kind: dynamic_module, module: header, envoy_version: \"1.37.0\"}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if c := NewLoader(path, Options{EnvoyVersion: "1.37.0"}, quietLogger()).Current(); len(c.Plugins) != 1 {
+		t.Errorf("with ENVOY_VERSION: invalid %v", c.Invalid)
+	}
+	if c := NewLoader(path, Options{}, quietLogger()).Current(); c.Invalid["d"] == nil || !strings.Contains(c.Invalid["d"].Error(), "requires ENVOY_VERSION") {
+		t.Errorf("without ENVOY_VERSION: %v", c.Invalid)
+	}
+	if c, err := Load(path, Options{EnvoyVersion: "1.37.1"}); err != nil || c.Invalid["d"] == nil {
+		t.Errorf("Load with another version: %v, %v", c.Invalid, err)
 	}
 }

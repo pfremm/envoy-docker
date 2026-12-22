@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	bootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
@@ -24,6 +25,8 @@ import (
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	matchingv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/common/matching/v3"
+	dynamicmodulefilterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/dynamic_modules/v3"
+	headermutationv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/header_mutation/v3"
 	wasmfilterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/wasm/v3"
 	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
@@ -44,8 +47,9 @@ import (
 // exist outside the real deployment). Other SDS references (the SSO
 // secrets' sds_path files) are kept as they are. HTTP filters whose config
 // is discovered (the plugins' ECDS references) get their ECDS resource's
-// config inline (inlineDiscoveredConfig). It also returns the sorted,
-// distinct listener certificate secret names certSDS must define.
+// config inline (inlineDiscoveredConfig), with every dynamic module
+// replaced by a no-op filter. It also returns the sorted, distinct
+// listener certificate secret names certSDS must define.
 func StaticBootstrap(snap cachev3.ResourceSnapshot, certSDS string) (*bootstrapv3.Bootstrap, []string, error) {
 	routes := snap.GetResources(resourcev3.RouteType)
 	extensions := snap.GetResources(resourcev3.ExtensionConfigType)
@@ -144,8 +148,17 @@ func StaticBootstrap(snap cachev3.ResourceSnapshot, certSDS string) (*bootstrapv
 // bootstrap. A wasm plugin's vm_config.nack_on_code_cache_miss is cleared:
 // it makes Envoy reject any remote module not in its code cache yet, which
 // in validate mode (no fetch ever happens) is every remote module.
+//
+// A dynamic module's filter is always replaced by an empty header_mutation
+// filter (in its match_delegate wrapper): validate mode would dlopen the
+// operator's native library on the machine running the validation, running
+// its code there, or fail because it is not installed there. The module
+// itself is therefore never validated (see DynamicModulePlugins).
 func inlineDiscoveredConfig(ec *corev3.TypedExtensionConfig) (*anypb.Any, error) {
 	cfg := proto.Clone(ec.GetTypedConfig()).(*anypb.Any)
+	if cfg.MessageIs(&dynamicmodulefilterv3.DynamicModuleFilter{}) {
+		return mustAny(&headermutationv3.HeaderMutation{}), nil
+	}
 	if !cfg.MessageIs(&matchingv3.ExtensionWithMatcher{}) {
 		return cfg, nil
 	}
@@ -154,6 +167,10 @@ func inlineDiscoveredConfig(ec *corev3.TypedExtensionConfig) (*anypb.Any, error)
 		return nil, err
 	}
 	inner := ewm.GetExtensionConfig().GetTypedConfig()
+	if inner.MessageIs(&dynamicmodulefilterv3.DynamicModuleFilter{}) {
+		ewm.ExtensionConfig = &corev3.TypedExtensionConfig{Name: noopFilterName, TypedConfig: mustAny(&headermutationv3.HeaderMutation{})}
+		return mustAny(ewm), nil
+	}
 	if !inner.MessageIs(&wasmfilterv3.Wasm{}) {
 		return cfg, nil
 	}
@@ -166,6 +183,34 @@ func inlineDiscoveredConfig(ec *corev3.TypedExtensionConfig) (*anypb.Any, error)
 	}
 	ewm.ExtensionConfig.TypedConfig = mustAny(w)
 	return mustAny(ewm), nil
+}
+
+// DynamicModulePlugins lists the dynamic modules of snap's ECDS resources,
+// as "<plugin> (lib<module>.so)" sorted by plugin: what StaticBootstrap
+// replaces by a no-op filter, so validating it never validates them.
+func DynamicModulePlugins(snap cachev3.ResourceSnapshot) []string {
+	extensions := snap.GetResources(resourcev3.ExtensionConfigType)
+	var out []string
+	for _, name := range sortedResourceNames(extensions) {
+		ec, ok := extensions[name].(*corev3.TypedExtensionConfig)
+		if !ok {
+			continue
+		}
+		cfg := ec.GetTypedConfig()
+		if cfg.MessageIs(&matchingv3.ExtensionWithMatcher{}) {
+			ewm := &matchingv3.ExtensionWithMatcher{}
+			if err := cfg.UnmarshalTo(ewm); err != nil {
+				continue
+			}
+			cfg = ewm.GetExtensionConfig().GetTypedConfig()
+		}
+		dm := &dynamicmodulefilterv3.DynamicModuleFilter{}
+		if !cfg.MessageIs(dm) || cfg.UnmarshalTo(dm) != nil {
+			continue
+		}
+		out = append(out, fmt.Sprintf("%s (lib%s.so)", strings.TrimPrefix(name, dynamicModuleFilterPrefix), dm.GetDynamicModuleConfig().GetName()))
+	}
+	return out
 }
 
 func sortedResourceNames[R any](m map[string]R) []string {
@@ -244,13 +289,18 @@ type EnvoyValidation struct {
 	Output []byte
 	// BootstrapPath is the bootstrap file Envoy validated.
 	BootstrapPath string
+	// DynamicModules are the dynamic module plugins validated with a no-op
+	// filter in their place (DynamicModulePlugins): their native code was
+	// neither loaded nor validated.
+	DynamicModules []string
 }
 
 // EnvoyValidate writes snap as a static bootstrap (StaticBootstrap) to
 // dir/bootstrap.json, with the listener certificate SDS file dir/cert.yaml
 // pointing at dir/tls.crt and dir/tls.key (a self-signed pair is generated
 // unless tls.crt already exists), and runs `envoyBin --mode validate` on
-// it. A non-nil mutate edits the bootstrap before it is written. The error
+// it. Dynamic modules are never loaded (see inlineDiscoveredConfig). A
+// non-nil mutate edits the bootstrap before it is written. The error
 // is for everything but Envoy's verdict: the files could not be written,
 // the binary could not run, or ctx expired.
 func EnvoyValidate(ctx context.Context, envoyBin, dir string, snap cachev3.ResourceSnapshot, mutate func(*bootstrapv3.Bootstrap)) (EnvoyValidation, error) {
@@ -282,7 +332,7 @@ func EnvoyValidate(ctx context.Context, envoyBin, dir string, snap cachev3.Resou
 	if err != nil {
 		return EnvoyValidation{}, fmt.Errorf("marshalling the bootstrap: %w", err)
 	}
-	res := EnvoyValidation{BootstrapPath: filepath.Join(dir, "bootstrap.json")}
+	res := EnvoyValidation{BootstrapPath: filepath.Join(dir, "bootstrap.json"), DynamicModules: DynamicModulePlugins(snap)}
 	if err := os.WriteFile(res.BootstrapPath, out, 0o644); err != nil {
 		return EnvoyValidation{}, err
 	}

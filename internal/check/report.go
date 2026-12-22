@@ -268,6 +268,9 @@ func (r *Report) writeText(w io.Writer) error {
 		if len(ev.PlaceholderPlugins) > 0 {
 			fmt.Fprintf(&b, "\nPlugin modules not present here, validated with a do-nothing placeholder module: %s\n", strings.Join(ev.PlaceholderPlugins, ", "))
 		}
+		if len(ev.UnvalidatedDynamicModules) > 0 {
+			fmt.Fprintf(&b, "\nDynamic modules NOT validated (check never loads native code; validated with a do-nothing filter in their place): %s\n", strings.Join(ev.UnvalidatedDynamicModules, ", "))
+		}
 		if ev.Passed {
 			fmt.Fprintf(&b, "\nEnvoy validation (%s): passed\n", ev.Binary)
 		} else {

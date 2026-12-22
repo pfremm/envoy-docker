@@ -8,11 +8,12 @@ import (
 
 func pluginView() View {
 	return View{
-		Settings: Settings{PluginsConfigPath: "/etc/envoy-cp/plugins.yaml"},
+		Settings: Settings{PluginsConfigPath: "/etc/envoy-cp/plugins.yaml", EnvoyVersion: "1.37.0"},
 		Plugins: []Plugin{
 			{Name: "header", Kind: "wasm", Phase: "pre_router", FailureMode: "closed", Source: "/etc/envoy/plugins/header.wasm", VMID: "header", Routers: 2},
 			{Name: "remote", Kind: "wasm", Phase: "pre_auth", FailureMode: "open", Source: "https://plugins.example.com/remote.wasm",
 				SHA256: strings.Repeat("ab", 32), VMID: "shared", Routers: 0},
+			{Name: "zbanner", Kind: "dynamic_module", Phase: "pre_router", FailureMode: "open", Source: "libheader.so", Routers: 1},
 		},
 	}
 }
@@ -28,8 +29,11 @@ func TestState_JSONListsPlugins(t *testing.T) {
 	if got := doc["settings"].(map[string]any)["plugins_config_path"]; got != "/etc/envoy-cp/plugins.yaml" {
 		t.Errorf("plugins_config_path = %v", got)
 	}
+	if got := doc["settings"].(map[string]any)["envoy_version"]; got != "1.37.0" {
+		t.Errorf("envoy_version = %v", got)
+	}
 	plugs := doc["plugins"].([]any)
-	if len(plugs) != 2 {
+	if len(plugs) != 3 {
 		t.Fatalf("plugins = %v", plugs)
 	}
 	first := plugs[0].(map[string]any)
@@ -40,6 +44,22 @@ func TestState_JSONListsPlugins(t *testing.T) {
 	second := plugs[1].(map[string]any)
 	if second["phase"] != "pre_auth" || second["failure_mode"] != "open" || second["vm_id"] != "shared" || second["sha256"] != strings.Repeat("ab", 32) {
 		t.Errorf("second plugin = %v", second)
+	}
+	third := plugs[2].(map[string]any)
+	if third["kind"] != "dynamic_module" || third["source"] != "libheader.so" || third["vm_id"] != "" || third["sha256"] != "" {
+		t.Errorf("dynamic module plugin = %v", third)
+	}
+}
+
+func TestState_JSONEnvoyVersionUnset(t *testing.T) {
+	s := New()
+	s.Update(View{})
+	var doc map[string]any
+	if err := json.Unmarshal(get(t, s, "GET", "/api/state").Body.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := doc["settings"].(map[string]any)["envoy_version"]; !ok || got != "" {
+		t.Errorf("envoy_version = %v (present %v), want \"\"", got, ok)
 	}
 }
 
@@ -57,7 +77,7 @@ func TestHandler_RendersPlugins(t *testing.T) {
 	s.Update(pluginView())
 	body := get(t, s, "GET", "/").Body.String()
 	for _, want := range []string{
-		"<h2>Plugins (2)</h2>",
+		"<h2>Plugins (3)</h2>", "<code>libheader.so</code>", "<dt>Envoy version</dt><dd>1.37.0</dd>",
 		"<th>Name</th><th>Kind</th><th>Phase</th><th>Failure mode</th><th>Source</th><th>VM id</th><th>Routers</th>",
 		"<code>header</code>", "/etc/envoy/plugins/header.wasm", "https://plugins.example.com/remote.wasm",
 		"sha256 " + strings.Repeat("ab", 32), "/etc/envoy-cp/plugins.yaml",

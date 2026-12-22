@@ -17,7 +17,7 @@ import (
 
 const (
 	// pluginRetryBaseDelay and pluginRetryMaxDelay bound the backoff
-	// between rebuilds retrying a failed wasm plugin.
+	// between rebuilds retrying a failed plugin.
 	pluginRetryBaseDelay = time.Second
 	pluginRetryMaxDelay  = 60 * time.Second
 	// pluginRetryResetAfter: a failure more than its delay plus this
@@ -31,25 +31,37 @@ const (
 	// (PluginConfig.name, the plugin name) and a local module path.
 	wasmPluginErrorPrefix  = "Unable to create Wasm plugin "
 	invalidPathErrorPrefix = "Invalid path: "
+	// Envoy's error for a dynamic module it could not load names the
+	// library (lib<module>.so) next to this text.
+	moduleNotFoundError = "not found in any search path"
 )
 
-// PluginRetrier re-sends the configs of wasm plugins Envoy failed to load.
+// PluginRetrier re-sends the configs of wasm and dynamic_module plugins
+// Envoy failed to load.
 //
-// Envoy cannot load a plugin when its local module file is missing
+// Envoy cannot load a wasm plugin when its local module file is missing
 // ("Invalid path: <path>"), or when a remote module is not in its code
 // cache yet ("Unable to create Wasm plugin <name>": with
 // nack_on_code_cache_miss it then fetches the module in the background).
-// It NACKs the ECDS update (and any listener update while the plugin
+// It cannot load a dynamic module it fails to dlopen: "lib<module>.so not
+// found in any search path: <dir>/lib<module>.so or standard library
+// paths ...", which is also what it reports for a library that exists but
+// was built for another ABI or needs a newer glibc (the real reason is
+// lost). A module refusing its config ("Failed to initialize dynamic
+// module", naming no module) is not retried: the same config would be
+// refused again.
+// Envoy NACKs the ECDS update (and any listener update while the plugin
 // fails), keeps the previous config serving, and records the rejected
 // resource's hash: the same bytes sent again are skipped, not retried.
 //
-// So every NACK of ECDS or LDS is attributed to the declared wasm plugins
-// it names, each such plugin's attempt counter is bumped (once per rejected
+// So every NACK of ECDS or LDS is attributed to the declared plugins it
+// names, each such plugin's attempt counter is bumped (once per rejected
 // type and version: every Envoy replica NACKs the same one) and a rebuild
 // is scheduled after a backoff (1s, 2s, 4s ... 60s). Every build bakes the
 // current attempts into the ECDS resources (Config.PluginAttempts), so the
 // failed plugin's resource has new bytes and Envoy tries it again. This
 // continues until it loads: a module file mounted later heals itself.
+// Every plugin using a named dynamic module is retried.
 //
 // A nil *PluginRetrier does nothing. All methods are safe for concurrent
 // use.
@@ -70,10 +82,14 @@ type retryTimer interface {
 	Stop() bool
 }
 
-// retryPlugin is the retry state of one declared wasm plugin.
+// retryPlugin is the retry state of one declared wasm or dynamic_module
+// plugin.
 type retryPlugin struct {
-	// path is the local module path ("" for a remote module).
+	kind string
+	// path is a wasm plugin's local module path ("" for a remote module).
 	path string
+	// library is a dynamic module's shared library (lib<module>.so).
+	library string
 	// fingerprint identifies the plugin's own config (its ECDS config at
 	// attempt 0).
 	fingerprint string
@@ -102,7 +118,8 @@ func NewPluginRetrier(logger *slog.Logger, notify func()) *PluginRetrier {
 	}
 }
 
-// Attempts records cat's wasm plugins as the declared ones (forgetting
+// Attempts records cat's wasm and dynamic_module plugins as the declared
+// ones (forgetting
 // those no longer declared) and returns the attempt of every plugin
 // retried at least once, for Config.PluginAttempts. Call it for every
 // build.
@@ -112,7 +129,7 @@ func (r *PluginRetrier) Attempts(cat *plugins.Config) map[string]int {
 	}
 	declared := map[string]plugins.Plugin{}
 	for _, p := range configuredPlugins(cat) {
-		if p.Kind == plugins.KindWasm {
+		if p.Kind == plugins.KindWasm || p.Kind == plugins.KindDynamicModule {
 			declared[p.Name] = p
 		}
 	}
@@ -133,8 +150,11 @@ func (r *PluginRetrier) Attempts(cat *plugins.Config) map[string]int {
 			st = &retryPlugin{}
 			r.plugins[name] = st
 		}
-		st.path = ""
-		if !p.Source.IsRemote() {
+		st.kind, st.path, st.library = p.Kind, "", ""
+		switch {
+		case p.DynamicModule != nil:
+			st.library = p.DynamicModule.Library()
+		case !p.Source.IsRemote():
 			st.path = p.Source.Path
 		}
 		st.fingerprint = pluginFingerprint(p)
@@ -145,7 +165,7 @@ func (r *PluginRetrier) Attempts(cat *plugins.Config) map[string]int {
 	return out
 }
 
-// pluginFingerprint hashes a wasm plugin's config at attempt 0.
+// pluginFingerprint hashes a plugin's config at attempt 0.
 func pluginFingerprint(p plugins.Plugin) string {
 	b, err := proto.MarshalOptions{Deterministic: true}.Marshal(pluginExtensionConfig(p, 0))
 	if err != nil {
@@ -156,8 +176,8 @@ func pluginFingerprint(p plugins.Plugin) string {
 }
 
 // EnvoyNacked implements NackListener: an ECDS or LDS NACK naming declared
-// wasm plugins schedules their retry. Other types, NACKs of an unknown
-// version and errors naming no declared wasm plugin are ignored.
+// wasm or dynamic_module plugins schedules their retry. Other types, NACKs
+// of an unknown version and errors naming no declared plugin are ignored.
 func (r *PluginRetrier) EnvoyNacked(typeURL, version, errorDetail string) {
 	if r == nil || version == "" || (typeURL != resourcev3.ExtensionConfigType && typeURL != resourcev3.ListenerType) {
 		return
@@ -189,12 +209,15 @@ func (r *PluginRetrier) EnvoyNacked(typeURL, version, errorDetail string) {
 			st.timer.Stop()
 		}
 		st.timer = r.after(st.delay, r.fire)
-		attrs := []any{"plugin", name, "attempt", st.attempt, "retry_in", st.delay,
+		attrs := []any{"plugin", name, "kind", st.kind, "attempt", st.attempt, "retry_in", st.delay,
 			"type", typeURL, "rejected_version", version, "error", truncate(errorDetail, maxErrorLen)}
-		if st.path == "" {
+		switch {
+		case st.library != "":
+			attrs = append(attrs, "note", "Envoy reports a missing "+st.library+", one built for another Envoy version (ABI mismatch) and one needing a newer glibc the same way: check the file is in ENVOY_DYNAMIC_MODULES_SEARCH_PATH and was built for this Envoy")
+		case st.path == "":
 			attrs = append(attrs, "note", "a remote module's first load is expected to be refused once while Envoy downloads it")
 		}
-		r.logger.Info("envoy could not load wasm plugin; retrying", attrs...)
+		r.logger.Info("envoy could not load plugin; retrying", attrs...)
 	}
 }
 
@@ -208,19 +231,53 @@ func (r *PluginRetrier) fire() {
 	}
 }
 
-// attribute returns the declared wasm plugins errorDetail names, sorted:
-// the exact name after "Unable to create Wasm plugin ", and every local
-// plugin whose module path follows "Invalid path: ". Callers hold r.mu.
+// attribute returns the declared plugins errorDetail names, sorted: the
+// wasm plugin whose exact name follows "Unable to create Wasm plugin ",
+// every local wasm plugin whose module path follows "Invalid path: ", and
+// every dynamic module whose exact library name appears in a "not found in
+// any search path" error. Callers hold r.mu.
 func (r *PluginRetrier) attribute(errorDetail string) []string {
 	var out []string
+	moduleNotFound := strings.Contains(errorDetail, moduleNotFoundError)
 	for _, name := range sortedResourceNames(r.plugins) {
 		st := r.plugins[name]
-		if mentions(errorDetail, wasmPluginErrorPrefix+name, isPluginNameByte) ||
-			(st.path != "" && mentions(errorDetail, invalidPathErrorPrefix+st.path, isPathByte)) {
+		switch {
+		case st.library != "":
+			if moduleNotFound && mentionsLibrary(errorDetail, st.library) {
+				out = append(out, name)
+			}
+		case mentions(errorDetail, wasmPluginErrorPrefix+name, isPluginNameByte),
+			st.path != "" && mentions(errorDetail, invalidPathErrorPrefix+st.path, isPathByte):
 			out = append(out, name)
 		}
 	}
 	return out
+}
+
+// mentionsLibrary reports whether s names the shared library lib (e.g.
+// libheader.so) as a whole file name: not preceded by a byte that could
+// belong to a longer module name (libmy_libheader.so) nor followed by one
+// (libheader.so.1).
+func mentionsLibrary(s, lib string) bool {
+	for i := 0; ; {
+		j := strings.Index(s[i:], lib)
+		if j < 0 {
+			return false
+		}
+		start, end := i+j, i+j+len(lib)
+		before := start == 0 || !isModuleNameByte(s[start-1])
+		after := end == len(s) || !isModuleNameByte(s[end])
+		if before && after {
+			return true
+		}
+		i = start + 1
+	}
+}
+
+// isModuleNameByte reports a byte that could be part of a shared library
+// file name next to the lib<module>.so token.
+func isModuleNameByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.'
 }
 
 // mentions reports whether s contains token not followed by a byte that

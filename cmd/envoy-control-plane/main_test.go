@@ -10,7 +10,10 @@ import (
 
 	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 
+	"github.com/bryanpfremm/envoy-control-plane/internal/config"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
+	"github.com/bryanpfremm/envoy-control-plane/internal/pipeline"
+	"github.com/bryanpfremm/envoy-control-plane/internal/plugins"
 	"github.com/bryanpfremm/envoy-control-plane/internal/xds"
 )
 
@@ -155,5 +158,19 @@ func TestXDSStatusViewLabelsECDS(t *testing.T) {
 	rows := xdsStatusView([]xds.AckState{{Node: "edge", TypeURL: resourcev3.ExtensionConfigType, Nacked: true, NackedVersion: "e1"}})
 	if len(rows) != 1 || rows[0].Type != "extension_config" || !rows[0].Nacked {
 		t.Fatalf("rows = %+v", rows)
+	}
+}
+
+// TestBuildInfoViewDynamicModule: the info view shows ENVOY_VERSION, and a
+// dynamic module's library as its source, with no VM id or digest.
+func TestBuildInfoViewDynamicModule(t *testing.T) {
+	cat := plugins.Parse("p.yaml", []byte("plugins:\n  - {name: banner, kind: dynamic_module, module: header, envoy_version: \"1.37.0\", config: {secret: s3cret}}\n"), plugins.Options{EnvoyVersion: "1.37.0"})
+	v := buildInfoView(config.Config{EnvoyVersion: "1.37.0"}, nil, nil, []pipeline.PluginStatus{{Plugin: cat.Plugins["banner"], Routers: 2}}, "v1")
+	if v.Settings.EnvoyVersion != "1.37.0" || len(v.Plugins) != 1 {
+		t.Fatalf("view = %+v", v)
+	}
+	p := v.Plugins[0]
+	if p.Kind != plugins.KindDynamicModule || p.Source != "libheader.so" || p.VMID != "" || p.SHA256 != "" || p.Routers != 2 {
+		t.Errorf("plugin row = %+v", p)
 	}
 }

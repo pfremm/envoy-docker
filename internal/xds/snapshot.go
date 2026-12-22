@@ -101,10 +101,10 @@ type Config struct {
 	// Plugins is the operator's plugin catalog (PLUGINS_CONFIG_PATH). Nil
 	// means no catalog: routers using a plugin middleware are rejected.
 	Plugins *plugins.Config
-	// PluginAttempts holds each wasm plugin's retry attempt (by plugin
-	// name; absent is 0), baked into its ECDS resource so a retry of a
-	// config Envoy rejected changes the resource's bytes (see
-	// PluginRetrier). It never changes a Listener.
+	// PluginAttempts holds each wasm and dynamic_module plugin's retry
+	// attempt (by plugin name; absent is 0), baked into its ECDS resource
+	// so a retry of a config Envoy rejected changes the resource's bytes
+	// (see PluginRetrier). It never changes a Listener.
 	PluginAttempts map[string]int
 
 	// FrontDoor is the operator's listener-level hardening (path
@@ -1326,8 +1326,8 @@ func buildHTTPSListener(listenerName string, port uint32, routeConfigName, certS
 // filter is installed whether or not any route uses it, disabled unless noted;
 // routes enable what their middleware chain needs via typed_per_filter_config
 // (applyRouteMiddlewares, applyRouteSecurity, planSSO). plugs are the
-// catalog's wasm and ext_proc plugins (configuredPlugins), each in its phase's
-// slot. hstsValue is the listener's HSTS policy ("" for none, see
+// catalog's wasm, ext_proc and dynamic_module plugins (configuredPlugins),
+// each in its phase's slot. hstsValue is the listener's HSTS policy ("" for none, see
 // listenerHSTS).
 func buildHTTPSFilters(plan *securityPlan, ssoProfiles []sso.Profile, plugs []plugins.Plugin, hstsValue string) []*hcmv3.HttpFilter {
 	// HSTS comes first so it sees every response on the encode path, the

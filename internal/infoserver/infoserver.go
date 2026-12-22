@@ -27,6 +27,9 @@ type Settings struct {
 	StaticConfigPath   string
 	// PluginsConfigPath is the plugin catalog file ("" when unset).
 	PluginsConfigPath string
+	// EnvoyVersion is the exact Envoy version the control plane configures
+	// (ENVOY_VERSION), "" when unset.
+	EnvoyVersion string
 	// Tracing is the OpenTelemetry tracing of the HTTPS listeners
 	// (TRACING_*).
 	Tracing tracing.Settings
@@ -44,7 +47,8 @@ type Route struct {
 // Plugin is one row of the Plugins table: a loaded catalog plugin. It never
 // shows the plugin's config (which may carry secrets); Source is already
 // redacted (plugins.Plugin.Location: no URL userinfo, query or fragment;
-// an ext_proc plugin shows its grpc:// or grpcs:// service address).
+// an ext_proc plugin shows its grpc:// or grpcs:// service address, a
+// dynamic_module plugin the lib<module>.so file Envoy loads).
 type Plugin struct {
 	Name        string
 	Kind        string
@@ -54,7 +58,8 @@ type Plugin struct {
 	// SHA256 is the expected module digest of a remote source ("" for a
 	// local file).
 	SHA256 string
-	VMID   string
+	// VMID is the Wasm VM id ("" for an ext_proc or dynamic_module plugin).
+	VMID string
 	// Routers is the number of published routers enabling the plugin.
 	Routers int
 }
@@ -230,10 +235,12 @@ type (
 		ACMESDSClusterName string      `json:"acme_sds_cluster_name"`
 		StaticConfigPath   string      `json:"static_config_path"`
 		PluginsConfigPath  string      `json:"plugins_config_path"`
+		EnvoyVersion       string      `json:"envoy_version"`
 		Tracing            tracingJSON `json:"tracing"`
 	}
 	// pluginJSON is one loaded catalog plugin; sha256 is "" for a local
-	// source. The config is never included.
+	// source (and for ext_proc and dynamic_module plugins), vm_id "" for
+	// ext_proc and dynamic_module plugins. The config is never included.
 	pluginJSON struct {
 		Name        string `json:"name"`
 		Kind        string `json:"kind"`
@@ -312,6 +319,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 			ACMESDSClusterName: p.Settings.ACMESDSClusterName,
 			StaticConfigPath:   p.Settings.StaticConfigPath,
 			PluginsConfigPath:  p.Settings.PluginsConfigPath,
+			EnvoyVersion:       p.Settings.EnvoyVersion,
 			Tracing: tracingJSON{
 				Enabled:      p.Settings.Tracing.Enabled(),
 				OTLPEndpoint: p.Settings.Tracing.Endpoint,
@@ -399,6 +407,7 @@ const pageHTML = `<!doctype html>
   <dt>ACME SDS cluster name</dt><dd>{{.Settings.ACMESDSClusterName}}</dd>
   <dt>Static config path</dt><dd>{{if .Settings.StaticConfigPath}}{{.Settings.StaticConfigPath}}{{else}}<span class="empty">none</span>{{end}}</dd>
   <dt>Plugin catalog</dt><dd>{{if .Settings.PluginsConfigPath}}{{.Settings.PluginsConfigPath}}{{else}}<span class="empty">none</span>{{end}}</dd>
+  <dt>Envoy version</dt><dd>{{if .Settings.EnvoyVersion}}{{.Settings.EnvoyVersion}}{{else}}<span class="empty">not set</span>{{end}}</dd>
   <dt>Tracing (OpenTelemetry)</dt><dd>{{with .Settings.Tracing}}{{if .Endpoint}}collector {{.Endpoint}} (cluster {{.CollectorCluster}}), service {{.ServiceName}}, sampling {{formatSampling .Sampling}}%{{else if .Cluster}}collector cluster {{.Cluster}}, service {{.ServiceName}}, sampling {{formatSampling .Sampling}}%{{else}}<span class="empty">off</span>{{end}}{{end}}</dd>
   <dt>Snapshot version</dt><dd>{{if .Version}}{{.Version}}{{else}}<span class="empty">none published yet</span>{{end}}</dd>
   <dt>Last updated</dt><dd>{{if not .UpdatedAt.IsZero}}{{.UpdatedAt.Format "2006-01-02T15:04:05Z07:00"}}{{else}}<span class="empty">never</span>{{end}}</dd>

@@ -12,6 +12,8 @@ import (
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	matchingv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/common/matching/v3"
+	dynamicmodulesv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/dynamic_modules/v3"
+	dynamicmodulefilterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/dynamic_modules/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	headermutationv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/header_mutation/v3"
 	wasmfilterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/wasm/v3"
@@ -49,6 +51,21 @@ import (
 // <plugin name>] (its own name is the "plugin_name" property), falling back
 // to its plugin configuration (the catalog default) when absent.
 //
+// Every valid dynamic_module plugin is installed exactly like a wasm plugin
+// (match_delegate-wrapped, disabled, enabled per route by an empty
+// ExtensionWithMatcherPerRoute), under its own filter prefix. The dynamic
+// modules filter has a native per-route config (DynamicModuleFilterPerRoute),
+// but it is deliberately not used: Envoy loads the module while parsing it,
+// so a missing module, or a label-supplied config the module refuses, would
+// get the whole route table (every router) rejected. The router's merged
+// config goes to route metadata instead, under its own namespace:
+// filter_metadata["envoy-control-plane.dynamic_modules"][<filter_name>]
+// holds the JSON string. The key is the filter_name, not the plugin name,
+// because a module knows the filter_name it was configured with, but never
+// the catalog's plugin name (hence a namespace separate from the wasm one).
+// A module reads it with the SDK's get_metadata_string(Route, namespace,
+// filter_name), falling back to its filter config (the catalog default).
+//
 // Every valid ext_proc plugin is installed the same way, in its phase's
 // slot, disabled, but directly: the ext_proc filter has a per-route config
 // (ExtProcPerRoute), which enables it on a route and carries the router's
@@ -61,24 +78,32 @@ import (
 // itself is an ECDS resource of the same name (pluginExtensionConfigs).
 // The listener therefore only depends on a plugin's name, kind, phase and
 // failure_mode; editing anything else (module, sha, config, vm_id, root_id,
-// ext_proc timeouts, modes, mutation rules, service) only changes ECDS
+// ext_proc timeouts, modes, mutation rules, service, a dynamic module's
+// module, filter_name or envoy_version) only changes ECDS
 // (and CDS for a new source or service host), so Envoy swaps the filter
 // config in place without draining the listener.
 const (
 	// pluginFilterPrefix + plugin name is a wasm plugin's HCM filter name,
-	// extProcFilterPrefix + plugin name an ext_proc plugin's.
-	pluginFilterPrefix  = "envoy.filters.http.wasm."
-	extProcFilterPrefix = "envoy.filters.http.ext_proc."
-	// wasmFilterBaseName is the extension the match_delegate wrapper
-	// delegates to. A retried wasm plugin's ECDS resource names it
-	// wasmFilterBaseName + ".retry-<attempt>" (wasmInnerName).
-	wasmFilterBaseName = "envoy.filters.http.wasm"
-	// noopFilterName is the extension a wasm plugin's no-op default config
-	// delegates to.
+	// extProcFilterPrefix + plugin name an ext_proc plugin's,
+	// dynamicModuleFilterPrefix + plugin name a dynamic_module plugin's.
+	pluginFilterPrefix        = "envoy.filters.http.wasm."
+	extProcFilterPrefix       = "envoy.filters.http.ext_proc."
+	dynamicModuleFilterPrefix = "envoy.filters.http.dynamic_modules."
+	// wasmFilterBaseName and dynamicModuleFilterBaseName are the
+	// extensions the match_delegate wrapper delegates to. A retried
+	// plugin's ECDS resource names it <base> + ".retry-<attempt>"
+	// (innerExtensionName).
+	wasmFilterBaseName          = "envoy.filters.http.wasm"
+	dynamicModuleFilterBaseName = "envoy.filters.http.dynamic_modules"
+	// noopFilterName is the extension a wasm or dynamic_module plugin's
+	// no-op default config delegates to.
 	noopFilterName = "envoy.filters.http.header_mutation"
 	// pluginMetadataNamespace is the route metadata namespace carrying the
-	// routers' merged plugin configs.
-	pluginMetadataNamespace = "envoy-control-plane.plugins"
+	// routers' merged wasm plugin configs (keyed by plugin name), and
+	// dynamicModuleMetadataNamespace the dynamic_module ones (keyed by
+	// filter_name).
+	pluginMetadataNamespace        = "envoy-control-plane.plugins"
+	dynamicModuleMetadataNamespace = "envoy-control-plane.dynamic_modules"
 	// pluginSourceClusterPrefix + plugin name is the cluster a remote
 	// plugin's module is fetched through.
 	pluginSourceClusterPrefix = "plugin_source__"
@@ -97,10 +122,15 @@ func pluginFilterName(name string) string { return pluginFilterPrefix + name }
 
 func extProcFilterName(name string) string { return extProcFilterPrefix + name }
 
+func dynamicModuleFilterName(name string) string { return dynamicModuleFilterPrefix + name }
+
 // pluginFilterNameFor is the HCM filter name of a plugin of kind.
 func pluginFilterNameFor(kind, name string) string {
-	if kind == plugins.KindExtProc {
+	switch kind {
+	case plugins.KindExtProc:
 		return extProcFilterName(name)
+	case plugins.KindDynamicModule:
+		return dynamicModuleFilterName(name)
 	}
 	return pluginFilterName(name)
 }
@@ -109,13 +139,14 @@ func pluginSourceClusterName(name string) string { return pluginSourceClusterPre
 
 func pluginServiceClusterName(name string) string { return pluginServiceClusterPrefix + name }
 
-// configuredPlugins returns every valid wasm and ext_proc plugin of the
-// catalog, sorted by name (none without a catalog, or when it never
-// loaded).
+// configuredPlugins returns every valid wasm, ext_proc and dynamic_module
+// plugin of the catalog, sorted by name (none without a catalog, or when it
+// never loaded).
 func configuredPlugins(cfg *plugins.Config) []plugins.Plugin {
 	var out []plugins.Plugin
 	for _, p := range cfg.Sorted() {
-		if p.Kind == plugins.KindWasm || p.Kind == plugins.KindExtProc {
+		switch p.Kind {
+		case plugins.KindWasm, plugins.KindExtProc, plugins.KindDynamicModule:
 			out = append(out, p)
 		}
 	}
@@ -135,6 +166,8 @@ func pluginHTTPFilters(plugs []plugins.Plugin, phase string) []*hcmv3.HttpFilter
 }
 
 var (
+	// wasmPluginTypeURL is the config type of the match_delegate-wrapped
+	// (wasm and dynamic_module) plugins.
 	wasmPluginTypeURL    = "type.googleapis.com/" + string(proto.MessageName(&matchingv3.ExtensionWithMatcher{}))
 	extProcPluginTypeURL = "type.googleapis.com/" + string(proto.MessageName(&extprocv3.ExternalProcessor{}))
 )
@@ -173,7 +206,8 @@ func pluginHTTPFilter(p plugins.Plugin) *hcmv3.HttpFilter {
 }
 
 // noopPluginConfig is a plugin's do-nothing config of its kind's type, its
-// filter's default_config when it fails open. For wasm, the match_delegate
+// filter's default_config when it fails open. For wasm and dynamic_module
+// (never loaded by it), the match_delegate
 // wrapper around an empty header_mutation filter. For ext_proc, a processor
 // that cannot affect traffic even when a route's ExtProcPerRoute turns
 // processing on: observability mode (requests are never held for the
@@ -204,7 +238,8 @@ func noopPluginConfig(p plugins.Plugin) proto.Message {
 
 // pluginExtensionConfigs returns the ECDS resources of plugs, one per
 // plugin, named like its HCM filter and sorted by that name. attempts
-// holds each wasm plugin's retry attempt (see PluginRetrier).
+// holds each wasm and dynamic_module plugin's retry attempt (see
+// PluginRetrier).
 func pluginExtensionConfigs(plugs []plugins.Plugin, attempts map[string]int) []cachetypes.Resource {
 	byName := map[string]*corev3.TypedExtensionConfig{}
 	names := make([]string, 0, len(plugs))
@@ -222,28 +257,55 @@ func pluginExtensionConfigs(plugs []plugins.Plugin, attempts map[string]int) []c
 }
 
 // pluginExtensionConfig is a plugin's ECDS resource: its filter config
-// (what used to be inline in the listener). For a wasm plugin, attempt > 0
-// renames the wrapped extension (wasmInnerName), only so the resource's
-// bytes change: Envoy skips a resource whose hash it already saw, even one
-// it rejected, so a retry of an unchanged config must not be byte-identical.
-// Envoy resolves the extension by its type, so the name is informational.
+// (what used to be inline in the listener). For a wasm or dynamic_module
+// plugin, attempt > 0 renames the wrapped extension (innerExtensionName),
+// only so the resource's bytes change: Envoy skips a resource whose hash it
+// already saw, even one it rejected, so a retry of an unchanged config must
+// not be byte-identical. Envoy resolves the extension by its type, so the
+// name is informational.
 func pluginExtensionConfig(p plugins.Plugin, attempt int) *corev3.TypedExtensionConfig {
 	name := pluginFilterNameFor(p.Kind, p.Name)
-	if p.Kind == plugins.KindExtProc {
+	switch p.Kind {
+	case plugins.KindExtProc:
 		return &corev3.TypedExtensionConfig{Name: name, TypedConfig: mustAny(extProcFilterConfig(p))}
+	case plugins.KindDynamicModule:
+		return &corev3.TypedExtensionConfig{Name: name, TypedConfig: mustAny(&matchingv3.ExtensionWithMatcher{
+			ExtensionConfig: &corev3.TypedExtensionConfig{Name: innerExtensionName(dynamicModuleFilterBaseName, attempt), TypedConfig: mustAny(dynamicModuleFilterConfig(p))},
+		})}
 	}
 	return &corev3.TypedExtensionConfig{Name: name, TypedConfig: mustAny(&matchingv3.ExtensionWithMatcher{
-		ExtensionConfig: &corev3.TypedExtensionConfig{Name: wasmInnerName(attempt), TypedConfig: mustAny(wasmFilterConfig(p))},
+		ExtensionConfig: &corev3.TypedExtensionConfig{Name: innerExtensionName(wasmFilterBaseName, attempt), TypedConfig: mustAny(wasmFilterConfig(p))},
 	})}
 }
 
-// wasmInnerName is the match_delegate wrapper's extension name at a retry
-// attempt.
-func wasmInnerName(attempt int) string {
+// innerExtensionName is the match_delegate wrapper's extension name (base)
+// at a retry attempt.
+func innerExtensionName(base string, attempt int) string {
 	if attempt <= 0 {
-		return wasmFilterBaseName
+		return base
 	}
-	return fmt.Sprintf("%s.retry-%d", wasmFilterBaseName, attempt)
+	return fmt.Sprintf("%s.retry-%d", base, attempt)
+}
+
+// dynamicModuleFilterConfig is a dynamic_module plugin's filter config:
+// the module Envoy loads (lib<module>.so, by name from its search path),
+// the filter inside it, and the catalog's default config as a JSON string
+// (google.protobuf.StringValue), which the module parses when Envoy
+// creates the filter config (refusing it NACKs the update).
+//
+// Of DynamicModuleConfig, do_not_close and load_globally stay false and
+// are not configurable. do_not_close would keep a library resident even
+// once no config uses it: a module that failed Envoy's ABI check would then
+// still be loaded on the next attempt, which finds it already loaded and
+// skips the check. terminal_filter stays false too: a plugin never replaces
+// the router.
+func dynamicModuleFilterConfig(p plugins.Plugin) *dynamicmodulefilterv3.DynamicModuleFilter {
+	d := p.DynamicModule
+	return &dynamicmodulefilterv3.DynamicModuleFilter{
+		DynamicModuleConfig: &dynamicmodulesv3.DynamicModuleConfig{Name: d.Module},
+		FilterName:          d.FilterName,
+		FilterConfig:        mustAny(wrapperspb.String(p.ConfigJSON())),
+	}
 }
 
 // extProcFilterConfig is an ext_proc plugin's filter config. stat_prefix
@@ -379,7 +441,8 @@ func pluginCode(p plugins.Plugin) *corev3.AsyncDataSource {
 }
 
 // pluginClusters returns the source clusters of the remote wasm plugins and
-// the service clusters of the ext_proc plugins, in name order.
+// the service clusters of the ext_proc plugins, in name order (a
+// dynamic_module plugin needs none).
 func pluginClusters(plugs []plugins.Plugin) []*clusterv3.Cluster {
 	var out []*clusterv3.Cluster
 	for _, p := range plugs {
@@ -387,7 +450,7 @@ func pluginClusters(plugs []plugins.Plugin) []*clusterv3.Cluster {
 			out = append(out, extProcCluster(p))
 			continue
 		}
-		if !p.Source.IsRemote() {
+		if p.Kind != plugins.KindWasm || !p.Source.IsRemote() {
 			continue
 		}
 		out = append(out, buildAuthCluster(pluginSourceClusterName(p.Name), &authService{
@@ -463,6 +526,9 @@ func filterPluginRoutes(routes map[string]model.Route, cfg Config, logger *slog.
 // resolved against the catalog, nil when chain has no plugin middleware.
 func resolveRoutePlugins(chain []model.Middleware, cat *plugins.Config) ([]model.Middleware, error) {
 	var out []model.Middleware
+	// filterNames maps the chain's dynamic modules' filter_names to their
+	// plugin.
+	var filterNames map[string]string
 	for i, m := range chain {
 		if m.Plugin == nil {
 			continue
@@ -473,6 +539,19 @@ func resolveRoutePlugins(chain []model.Middleware, cat *plugins.Config) ([]model
 		}
 		pm := *m.Plugin
 		pm.ResolvedKind = p.Kind
+		if d := p.DynamicModule; d != nil {
+			// Two dynamic modules with the same filter_name would read
+			// each other's config from the same route metadata key.
+			if other, ok := filterNames[d.FilterName]; ok && other != p.Name {
+				return nil, fmt.Errorf("middleware %q: plugins %q and %q are both dynamic modules with filter_name %q, so their route configs would share the route metadata key %s/%s; enable only one of them on this router, or give one another filter_name in the catalog",
+					m.Name, other, p.Name, d.FilterName, dynamicModuleMetadataNamespace, d.FilterName)
+			}
+			if filterNames == nil {
+				filterNames = map[string]string{}
+			}
+			filterNames[d.FilterName] = p.Name
+			pm.ResolvedFilterName = d.FilterName
+		}
 		if p.Kind == plugins.KindExtProc {
 			mode, err := p.RouteProcessingMode(m.Plugin.Config)
 			if err != nil {
@@ -495,9 +574,9 @@ func resolveRoutePlugins(chain []model.Middleware, cat *plugins.Config) ([]model
 }
 
 // applyRoutePlugin enables a resolved plugin middleware on a generated
-// route: a wasm plugin with its merged config written to the route
-// metadata, an ext_proc plugin with its processing mode in its per-route
-// config.
+// route: a wasm or dynamic_module plugin with its merged config written to
+// the route metadata, an ext_proc plugin with its processing mode in its
+// per-route config.
 func applyRoutePlugin(er *routev3.Route, pm *model.PluginMiddleware) error {
 	if er.TypedPerFilterConfig == nil {
 		er.TypedPerFilterConfig = map[string]*anypb.Any{}
@@ -512,7 +591,16 @@ func applyRoutePlugin(er *routev3.Route, pm *model.PluginMiddleware) error {
 		})
 		return nil
 	}
-	er.TypedPerFilterConfig[pluginFilterName(pm.Name)] = matchDelegateRouteEnable()
+	namespace, key := pluginMetadataNamespace, pm.Name
+	if pm.ResolvedKind == plugins.KindDynamicModule {
+		if pm.ResolvedFilterName == "" {
+			return fmt.Errorf("plugin %q: dynamic module has no resolved filter_name", pm.Name)
+		}
+		er.TypedPerFilterConfig[dynamicModuleFilterName(pm.Name)] = matchDelegateRouteEnable()
+		namespace, key = dynamicModuleMetadataNamespace, pm.ResolvedFilterName
+	} else {
+		er.TypedPerFilterConfig[pluginFilterName(pm.Name)] = matchDelegateRouteEnable()
+	}
 	if pm.ResolvedConfig == "" {
 		return nil
 	}
@@ -522,12 +610,12 @@ func applyRoutePlugin(er *routev3.Route, pm *model.PluginMiddleware) error {
 	if er.Metadata.FilterMetadata == nil {
 		er.Metadata.FilterMetadata = map[string]*structpb.Struct{}
 	}
-	st := er.Metadata.FilterMetadata[pluginMetadataNamespace]
+	st := er.Metadata.FilterMetadata[namespace]
 	if st == nil {
 		st = &structpb.Struct{Fields: map[string]*structpb.Value{}}
-		er.Metadata.FilterMetadata[pluginMetadataNamespace] = st
+		er.Metadata.FilterMetadata[namespace] = st
 	}
-	st.Fields[pm.Name] = structpb.NewStringValue(pm.ResolvedConfig)
+	st.Fields[key] = structpb.NewStringValue(pm.ResolvedConfig)
 	return nil
 }
 
@@ -535,12 +623,13 @@ func applyRoutePlugin(er *routev3.Route, pm *model.PluginMiddleware) error {
 // route never keeps a stale plugin enable.
 func resetRoutePlugins(er *routev3.Route) {
 	for name := range er.TypedPerFilterConfig {
-		if strings.HasPrefix(name, pluginFilterPrefix) || strings.HasPrefix(name, extProcFilterPrefix) {
+		if strings.HasPrefix(name, pluginFilterPrefix) || strings.HasPrefix(name, extProcFilterPrefix) || strings.HasPrefix(name, dynamicModuleFilterPrefix) {
 			delete(er.TypedPerFilterConfig, name)
 		}
 	}
 	if er.Metadata != nil {
 		delete(er.Metadata.FilterMetadata, pluginMetadataNamespace)
+		delete(er.Metadata.FilterMetadata, dynamicModuleMetadataNamespace)
 	}
 }
 

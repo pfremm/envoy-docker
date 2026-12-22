@@ -124,10 +124,13 @@ func run(logger *slog.Logger) error {
 		streamObs, ackObs = m, m
 	}
 	callbacks := xds.NewCallbacks(logger, streamObs, ackObs)
-	// A wasm plugin Envoy cannot load (a remote module it is still
-	// downloading, a missing module file) is retried: its NACK nudges
-	// pluginRetry after a backoff, and buildLoop rebuilds with the
-	// retrier's attempts, which change the plugin's ECDS resource.
+	// An Envoy reporting another version than ENVOY_VERSION is logged:
+	// dynamic modules built for ENVOY_VERSION may crash it.
+	callbacks.SetEnvoyVersion(cfg.EnvoyVersion)
+	// A plugin Envoy cannot load (a remote wasm module it is still
+	// downloading, a missing module file or shared library) is retried:
+	// its NACK nudges pluginRetry after a backoff, and buildLoop rebuilds
+	// with the retrier's attempts, which change the plugin's ECDS resource.
 	pluginRetry := make(chan struct{}, 1)
 	retrier := xds.NewPluginRetrier(logger, func() {
 		select {
@@ -146,7 +149,7 @@ func run(logger *slog.Logger) error {
 	ssoLoader := sso.NewLoader(cfg.SSOConfigPath, logger)
 	// The plugin catalog is re-read the same way (plugins.Loader); a file
 	// that stops loading keeps the last good catalog in use.
-	pluginLoader := plugins.NewLoader(cfg.PluginsConfigPath, logger)
+	pluginLoader := plugins.NewLoader(cfg.PluginsConfigPath, plugins.Options{EnvoyVersion: cfg.EnvoyVersion}, logger)
 
 	snapCfg := pipeline.SnapshotConfig(&cfg, logger)
 
@@ -344,7 +347,7 @@ type buildLoop struct {
 	// changed is notified when the static routes file changed; nil without
 	// a static config.
 	changed <-chan struct{}
-	// retry is notified when a failed wasm plugin is due for a retry
+	// retry is notified when a failed plugin is due for a retry
 	// (xds.PluginRetrier); nil: never.
 	retry <-chan struct{}
 	// reload re-checks the static routes file. It runs before every docker
@@ -439,6 +442,7 @@ func buildInfoView(cfg config.Config, routes map[string]model.Route, rejections 
 			ACMESDSClusterName: cfg.ACMESDSClusterName,
 			StaticConfigPath:   cfg.StaticConfigPath,
 			PluginsConfigPath:  cfg.PluginsConfigPath,
+			EnvoyVersion:       cfg.EnvoyVersion,
 			Tracing:            cfg.Tracing,
 		},
 		Routes:     views,

@@ -22,7 +22,8 @@ func TestParseExtProc(t *testing.T) {
   - name: ipsni
     kind: ext_proc
     service: {address: "10.0.0.9:9443", tls: true, server_name: proc.internal}
-`))
+`), Options{})
+
 	if c.LoadErr != nil || len(c.Plugins) != 3 {
 		t.Fatalf("catalog: %v %v", c.LoadErr, c.Invalid)
 	}
@@ -80,19 +81,19 @@ func TestExtProcValidation(t *testing.T) {
 			y += ", " + body
 		}
 		y += "}\n"
-		c := Parse("p.yaml", []byte(y))
+		c := Parse("p.yaml", []byte(y), Options{})
 		if err := c.Invalid["p"]; err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v, want %q", body, err, want)
 		}
 	}
-	c := Parse("p.yaml", []byte("plugins:\n  - {name: w, kind: wasm, source: {path: /w.wasm}, service: {address: \"p:1\"}, timeouts: {message: 1s}}\n"))
+	c := Parse("p.yaml", []byte("plugins:\n  - {name: w, kind: wasm, source: {path: /w.wasm}, service: {address: \"p:1\"}, timeouts: {message: 1s}}\n"), Options{})
 	if err := c.Invalid["w"]; err == nil || !strings.Contains(err.Error(), `service, timeouts do not apply to "wasm" plugins`) {
 		t.Errorf("wasm with ext_proc fields: %v", err)
 	}
 }
 
 func TestRouteProcessingMode(t *testing.T) {
-	c := Parse("p.yaml", []byte("plugins:\n  - {name: p, kind: ext_proc, service: {address: \"p:1\"}, processing_mode: {response_headers: skip}}\n"))
+	c := Parse("p.yaml", []byte("plugins:\n  - {name: p, kind: ext_proc, service: {address: \"p:1\"}, processing_mode: {response_headers: skip}}\n"), Options{})
 	p := c.Plugins["p"]
 	m, err := p.RouteProcessingMode("")
 	if err != nil || m != (ProcessingMode{HeaderSend, HeaderSkip, BodyNone, BodyNone}) {

@@ -17,6 +17,15 @@ services:
       envoy.http.routers.other.port: "80"
       envoy.http.routers.other.middlewares: undeclared
       envoy.http.middlewares.undeclared.plugin.name: not-in-catalog
+  banner:
+    image: traefik/whoami
+    labels:
+      envoy.enable: "true"
+      envoy.http.routers.banner.subdomain: banner
+      envoy.http.routers.banner.port: "80"
+      envoy.http.routers.banner.middlewares: native
+      envoy.http.middlewares.native.plugin.name: later
+      envoy.http.middlewares.native.plugin.config: '{"value":"banner"}'
   plain:
     image: traefik/whoami
     labels:

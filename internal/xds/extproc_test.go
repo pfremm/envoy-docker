@@ -37,7 +37,8 @@ func testExtProcCatalog(t *testing.T) *plugins.Config {
   - name: hdr
     kind: wasm
     source: {path: /etc/envoy/plugins/hdr.wasm}
-`))
+`), plugins.Options{})
+
 	if c.LoadErr != nil || len(c.Plugins) != 3 {
 		t.Fatalf("catalog: %v %v", c.LoadErr, c.Invalid)
 	}

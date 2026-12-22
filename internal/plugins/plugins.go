@@ -1,8 +1,11 @@
 // Package plugins loads and validates the operator's plugin catalog
 // (PLUGINS_CONFIG_PATH). A catalog entry declares one piece of proxy code
 // and the slot of the HTTPS filter chain it runs in: a proxy-wasm module
-// (where Envoy loads it from, and its default configuration) or an ext_proc
-// gRPC service (its address, processing mode, timeouts and mutation rules).
+// (where Envoy loads it from, and its default configuration), an ext_proc
+// gRPC service (its address, processing mode, timeouts and mutation rules)
+// or an Envoy dynamic module (the name of a native shared library Envoy
+// loads from its search path, the exact Envoy version it was built for,
+// and its default configuration).
 // Middlewares of type plugin (envoy.http.middlewares.<m>.plugin.name) enable
 // a declared plugin on the routers that use them; labels can only reference
 // a plugin by name, never supply code.
@@ -33,8 +36,7 @@ import (
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 )
 
-// Plugin kinds. KindDynamicModule is recognized so an entry using it gets a
-// clear "not yet supported" rejection.
+// Plugin kinds.
 const (
 	KindWasm          = "wasm"
 	KindExtProc       = "ext_proc"
@@ -61,8 +63,10 @@ var Phases = []string{PhasePreAuth, PhasePostAuth, PhasePreRouter}
 
 // Failure modes: what happens to a request when the plugin cannot run (a
 // Wasm VM failed to load or crashed; an ext_proc service is unreachable,
-// errors or times out). Open lets the request through unprocessed, closed
-// fails it.
+// errors or times out; a dynamic module could not be loaded). Open lets the
+// request through unprocessed, closed fails it. A dynamic module that
+// crashes or panics takes the whole Envoy process down: no failure mode
+// covers that.
 const (
 	FailOpen   = "open"
 	FailClosed = "closed"
@@ -126,14 +130,16 @@ func (s Source) key() string {
 }
 
 // Plugin is one validated catalog entry. Source, VMID, RootID and Config
-// are the wasm fields; ExtProc is set (only) for an ext_proc plugin.
+// are the wasm fields; ExtProc is set (only) for an ext_proc plugin, and
+// DynamicModule (with Config) only for a dynamic_module plugin.
 type Plugin struct {
-	Name        string
-	Kind        string
-	Phase       string
-	FailureMode string
-	Source      Source
-	ExtProc     *ExtProc
+	Name          string
+	Kind          string
+	Phase         string
+	FailureMode   string
+	Source        Source
+	ExtProc       *ExtProc
+	DynamicModule *DynamicModule
 	// VMID is the Wasm VM id; plugins with the same VMID (and code) share
 	// a VM. It defaults to the plugin name.
 	VMID   string
@@ -144,12 +150,60 @@ type Plugin struct {
 }
 
 // Location renders where the plugin's code runs, for the info page and
-// logs: the redacted module source, or the ext_proc service address.
+// logs: the redacted module source, the ext_proc service address, or the
+// shared library file a dynamic module is loaded from.
 func (p Plugin) Location() string {
 	if p.ExtProc != nil {
 		return p.ExtProc.Service.Display()
 	}
+	if p.DynamicModule != nil {
+		return p.DynamicModule.Library()
+	}
 	return p.Source.Display()
+}
+
+// DynamicModule is a dynamic_module plugin: a native shared library
+// (lib<Module>.so) Envoy loads into its own process and runs as an HTTP
+// filter. Envoy finds it by name only: in the directory named by
+// ENVOY_DYNAMIC_MODULES_SEARCH_PATH (its working directory when unset),
+// then through the dynamic linker's standard paths. There is no URL source
+// and no digest check.
+type DynamicModule struct {
+	// Module is the library name without the lib prefix and .so suffix.
+	Module string
+	// FilterName selects the filter inside the module (one module may
+	// implement several); it defaults to the plugin name. It is also the
+	// route metadata key of the routers' merged configs.
+	FilterName string
+	// EnvoyVersion is the exact Envoy version (x.y.z) whose SDK the module
+	// was built against; it equals the configured ENVOY_VERSION.
+	EnvoyVersion string
+}
+
+// Library is the shared library file name Envoy loads.
+func (d DynamicModule) Library() string { return "lib" + d.Module + ".so" }
+
+// Options are the deployment settings catalog entries are validated
+// against.
+type Options struct {
+	// EnvoyVersion is the exact version (x.y.z) of the Envoy this control
+	// plane configures (ENVOY_VERSION), "" when unset. A dynamic_module
+	// entry requires it, and must have been built for it.
+	EnvoyVersion string
+}
+
+var envoyVersionRE = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
+
+// ParseEnvoyVersion validates an exact Envoy version x.y.z, accepting (and
+// stripping) a leading 'v'. Anything less exact, such as "1.37" or an image
+// tag like "v1.37-latest", is an error: a dynamic module only works with the
+// exact release whose SDK it was built against.
+func ParseEnvoyVersion(s string) (string, error) {
+	v := strings.TrimPrefix(strings.TrimSpace(s), "v")
+	if !envoyVersionRE.MatchString(v) {
+		return "", fmt.Errorf("%q is not an exact Envoy version: use major.minor.patch such as 1.37.0 (a dynamic module only works with the exact Envoy release whose SDK it was built against, so 1.37 or v1.37-latest is not enough)", s)
+	}
+	return v, nil
 }
 
 // ConfigJSON is the plugin's default configuration as canonical JSON
@@ -344,6 +398,10 @@ type entryYAML struct {
 	VMID        string    `yaml:"vm_id"`
 	RootID      string    `yaml:"root_id"`
 	Config      yaml.Node `yaml:"config"`
+	// dynamic_module fields.
+	Module       string `yaml:"module"`
+	EnvoyVersion string `yaml:"envoy_version"`
+	FilterName   string `yaml:"filter_name"`
 	// ext_proc fields.
 	Service        *extProcServiceYAML `yaml:"service"`
 	ProcessingMode *processingModeYAML `yaml:"processing_mode"`
@@ -359,10 +417,10 @@ type srcYAML struct {
 	Retries *uint32 `yaml:"retries"`
 }
 
-// Parse validates catalog file contents. It never fails as a whole except
-// for a file-level problem (recorded in LoadErr); individual entry problems
-// are recorded in Invalid.
-func Parse(path string, data []byte) *Config {
+// Parse validates catalog file contents against opts. It never fails as a
+// whole except for a file-level problem (recorded in LoadErr); individual
+// entry problems are recorded in Invalid.
+func Parse(path string, data []byte, opts Options) *Config {
 	cfg := &Config{Path: path, Plugins: map[string]Plugin{}, Invalid: map[string]error{}, origin: map[string]string{}}
 	var file struct {
 		Plugins []yaml.Node `yaml:"plugins"`
@@ -377,7 +435,7 @@ func Parse(path string, data []byte) *Config {
 	vmOwner := map[string]string{}
 	for i := range file.Plugins {
 		origin := fmt.Sprintf("%s[%d]", path, i)
-		p, name, err := parseEntry(&file.Plugins[i])
+		p, name, err := parseEntry(&file.Plugins[i], opts)
 		if name == "" {
 			name = fmt.Sprintf("#%d", i)
 		}
@@ -410,7 +468,7 @@ var sha256RE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // parseEntry validates one entry, returning its name ("" when it has no
 // usable name) alongside any error.
-func parseEntry(node *yaml.Node) (Plugin, string, error) {
+func parseEntry(node *yaml.Node, opts Options) (Plugin, string, error) {
 	raw, err := yaml.Marshal(node)
 	if err != nil {
 		return Plugin{}, "", fmt.Errorf("re-encoding entry: %w", err)
@@ -438,13 +496,11 @@ func parseEntry(node *yaml.Node) (Plugin, string, error) {
 	}
 	p := Plugin{Name: y.Name, Kind: strings.TrimSpace(y.Kind), Phase: y.Phase, FailureMode: y.FailureMode, VMID: y.VMID, RootID: y.RootID}
 	switch p.Kind {
-	case KindWasm, KindExtProc:
-	case KindDynamicModule:
-		return Plugin{}, p.Name, fmt.Errorf("kind %q is not yet supported (use %q or %q)", p.Kind, KindWasm, KindExtProc)
+	case KindWasm, KindExtProc, KindDynamicModule:
 	case "":
-		return Plugin{}, p.Name, fmt.Errorf("kind is required (%q or %q)", KindWasm, KindExtProc)
+		return Plugin{}, p.Name, fmt.Errorf("kind is required (%q, %q or %q)", KindWasm, KindExtProc, KindDynamicModule)
 	default:
-		return Plugin{}, p.Name, fmt.Errorf("kind %q is invalid (use %q or %q; %q is not yet supported)", p.Kind, KindWasm, KindExtProc, KindDynamicModule)
+		return Plugin{}, p.Name, fmt.Errorf("kind %q is invalid (use %q, %q or %q)", p.Kind, KindWasm, KindExtProc, KindDynamicModule)
 	}
 	if p.Phase == "" {
 		p.Phase = DefaultPhase
@@ -459,16 +515,32 @@ func parseEntry(node *yaml.Node) (Plugin, string, error) {
 	default:
 		return Plugin{}, p.Name, fmt.Errorf("failure_mode %q is invalid (use %q or %q)", p.FailureMode, FailOpen, FailClosed)
 	}
-	if p.Kind == KindExtProc {
-		if err := onlyFor(KindExtProc, map[string]bool{"source": y.Source != nil, "vm_id": y.VMID != "", "root_id": y.RootID != "", "config": y.Config.Kind != 0}); err != nil {
+	dynamicModuleFields := map[string]bool{"module": y.Module != "", "envoy_version": y.EnvoyVersion != "", "filter_name": y.FilterName != ""}
+	switch p.Kind {
+	case KindExtProc:
+		if err := onlyFor(KindExtProc, withFields(dynamicModuleFields, map[string]bool{"source": y.Source != nil, "vm_id": y.VMID != "", "root_id": y.RootID != "", "config": y.Config.Kind != 0})); err != nil {
 			return Plugin{}, p.Name, err
 		}
 		if p.ExtProc, err = parseExtProc(&y); err != nil {
 			return Plugin{}, p.Name, err
 		}
 		return p, p.Name, nil
+	case KindDynamicModule:
+		if y.Source != nil {
+			return Plugin{}, p.Name, fmt.Errorf("source does not apply to %q plugins: Envoy loads a dynamic module by name from its search path (ENVOY_DYNAMIC_MODULES_SEARCH_PATH), never from a path or URL; use module", KindDynamicModule)
+		}
+		if err := onlyFor(KindDynamicModule, map[string]bool{"vm_id": y.VMID != "", "root_id": y.RootID != "", "service": y.Service != nil, "processing_mode": y.ProcessingMode != nil, "timeouts": y.Timeouts != nil, "mutation_rules": y.MutationRules != nil}); err != nil {
+			return Plugin{}, p.Name, err
+		}
+		if p.DynamicModule, err = parseDynamicModule(&y, opts); err != nil {
+			return Plugin{}, p.Name, err
+		}
+		if p.Config, err = parseConfigNode(&y.Config); err != nil {
+			return Plugin{}, p.Name, err
+		}
+		return p, p.Name, nil
 	}
-	if err := onlyFor(KindWasm, map[string]bool{"service": y.Service != nil, "processing_mode": y.ProcessingMode != nil, "timeouts": y.Timeouts != nil, "mutation_rules": y.MutationRules != nil}); err != nil {
+	if err := onlyFor(KindWasm, withFields(dynamicModuleFields, map[string]bool{"service": y.Service != nil, "processing_mode": y.ProcessingMode != nil, "timeouts": y.Timeouts != nil, "mutation_rules": y.MutationRules != nil})); err != nil {
 		return Plugin{}, p.Name, err
 	}
 	if p.Source, err = parseSource(y.Source); err != nil {
@@ -487,6 +559,60 @@ func parseEntry(node *yaml.Node) (Plugin, string, error) {
 		return Plugin{}, p.Name, err
 	}
 	return p, p.Name, nil
+}
+
+// moduleRE is a dynamic module's library name: no path, no extension.
+var moduleRE = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$`)
+
+// parseDynamicModule validates the dynamic_module fields of an entry
+// against the configured Envoy version.
+func parseDynamicModule(y *entryYAML, opts Options) (*DynamicModule, error) {
+	d := &DynamicModule{Module: strings.TrimSpace(y.Module), FilterName: y.FilterName}
+	switch {
+	case d.Module == "":
+		return nil, fmt.Errorf("module is required: the name of the shared library Envoy loads (module: header loads libheader.so from ENVOY_DYNAMIC_MODULES_SEARCH_PATH)")
+	case strings.ContainsAny(d.Module, "/."):
+		hint := ""
+		if base := filepath.Base(d.Module); strings.HasPrefix(base, "lib") && strings.HasSuffix(base, ".so") && moduleRE.MatchString(strings.TrimSuffix(strings.TrimPrefix(base, "lib"), ".so")) {
+			hint = fmt.Sprintf("; use module: %s", strings.TrimSuffix(strings.TrimPrefix(base, "lib"), ".so"))
+		}
+		return nil, fmt.Errorf("module %q must be a name, not a path or file name: Envoy looks up lib<module>.so in the directory ENVOY_DYNAMIC_MODULES_SEARCH_PATH names (then the standard library paths)%s", d.Module, hint)
+	case !moduleRE.MatchString(d.Module):
+		return nil, fmt.Errorf("module %q is invalid (use 1-128 letters, digits, '_' or '-', not starting with '-')", d.Module)
+	}
+	if d.FilterName == "" {
+		d.FilterName = y.Name
+	}
+	if !idRE.MatchString(d.FilterName) {
+		return nil, fmt.Errorf("filter_name %q is invalid (use 1-128 letters, digits, '_', '.' or '-')", d.FilterName)
+	}
+	if strings.TrimSpace(y.EnvoyVersion) == "" {
+		return nil, fmt.Errorf(`envoy_version is required: the exact Envoy version x.y.z the module was built against (e.g. envoy_version: "1.37.0")`)
+	}
+	v, err := ParseEnvoyVersion(y.EnvoyVersion)
+	if err != nil {
+		return nil, fmt.Errorf("envoy_version %w; quote it in YAML (e.g. \"1.37.0\")", err)
+	}
+	d.EnvoyVersion = v
+	if opts.EnvoyVersion == "" {
+		return nil, fmt.Errorf("a %q plugin requires ENVOY_VERSION (the exact version of the Envoy this control plane configures, e.g. 1.37.0) to be set", KindDynamicModule)
+	}
+	if d.EnvoyVersion != opts.EnvoyVersion {
+		return nil, fmt.Errorf("envoy_version %s does not match ENVOY_VERSION %s: a dynamic module only works with the exact Envoy version whose SDK it was built against; rebuild the module against Envoy %s's SDK (and set envoy_version: %q)", d.EnvoyVersion, opts.EnvoyVersion, opts.EnvoyVersion, opts.EnvoyVersion)
+	}
+	return d, nil
+}
+
+// withFields merges field presence maps.
+func withFields(a, b map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(a)+len(b))
+	for k, v := range a {
+		out[k] = v
+	}
+	for k, v := range b {
+		out[k] = out[k] || v
+	}
+	return out
 }
 
 // onlyFor rejects the set fields (by YAML key) that do not apply to kind.

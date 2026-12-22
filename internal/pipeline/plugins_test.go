@@ -29,7 +29,8 @@ func TestBuildPlugins(t *testing.T) {
   - {name: hdr, kind: wasm, source: {path: /p/hdr.wasm}}
   - {name: idle, kind: wasm, source: {path: /p/idle.wasm}}
   - {name: proc, kind: ext_proc}
-`))
+`), plugins.Options{})
+
 	docker := model.Configuration{HTTP: model.HTTPConfiguration{
 		Routes: map[string]model.Route{
 			"a":    {Subdomain: "a", RouterName: "a", Source: model.SourceDocker, Endpoints: ep("10.0.0.1"), MiddlewareNames: []string{"hdr"}},
@@ -79,7 +80,7 @@ func TestBuildPluginAttempts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cat := plugins.Parse("/etc/plugins.yaml", []byte("plugins:\n  - {name: hdr, kind: wasm, source: {path: /p/hdr.wasm}}\n"))
+	cat := plugins.Parse("/etc/plugins.yaml", []byte("plugins:\n  - {name: hdr, kind: wasm, source: {path: /p/hdr.wasm}}\n"), plugins.Options{})
 	build := func(attempts map[string]int) (string, string, int) {
 		t.Helper()
 		res, err := Build(SnapshotConfig(&cfg, logger), Inputs{Plugins: cat, PluginAttempts: attempts}, logger)

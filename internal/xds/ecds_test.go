@@ -71,7 +71,8 @@ func TestPluginFiltersAreECDSReferences(t *testing.T) {
   - {name: openw, kind: wasm, failure_mode: open, source: {path: /p/b.wasm}}
   - {name: closedp, kind: ext_proc, service: {address: "p:9000"}}
   - {name: openp, kind: ext_proc, failure_mode: open, service: {address: "q:9000", tls: true}}
-`))
+`), plugins.Options{})
+
 	if len(cat.Plugins) != 4 {
 		t.Fatalf("catalog: %v", cat.Invalid)
 	}
@@ -226,8 +227,8 @@ func TestCatalogEditsOnlyChangeECDS(t *testing.T) {
 	} {
 		for bname, build := range ecdsBuilders {
 			t.Run(tc.name+"/"+bname, func(t *testing.T) {
-				before := plugins.Parse("/etc/plugins.yaml", []byte(ecdsEditBase))
-				after := plugins.Parse("/etc/plugins.yaml", []byte(tc.catalog))
+				before := plugins.Parse("/etc/plugins.yaml", []byte(ecdsEditBase), plugins.Options{})
+				after := plugins.Parse("/etc/plugins.yaml", []byte(tc.catalog), plugins.Options{})
 				if len(after.Invalid) > 0 || after.LoadErr != nil {
 					t.Fatalf("edited catalog: %v %v", after.LoadErr, after.Invalid)
 				}
@@ -269,7 +270,7 @@ func TestCatalogEditsOnlyChangeECDS(t *testing.T) {
 // TestPluginRoutesComeAndGoKeepListenerAndECDS: enabling plugins on routers
 // only changes RDS.
 func TestPluginRoutesComeAndGoKeepListenerAndECDS(t *testing.T) {
-	cat := plugins.Parse("/etc/plugins.yaml", []byte(ecdsEditBase))
+	cat := plugins.Parse("/etc/plugins.yaml", []byte(ecdsEditBase), plugins.Options{})
 	for bname, build := range ecdsBuilders {
 		t.Run(bname, func(t *testing.T) {
 			a, err := build(map[string]model.Route{"www": pluginRoute("www")}, pluginTestConfig(cat))
@@ -300,7 +301,7 @@ func TestPluginRoutesComeAndGoKeepListenerAndECDS(t *testing.T) {
 // the wrapped wasm extension of that plugin's ECDS resource and nothing
 // else; ext_proc plugins ignore attempts.
 func TestPluginAttemptsOnlyChangeTheirECDSResource(t *testing.T) {
-	cat := plugins.Parse("/etc/plugins.yaml", []byte(ecdsEditBase))
+	cat := plugins.Parse("/etc/plugins.yaml", []byte(ecdsEditBase), plugins.Options{})
 	routes := map[string]model.Route{"a": pluginRoute("a", model.PluginMiddleware{Name: "loc"})}
 	for bname, build := range ecdsBuilders {
 		t.Run(bname, func(t *testing.T) {
@@ -326,8 +327,8 @@ func TestPluginAttemptsOnlyChangeTheirECDSResource(t *testing.T) {
 			if !proto.Equal(rem, wasmOf(t, a, "rem")) {
 				t.Errorf("attempt changed the wasm config: %v", rem)
 			}
-			if got := wasmInnerName(3); got != "envoy.filters.http.wasm.retry-3" {
-				t.Errorf("wasmInnerName(3) = %s", got)
+			if got := innerExtensionName(wasmFilterBaseName, 3); got != "envoy.filters.http.wasm.retry-3" {
+				t.Errorf("innerExtensionName(wasmFilterBaseName, 3) = %s", got)
 			}
 		})
 	}
@@ -337,7 +338,7 @@ func TestPluginAttemptsOnlyChangeTheirECDSResource(t *testing.T) {
 // plugin's ECDS config inline, with nack_on_code_cache_miss cleared, and
 // a reference to a missing resource is an error.
 func TestStaticBootstrapInlinesECDS(t *testing.T) {
-	cat := plugins.Parse("/etc/plugins.yaml", []byte(ecdsEditBase))
+	cat := plugins.Parse("/etc/plugins.yaml", []byte(ecdsEditBase), plugins.Options{})
 	snap, err := BuildSnapshotForConfig("1", model.HTTPConfiguration{Routes: map[string]model.Route{}}, pluginTestConfig(cat))
 	if err != nil {
 		t.Fatal(err)

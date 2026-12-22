@@ -112,7 +112,7 @@ func TestState_JSON(t *testing.T) {
 		t.Errorf("version/updated_at = %v/%v", doc["version"], doc["updated_at"])
 	}
 	assertKeys(t, "settings", doc["settings"].(map[string]any), "base_domain", "http_port", "https_port", "xds_port",
-		"docker_network", "cert_secret_name", "acme_sds_cluster_name", "static_config_path", "plugins_config_path", "tracing")
+		"docker_network", "cert_secret_name", "acme_sds_cluster_name", "static_config_path", "plugins_config_path", "envoy_version", "tracing")
 	assertKeys(t, "tracing", doc["settings"].(map[string]any)["tracing"].(map[string]any), "enabled", "otlp_endpoint", "otlp_cluster", "service_name", "sampling")
 	routes := doc["routes"].([]any)
 	assertKeys(t, "route", routes[0].(map[string]any), "subdomain", "host", "source", "endpoints", "origin")
