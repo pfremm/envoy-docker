@@ -106,10 +106,11 @@ func bufferLimitRouteFilterConfig(b *model.BufferingMiddleware) *anypb.Any {
 }
 
 // routeHasBuffering reports whether a route's middleware chain buffers
-// request bodies.
+// request bodies, or (an ext_proc plugin with a buffered body mode) request
+// or response bodies.
 func routeHasBuffering(route model.Route) bool {
 	for _, m := range route.Middlewares {
-		if m.Buffering != nil {
+		if m.Buffering != nil || (m.Plugin != nil && m.Plugin.BuffersBody) {
 			return true
 		}
 	}

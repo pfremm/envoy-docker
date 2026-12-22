@@ -32,6 +32,28 @@ admin:
       address: 127.0.0.1
       port_value: ${ENVOY_ADMIN_PORT}
 
+# Plugins: a bootstrap Wasm service that creates one V8 VM at startup.
+# REQUIRED when the plugin catalog may hold wasm plugins. On CPUs with
+# memory protection keys (pku), Envoy crashes (SEGFAULT) when its first V8
+# VM is created after the worker threads started, e.g. when the first wasm
+# plugin is added to a running Envoy, or a plugin whose first config was
+# rejected is fixed later. Creating one VM here, before the workers start,
+# avoids it. The module is envoy-control-plane's do-nothing placeholder
+# (xds.PlaceholderWasmModule; a test keeps the bytes in sync).
+bootstrap_extensions:
+  - name: envoy.bootstrap.wasm
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.wasm.v3.WasmService
+      singleton: true
+      config:
+        name: v8_init
+        vm_config:
+          vm_id: v8_init
+          runtime: envoy.wasm.runtime.v8
+          code:
+            local:
+              inline_bytes: AGFzbQEAAAABCQJgAABgAX8BfwMDAgABBQMBAAEHPwMGbWVtb3J5AgAXcHJveHlfYWJpX3ZlcnNpb25fMF8yXzEAABhwcm94eV9vbl9tZW1vcnlfYWxsb2NhdGUAAQoJAgIACwQAQQAL
+
 dynamic_resources:
   ads_config:
     api_type: GRPC

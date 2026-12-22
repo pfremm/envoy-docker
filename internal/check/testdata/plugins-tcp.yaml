@@ -1,0 +1,20 @@
+plugins:
+  - name: wasm-header
+    kind: wasm
+    source: {path: /etc/envoy/plugins/wasm_header.wasm}
+  - name: tcp-stats
+    kind: wasm
+    layer: network
+    source: {path: /etc/envoy/plugins/wasm_tcp_stats.wasm}
+    config: {tag: default}
+  - name: tcp-native
+    kind: dynamic_module
+    layer: network
+    failure_mode: open
+    module: tcpstats
+    envoy_version: "1.37.0"
+  - name: tcp-phase
+    kind: wasm
+    layer: network
+    phase: pre_auth
+    source: {path: /etc/envoy/plugins/wasm_tcp_stats.wasm}

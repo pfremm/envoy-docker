@@ -3,10 +3,14 @@ package xds
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 )
 
 // AckObserver is told about every ACK and NACK Envoy sends and about every
@@ -37,6 +41,12 @@ const (
 	// before they are stored, logged or shown on the info page.
 	maxNodeIDLen = 256
 	maxErrorLen  = 2048
+	// maxECDSResends bounds how often one stream is re-sent the same ECDS
+	// version it NACKed before the watch is held (see Request).
+	maxECDSResends = 64
+	// maxNackErrors bounds the distinct errors kept for one NACKed ECDS
+	// version.
+	maxNackErrors = 16
 )
 
 // AckState is the ACK/NACK state of one xDS type for one Envoy node.
@@ -54,6 +64,8 @@ type AckState struct {
 	// The last NACK: the rejected version (the version of the response
 	// the NACK answered; "" if that response is no longer known), its
 	// nonce, Envoy's error message and the time. Zero if never NACKed.
+	// For ECDS, every distinct error NACKed for the same version is kept,
+	// joined with "; " (Envoy reports one failing plugin per NACK).
 	NackedVersion string
 	NackNonce     string
 	NackError     string
@@ -61,7 +73,10 @@ type AckState struct {
 
 	// Nacked reports whether the newest response of this type was
 	// NACKed and no ACK has superseded it yet: Envoy is still running an
-	// older config for this type.
+	// older config for this type. For ECDS only an ACK of a version other
+	// than NackedVersion supersedes it: Envoy records a resource's hash
+	// before applying it, so when the rejected version is sent again it
+	// skips the rejected resource and ACKs, still running the old config.
 	Nacked bool
 }
 
@@ -80,6 +95,15 @@ type ackStream struct {
 	attached bool
 	typeURL  string
 	sent     map[string][]sentResponse
+	// resends counts, per type, the NACKs of the same version answered
+	// with a re-send (ECDS only).
+	resends map[string]resendCount
+}
+
+// resendCount is how many NACKs of version were answered with a re-send.
+type resendCount struct {
+	version string
+	n       int
 }
 
 // ackNode is the per-node state kept across stream reconnects.
@@ -87,6 +111,9 @@ type ackNode struct {
 	openStreams int
 	lastSeen    time.Time
 	types       map[string]*AckState
+	// nackErrors holds, per ECDS type, the distinct errors NACKed for
+	// the type's NackedVersion.
+	nackErrors map[string][]string
 }
 
 type ackStreamKey struct {
@@ -131,7 +158,7 @@ func (t *AckTracker) StreamOpened(id int64, delta bool, typeURL string) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.streams[ackStreamKey{id, delta}] = &ackStream{typeURL: typeURL, sent: map[string][]sentResponse{}}
+	t.streams[ackStreamKey{id, delta}] = &ackStream{typeURL: typeURL, sent: map[string][]sentResponse{}, resends: map[string]resendCount{}}
 }
 
 // StreamClosed drops the stream's state. The node's ACK/NACK state stays.
@@ -181,7 +208,7 @@ func (t *AckTracker) stream(id int64, delta bool) *ackStream {
 	key := ackStreamKey{id, delta}
 	s := t.streams[key]
 	if s == nil {
-		s = &ackStream{sent: map[string][]sentResponse{}}
+		s = &ackStream{sent: map[string][]sentResponse{}, resends: map[string]resendCount{}}
 		t.streams[key] = s
 	}
 	return s
@@ -217,8 +244,11 @@ type ackEvent struct {
 	kind ackKind
 	// recovered: an ACK ending a NACK; nackingStarted: a NACK starting
 	// one. Both are false for types past maxTypesPerNode. repeat: a NACK
-	// identical (version and error) to the one before it.
-	recovered, nackingStarted, repeat bool
+	// identical (version and error) to the one before it (for ECDS: to
+	// any one of the same version). stillNacked: an ECDS ACK of the
+	// NACKed version, which does not end the NACK. resend: an ECDS NACK
+	// to answer with a re-send of the same version.
+	recovered, nackingStarted, repeat, stillNacked, resend bool
 	// found: the nonce named a response the stream still remembers.
 	found bool
 	// evicted lists the type URLs an evicted node was still NACKing.
@@ -237,6 +267,15 @@ type ackEvent struct {
 // that version to the cache as the request's version_info (see
 // Callbacks.OnStreamRequest), so the cache holds the watch until the next
 // snapshot instead of re-sending the rejected one at once.
+//
+// ECDS is the exception: Envoy applies an ECDS response's resources one by
+// one and stops at the first it rejects, so the plugins after it were not
+// updated. Re-sending the same version makes Envoy skip the rejected one
+// (it already has its hash) and apply the rest, so an ECDS NACK is
+// answered with a re-send (hold false), at most maxECDSResends times per
+// version and stream; past that the watch is held like any other type.
+//
+// Every NACK, held or not, returns the rejected version ("" if unknown).
 func (t *AckTracker) Request(id int64, delta bool, req Request) (rejected string, hold bool) {
 	if t == nil {
 		return "", false
@@ -247,7 +286,7 @@ func (t *AckTracker) Request(id int64, delta bool, req Request) (rejected string
 	}
 	switch ev.kind {
 	case kindNack:
-		hold = !delta && ev.found
+		hold = !delta && ev.found && !ev.resend
 		// Envoy NACKs the same version again only if it is sent again
 		// (a reconnect, or an unknown nonce): only the first of a run is
 		// an error.
@@ -258,7 +297,7 @@ func (t *AckTracker) Request(id int64, delta bool, req Request) (rejected string
 		t.logger.Log(context.Background(), level, "envoy rejected xds config (NACK)",
 			"node", ev.node, "type", ev.typeURL, "rejected_version", ev.version,
 			"nonce", ev.nonce, "accepted_version", ev.accepted, "error", ev.error,
-			"held_until_next_snapshot", hold)
+			"held_until_next_snapshot", hold, "resent", ev.resend)
 		if t.observer != nil {
 			t.observer.XDSNack(ev.typeURL)
 		}
@@ -267,11 +306,15 @@ func (t *AckTracker) Request(id int64, delta bool, req Request) (rejected string
 		}
 		return ev.version, hold
 	case kindAck:
-		if ev.recovered {
+		switch {
+		case ev.recovered:
 			t.logger.Info("envoy accepted xds config after NACK",
 				"node", ev.node, "type", ev.typeURL, "version", ev.version, "nonce", ev.nonce)
 			t.notifyNacking(ev.typeURL, false)
-		} else {
+		case ev.stillNacked:
+			t.logger.Debug("envoy acked the version it rejected; the rejected resource is still not applied",
+				"node", ev.node, "type", ev.typeURL, "version", ev.version, "nonce", ev.nonce)
+		default:
 			t.logger.Debug("envoy acked xds config",
 				"node", ev.node, "type", ev.typeURL, "version", ev.version, "nonce", ev.nonce)
 		}
@@ -334,12 +377,37 @@ func (t *AckTracker) request(id int64, delta bool, req Request) ackEvent {
 	}
 
 	ev.node, ev.typeURL, ev.nonce, ev.found = s.node, typeURL, req.ResponseNonce, found
+	ecds := typeURL == resourcev3.ExtensionConfigType
 	if req.Nack {
 		ev.kind, ev.version, ev.accepted = kindNack, version, req.VersionInfo
 		ev.error = truncate(req.ErrorDetail, maxErrorLen)
 		ev.nackingStarted = tracked && !st.Nacked
-		ev.repeat = tracked && st.Nacked && st.NackedVersion == version && st.NackError == ev.error
-		st.NackedVersion, st.NackNonce, st.NackError, st.NackedAt = version, req.ResponseNonce, ev.error, now
+		sameVersion := tracked && st.Nacked && st.NackedVersion == version
+		if ecds && !delta && found {
+			r := s.resends[typeURL]
+			if r.version != version {
+				r = resendCount{version: version}
+			}
+			r.n++
+			s.resends[typeURL] = r
+			ev.resend = r.n <= maxECDSResends
+		}
+		errorText := ev.error
+		switch {
+		case ecds && tracked && sameVersion && version != "":
+			errs := n.nackErrors[typeURL]
+			ev.repeat = slices.Contains(errs, ev.error)
+			if !ev.repeat && len(errs) < maxNackErrors {
+				errs = append(errs, ev.error)
+				n.nackErrors[typeURL] = errs
+			}
+			errorText = truncate(strings.Join(errs, "; "), maxErrorLen)
+		case ecds && tracked:
+			n.nackErrors[typeURL] = []string{ev.error}
+		default:
+			ev.repeat = sameVersion && st.NackError == ev.error
+		}
+		st.NackedVersion, st.NackNonce, st.NackError, st.NackedAt = version, req.ResponseNonce, errorText, now
 		st.Nacked = true
 		return ev
 	}
@@ -349,8 +417,15 @@ func (t *AckTracker) request(id int64, delta bool, req Request) ackEvent {
 		version = req.VersionInfo
 	}
 	ev.kind, ev.version = kindAck, version
-	ev.recovered = st.Nacked
-	st.AckedVersion, st.AckedAt, st.Nacked = version, now, false
+	// An ECDS ACK of the version this node NACKed (a re-send, or after a
+	// reconnect) does not mean the rejected resource was applied.
+	ev.stillNacked = ecds && st.Nacked && version != "" && version == st.NackedVersion
+	ev.recovered = st.Nacked && !ev.stillNacked
+	st.AckedVersion, st.AckedAt = version, now
+	if !ev.stillNacked {
+		st.Nacked = false
+		delete(n.nackErrors, typeURL)
+	}
 	return ev
 }
 
@@ -368,7 +443,7 @@ func (t *AckTracker) attach(s *ackStream, now time.Time) []string {
 	if len(t.nodes) >= maxTrackedNodes {
 		evicted = t.evictOne()
 	}
-	t.nodes[s.node] = &ackNode{openStreams: 1, lastSeen: now, types: map[string]*AckState{}}
+	t.nodes[s.node] = &ackNode{openStreams: 1, lastSeen: now, types: map[string]*AckState{}, nackErrors: map[string][]string{}}
 	return evicted
 }
 

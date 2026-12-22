@@ -1,9 +1,14 @@
-# Example wiring of: this control plane + Envoy + a placeholder for the
-# separate envoy-acme control plane + one auto-routed demo service.
+# Feature showcase: this control plane + Envoy + the separate envoy-acme
+# control plane (commented out below) + demo services for middlewares, SSO,
+# a named HTTP entrypoint and TCP routing. A reference to copy from.
 #
-# envoy-acme is NOT part of this repo. It must serve TLS certs via SDS
-# (gRPC) reachable at ACME_SDS_HOST:ACME_SDS_PORT below, for a secret named
-# CERT_SECRET_NAME covering *.${BASE_DOMAIN}.
+# For a minimal stack you can deploy as is, use deploy/docker-compose.yml
+# (see README.md "Getting started").
+#
+# envoy-acme (https://github.com/pfremm/envoy-acme) is NOT part of this repo.
+# It must serve TLS certs via SDS (gRPC) reachable at
+# ACME_SDS_HOST:ACME_SDS_PORT below, for a secret named CERT_SECRET_NAME
+# covering *.${BASE_DOMAIN}.
 
 services:
   # Docker API access goes through a filtering proxy that only allows the
@@ -42,6 +47,11 @@ services:
       # (see docs/LABELS.md "SSO"). Unset disables SSO. The profiles' secret
       # files are mounted into the envoy service, not here.
       SSO_CONFIG_PATH: /etc/envoy-control-plane/sso.yaml
+      # The exact version (x.y.z) of the Envoy below, required by
+      # dynamic_module plugins (native code; docs/LABELS.md "Dynamic modules
+      # (native code)"), which must be built for exactly that version. An
+      # Envoy reporting another version is logged as an error.
+      # ENVOY_VERSION: "1.37.0"
       # Optional TCP routing/TLS passthrough: "name=port,name2=port2".
       # Container labels may only select among these names (see docs/LABELS.md);
       # they can never bind a new host port of their own.
@@ -121,6 +131,9 @@ services:
     # mounted, which is why the proxy is the default.
 
   envoy:
+    # With dynamic_module plugins, pin the exact tag matching ENVOY_VERSION
+    # (e.g. envoyproxy/envoy:v1.37.0): v1.37-latest moves to newer patch
+    # releases, whose ABI differs from the one the modules were built for.
     image: envoyproxy/envoy:v1.37-latest
     depends_on:
       - envoy-control-plane
@@ -132,6 +145,10 @@ services:
       ACME_SDS_CLUSTER_NAME: acme_sds_cluster
       ENVOY_ADMIN_PORT: "9901"
       ENVOY_NODE_ID: envoy-1
+      # Where Envoy loads dynamic modules from (lib<module>.so); mount the
+      # directory read-only below. A module runs unsandboxed inside Envoy:
+      # only mount builds you trust.
+      # ENVOY_DYNAMIC_MODULES_SEARCH_PATH: /etc/envoy/modules
       # xDS mTLS client side, used by bootstrap-mtls.yaml.tmpl only (the
       # plaintext template has no such placeholders, so the sed below is
       # harmless without them). XDS_SERVER_NAME must be a DNS SAN of the
@@ -166,6 +183,9 @@ services:
       # xDS mTLS client certificate, key and the CA that signed the control
       # plane's server certificate.
       # - ./secrets/xds/envoy:/etc/envoy/xds:ro
+      # Dynamic modules (ENVOY_DYNAMIC_MODULES_SEARCH_PATH), read-only: a
+      # writable module directory is code execution inside Envoy.
+      # - ./modules:/etc/envoy/modules:ro
       # File-based SDS secrets referenced by the SSO profiles' sds_path
       # (sso-nas-hmac.yaml plus sso-nas-client.yaml for a confidential
       # client or sso-nas-token.yaml for a public one; format in
@@ -192,14 +212,25 @@ services:
     networks:
       - proxy
 
+  # envoy-acme, as in deploy/docker-compose.yml. The SDS secret it serves is
+  # named after the site `name` in sites.yaml, which must equal
+  # CERT_SECRET_NAME (format: deploy/envoy-acme/sites.example.yaml).
   # envoy-acme:
-  #   image: your-envoy-acme-image
+  #   image: ghcr.io/pfremm/envoy-acme:latest
+  #   command: ["/envoy-acme", "start"]
   #   environment:
-  #     BASE_DOMAIN: nas.pfrem.me
-  #     CERT_SECRET_NAME: wildcard-cert
-  #     SDS_PORT: "19000"
+  #     LOG_LEVEL: info
+  #     STORE: file
+  #     STORE_FILE_BASE: /data
+  #     XDS_LISTEN: 0.0.0.0:19000 # = ACME_SDS_PORT; the default 127.0.0.1:20000 is unreachable from Envoy
+  #     CA_DIR: https://acme-staging-v02.api.letsencrypt.org/directory # staging; production: https://acme-v02.api.letsencrypt.org/directory
+  #     CONFIG_FILE: /etc/envoy-acme/sites.yaml
+  #   volumes:
+  #     - ./envoy-acme/sites.yaml:/etc/envoy-acme/sites.yaml:ro
+  #     - acme-data:/data
   #   networks:
   #     - proxy
+  # (and add a top-level `volumes: {acme-data: {}}`)
 
   # Demo service: automatically becomes https://myapp.nas.pfrem.me
   myapp:

@@ -13,12 +13,17 @@ const (
 	KindService    = "service"
 	KindTCPRouter  = "tcp_router"
 	KindTCPService = "tcp_service"
+	// KindTCPMiddleware is an envoy.tcp.middlewares definition.
+	KindTCPMiddleware = "tcp_middleware"
 	// KindContainer is a whole container skipped because its labels could
 	// not even be attributed to individual routers.
 	KindContainer = "container"
 	// KindFile is a whole config file that failed to reload; the last
 	// good version of it stays in use.
 	KindFile = "file"
+	// KindPlugin is a plugin catalog entry (PLUGINS_CONFIG_PATH) that
+	// failed validation.
+	KindPlugin = "plugin"
 )
 
 // Rejection records one router, middleware or service that discovery, the

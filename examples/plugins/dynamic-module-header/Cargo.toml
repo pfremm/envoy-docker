@@ -1,0 +1,20 @@
+[package]
+name = "dynamic-module-header"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+# Envoy loads lib<name>.so: the catalog entry's module is "header".
+name = "header"
+crate-type = ["cdylib"]
+
+[dependencies]
+# The SDK of the exact Envoy release the module runs in: its tag must match
+# ENVOY_VERSION (build.sh checks), and Cargo.lock pins the tag's commit.
+envoy-proxy-dynamic-modules-rust-sdk = { git = "https://github.com/envoyproxy/envoy", tag = "v1.37.0" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+strip = "debuginfo"

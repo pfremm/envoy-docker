@@ -1,17 +1,26 @@
 package xds_test
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	bootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
+	wasmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/wasm/v3"
+	"google.golang.org/protobuf/encoding/protojson"
 	"gopkg.in/yaml.v3"
 
 	"github.com/bryanpfremm/envoy-control-plane/internal/testpki"
+	"github.com/bryanpfremm/envoy-control-plane/internal/xds"
 )
 
 const (
@@ -120,6 +129,48 @@ func TestBootstrapTemplatesBindAdminToLoopback(t *testing.T) {
 	}
 }
 
+// templateTestVars are placeholder values rendering a template that parses
+// (ports are numbers).
+var templateTestVars = map[string]string{
+	"ENVOY_NODE_ID": "envoy-test", "ENVOY_ADMIN_PORT": "0", "CONTROL_PLANE_HOST": "127.0.0.1", "XDS_PORT": "1",
+	"ACME_SDS_HOST": "127.0.0.1", "ACME_SDS_PORT": "1", "ACME_SDS_CLUSTER_NAME": "acme_sds_cluster",
+	"XDS_SERVER_NAME": "envoy-control-plane", "XDS_CLIENT_CERT_FILE": "/c.crt", "XDS_CLIENT_KEY_FILE": "/c.key", "XDS_CA_FILE": "/ca.crt",
+}
+
+// TestBootstrapTemplatesCreateV8AtStartup: both templates carry the
+// envoy.bootstrap.wasm singleton that creates the first V8 VM before the
+// worker threads start, running exactly xds.PlaceholderWasmModule.
+func TestBootstrapTemplatesCreateV8AtStartup(t *testing.T) {
+	for _, path := range []string{plainTemplate, mtlsTemplate} {
+		var doc any
+		if err := yaml.Unmarshal([]byte(renderTemplate(t, path, templateTestVars)), &doc); err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		js, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := &bootstrapv3.Bootstrap{}
+		if err := protojson.Unmarshal(js, b); err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		if len(b.BootstrapExtensions) != 1 || b.BootstrapExtensions[0].GetName() != "envoy.bootstrap.wasm" {
+			t.Fatalf("%s: bootstrap_extensions = %v", path, b.BootstrapExtensions)
+		}
+		svc := &wasmv3.WasmService{}
+		if err := b.BootstrapExtensions[0].GetTypedConfig().UnmarshalTo(svc); err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		vm := svc.GetConfig().GetVmConfig()
+		if !svc.Singleton || svc.GetConfig().GetName() != "v8_init" || vm.GetVmId() != "v8_init" || vm.GetRuntime() != "envoy.wasm.runtime.v8" {
+			t.Errorf("%s: wasm service = %v", path, svc)
+		}
+		if got := vm.GetCode().GetLocal().GetInlineBytes(); !bytes.Equal(got, xds.PlaceholderWasmModule) {
+			t.Errorf("%s: inline module differs from xds.PlaceholderWasmModule", path)
+		}
+	}
+}
+
 // renderTemplate substitutes every ${VAR} in the template at path from vars,
 // failing on a placeholder without a value.
 func renderTemplate(t *testing.T, path string, vars map[string]string) string {
@@ -186,4 +237,73 @@ func TestEnvoyValidatesBootstrapTemplates(t *testing.T) {
 	if _, err := validate("bootstrap-mtls-missing-ca.yaml", renderTemplate(t, mtlsTemplate, missing)); err == nil {
 		t.Fatal("envoy accepted the mTLS bootstrap with a missing CA file")
 	}
+}
+
+// TestEnvoyStartsBootstrapWasmService starts a real Envoy on the rendered
+// plaintext template (validate mode does not create bootstrap extensions)
+// and waits for the V8 VM of envoy.bootstrap.wasm to be created; a broken
+// module stops Envoy instead, so the extension really runs. Skipped
+// unless ENVOY_BIN is set.
+func TestEnvoyStartsBootstrapWasmService(t *testing.T) {
+	envoyBin := os.Getenv("ENVOY_BIN")
+	if envoyBin == "" {
+		t.Skip("ENVOY_BIN not set")
+	}
+	dir := t.TempDir()
+	run := func(name, rendered string) (string, bool) {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(rendered), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, envoyBin, "-c", path, "--disable-hot-restart", "--use-dynamic-base-id",
+			"--log-level", "warn", "--component-log-level", "wasm:debug")
+		var out syncBuf
+		cmd.Stdout, cmd.Stderr = &out, &out
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		for {
+			select {
+			case <-done:
+				return out.String(), false
+			case <-time.After(20 * time.Millisecond):
+				if strings.Contains(out.String(), "Base Wasm created") {
+					_ = cmd.Process.Kill()
+					<-done
+					return out.String(), true
+				}
+			}
+		}
+	}
+	rendered := renderTemplate(t, plainTemplate, templateTestVars)
+	if out, ok := run("bootstrap.yaml", rendered); !ok {
+		t.Fatalf("envoy did not create the bootstrap V8 VM:\n%s", out)
+	}
+	re := regexp.MustCompile(`inline_bytes: \S+`)
+	if out, ok := run("broken.yaml", re.ReplaceAllString(rendered, "inline_bytes: AAAA")); ok {
+		t.Fatalf("envoy created a VM from a broken module:\n%s", out)
+	}
+}
+
+// syncBuf is a bytes.Buffer safe for a process's concurrent writes and the
+// test's reads.
+type syncBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

@@ -11,6 +11,7 @@ import (
 
 	"github.com/bryanpfremm/envoy-control-plane/internal/accesslog"
 	"github.com/bryanpfremm/envoy-control-plane/internal/frontdoor"
+	"github.com/bryanpfremm/envoy-control-plane/internal/plugins"
 	"github.com/bryanpfremm/envoy-control-plane/internal/tracing"
 )
 
@@ -47,6 +48,19 @@ type Config struct {
 	// file (see docs/LABELS.md "SSO"). Unset disables SSO: routers with an
 	// .sso label are rejected. The file is re-read on every snapshot build.
 	SSOConfigPath string
+
+	// PluginsConfigPath, if set, points at the operator's plugin catalog
+	// YAML file (see docs/LABELS.md "Plugins"). Unset means no plugins:
+	// routers using a plugin middleware are rejected. The file is re-read
+	// on every snapshot build.
+	PluginsConfigPath string
+
+	// EnvoyVersion, if set (ENVOY_VERSION), is the exact version (x.y.z,
+	// a leading 'v' stripped) of the Envoy this control plane configures.
+	// dynamic_module plugins require it and must have been built for it,
+	// and a connecting Envoy reporting another version is logged as an
+	// error. "" when unset.
+	EnvoyVersion string
 
 	// DockerHost, if set, overrides the Docker client's default connection
 	// target (e.g. a non-default socket path).
@@ -200,6 +214,12 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 	cfg.StaticConfigPath = getenv("STATIC_CONFIG_PATH")
 	cfg.DockerHost = getenv("DOCKER_HOST")
 	cfg.SSOConfigPath = getenv("SSO_CONFIG_PATH")
+	cfg.PluginsConfigPath = getenv("PLUGINS_CONFIG_PATH")
+	if v := getenv("ENVOY_VERSION"); v != "" {
+		if cfg.EnvoyVersion, err = plugins.ParseEnvoyVersion(v); err != nil {
+			return Config{}, fmt.Errorf("ENVOY_VERSION: %w", err)
+		}
+	}
 
 	if v := getenv("RESYNC_INTERVAL"); v != "" {
 		d, err := time.ParseDuration(v)

@@ -377,7 +377,7 @@ func TestComposedAuthFilterOrderAuthorizesFinalRequestAndRemovesCredentials(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	hcm := decodeHCM(t, buildHTTPSListener(httpsListenerName, 443, httpsRouteConfigName, "cert", "sds", plan, nil, frontdoor.Defaults(), accesslog.Defaults(), tracing.Defaults()))
+	hcm := decodeHCM(t, buildHTTPSListener(httpsListenerName, 443, httpsRouteConfigName, "cert", "sds", plan, nil, nil, frontdoor.Defaults(), accesslog.Defaults(), tracing.Defaults()))
 	got := strings.Join(subsequence(filterNames(hcm), basicAuthFilterName, mutationFilterName, extAuthzFilterName, basicAuthRemoveFilterName, wellknown.CORS, wellknown.Router), ",")
 	want := strings.Join([]string{
 		basicAuthFilterName,
@@ -403,7 +403,7 @@ func TestBasicAuthRealmUsesPreAuthResponseFilter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	names := filterNames(&hcmv3.HttpConnectionManager{HttpFilters: buildHTTPSFilters(plan, nil, "")})
+	names := filterNames(&hcmv3.HttpConnectionManager{HttpFilters: buildHTTPSFilters(plan, nil, nil, "")})
 	if got := subsequence(names, basicAuthRealmFilterName, basicAuthFilterName); len(got) != 2 || got[0] != basicAuthRealmFilterName {
 		t.Fatalf("realm response filter must run before basic auth: %v", names)
 	}

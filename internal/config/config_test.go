@@ -413,3 +413,22 @@ func TestLoadMetrics(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadEnvoyVersion(t *testing.T) {
+	for value, want := range map[string]string{"": "", "1.37.0": "1.37.0", "v1.37.11": "1.37.11", " 1.38.2 ": "1.38.2"} {
+		cfg, err := LoadFrom(func(k string) string {
+			return map[string]string{"BASE_DOMAIN": "example.com", "ENVOY_VERSION": value}[k]
+		})
+		if err != nil || cfg.EnvoyVersion != want {
+			t.Errorf("ENVOY_VERSION=%q: %q, %v; want %q", value, cfg.EnvoyVersion, err, want)
+		}
+	}
+	for _, bad := range []string{"1.37", "v1.37-latest", "1.37.0-dev", "latest", "1.37.x", "01.37.0"} {
+		_, err := LoadFrom(func(k string) string {
+			return map[string]string{"BASE_DOMAIN": "example.com", "ENVOY_VERSION": bad}[k]
+		})
+		if err == nil || !strings.Contains(err.Error(), "ENVOY_VERSION") || !strings.Contains(err.Error(), "exact") {
+			t.Errorf("ENVOY_VERSION=%q: %v", bad, err)
+		}
+	}
+}

@@ -1,0 +1,20 @@
+# envoy-acme sites config. Copy to envoy-acme/sites.yaml (git-ignored: it
+# holds DNS provider credentials) and edit.
+# Format: https://github.com/pfremm/envoy-acme#sites-config
+# DNS-01 providers and their variables: https://go-acme.github.io/lego/dns/
+sites:
+  - name: wildcard-cert   # SDS secret name; must equal CERT_SECRET_NAME
+    provider: cloudflare  # lego DNS-01 provider name
+    email: you@example.com
+    domains:
+      - "example.com"
+      - "*.example.com"
+    legoenv:
+      - CF_DNS_API_TOKEN=changeme
+    # Route 53 instead:
+    # provider: route53
+    # legoenv:
+    #   - AWS_REGION=us-east-1
+    #   - AWS_ACCESS_KEY_ID=changeme
+    #   - AWS_SECRET_ACCESS_KEY=changeme
+    #   - AWS_HOSTED_ZONE_ID=changeme

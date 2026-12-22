@@ -33,10 +33,11 @@ type parsedTCPRouter struct {
 	prioritySet    bool
 	tlsPassthrough bool
 	network        string
+	middlewares    []string
 }
 
 // parseTCPRouters extracts envoy.tcp.routers.<name>.{rule,service,
-// entrypoints,priority,tls.passthrough,network} labels into one
+// entrypoints,priority,tls.passthrough,network,middlewares} labels into one
 // parsedTCPRouter per <name>. Return shape mirrors parseRouters: valid
 // routers, a name -> error map for routers rejected on their own, and a
 // structural error (empty router name) that skips the whole container.
@@ -94,6 +95,13 @@ func parseTCPRouters(labels map[string]string) (map[string]parsedTCPRouter, map[
 			r.tlsPassthrough = v
 		case "network":
 			r.network = value
+		case "middlewares":
+			mws, err := splitEscapedList(key, value)
+			if err != nil {
+				bad[name] = err
+				continue
+			}
+			r.middlewares = mws
 		default:
 			continue
 		}
@@ -260,6 +268,14 @@ func discoverTCPCounted(containers []container.Summary, defaultNetwork string, l
 	}
 	parsed := make([]parsedTCPContainer, 0, len(containers))
 	services := map[string]model.TCPService{}
+	// TCP middlewares are global across containers, like the HTTP ones: a
+	// name defined differently by two containers is invalid, identical
+	// definitions are fine.
+	middlewares := map[string]model.Middleware{}
+	invalidMiddlewares := map[string]error{}
+	// httpMiddlewares records the names defined under
+	// envoy.http.middlewares, only to explain a TCP router naming one.
+	httpMiddlewares := map[string]bool{}
 	invalidServices := map[string]error{}
 	// serviceOrigin records the container that invalidated each entry of
 	// invalidServices, for its rejection record.
@@ -280,11 +296,43 @@ func discoverTCPCounted(containers []container.Summary, defaultNetwork string, l
 			logger.Warn("skipping tcp router: invalid envoy labels", "container", name, "router", rn, "error", e)
 			rejected.router(c, model.KindTCPRouter, rn, metrics.ReasonInvalidLabel, e)
 		}
+		defs, badDefs, err := parseTCPMiddlewares(c.Labels)
+		if err != nil {
+			logger.Warn("skipping container with structurally invalid tcp middleware labels", "container", name, "error", err)
+			rejected.routers(c, model.KindTCPRouter, routerNames(routers), metrics.ReasonInvalidLabel, err)
+			continue
+		}
 		drafts, badServices, err := parseTCPServices(c.Labels)
 		if err != nil {
 			logger.Warn("skipping container with invalid tcp service labels", "container", name, "error", err)
 			rejected.routers(c, model.KindTCPRouter, routerNames(routers), metrics.ReasonInvalidLabel, err)
 			continue
+		}
+		for mn, e := range badDefs {
+			invalidMiddlewares[mn] = e
+			delete(middlewares, mn)
+			logger.Warn("discarding invalid tcp middleware", "container", name, "middleware", mn, "error", e)
+			rejected.record(c, model.KindTCPMiddleware, mn, metrics.ReasonInvalidLabel, e)
+		}
+		for mn, def := range defs {
+			if _, bad := invalidMiddlewares[mn]; bad {
+				continue
+			}
+			if old, exists := middlewares[mn]; exists && !reflect.DeepEqual(old, def) {
+				invalidMiddlewares[mn] = fmt.Errorf("tcp middleware %q has conflicting definitions", mn)
+				delete(middlewares, mn)
+				logger.Warn("discarding conflicting tcp middleware", "container", name, "middleware", mn)
+				rejected.record(c, model.KindTCPMiddleware, mn, metrics.ReasonConflict, invalidMiddlewares[mn])
+			} else {
+				middlewares[mn] = def
+			}
+		}
+		for key := range c.Labels {
+			if rest, ok := strings.CutPrefix(key, middlewarePrefix); ok {
+				if mn, _, ok := strings.Cut(rest, "."); ok && mn != "" {
+					httpMiddlewares[mn] = true
+				}
+			}
 		}
 		for sn, e := range badServices {
 			invalidServices[sn] = e
@@ -364,7 +412,7 @@ func discoverTCPCounted(containers []container.Summary, defaultNetwork string, l
 		rejected.recordAt(serviceOrigin[sn], model.KindTCPService, sn, serviceReason(e), e)
 	}
 
-	cfg := model.TCPConfiguration{Routers: map[string]model.TCPRouter{}, Services: services}
+	cfg := model.TCPConfiguration{Routers: map[string]model.TCPRouter{}, Services: services, Middlewares: middlewares}
 	for sn, s := range cfg.Services {
 		if err := s.Validate(); err != nil {
 			invalidServices[sn] = err
@@ -394,6 +442,29 @@ func discoverTCPCounted(containers []container.Summary, defaultNetwork string, l
 				rejected.router(pc.c, model.KindTCPRouter, rn, metrics.ReasonInvalidReference, referenceErr("tcp service", r.service, invalidServices[r.service]))
 				continue
 			}
+			resolvedMiddlewares := make([]model.Middleware, 0, len(r.middlewares))
+			var chainErr error
+			for _, mn := range r.middlewares {
+				def, ok := cfg.Middlewares[mn]
+				if !ok {
+					logger.Warn("skipping tcp router: referenced tcp middleware is unknown or invalid", "container", name, "router", rn, "middleware", mn, "error", invalidMiddlewares[mn])
+					chainErr = referenceErr("tcp middleware", mn, invalidMiddlewares[mn])
+					if invalidMiddlewares[mn] == nil && httpMiddlewares[mn] {
+						chainErr = fmt.Errorf("%w: %q is only defined as an HTTP middleware (%s%s.*), which TCP routers cannot use; define it as %s%s.plugin.name (with a network-layer plugin)", chainErr, mn, middlewarePrefix, mn, tcpMiddlewarePrefix, mn)
+					}
+					break
+				}
+				resolvedMiddlewares = append(resolvedMiddlewares, def)
+			}
+			if chainErr != nil {
+				rejected.router(pc.c, model.KindTCPRouter, rn, metrics.ReasonInvalidReference, chainErr)
+				continue
+			}
+			if err := model.ValidateTCPMiddlewareChain(resolvedMiddlewares); err != nil {
+				logger.Warn("skipping tcp router: invalid middleware chain", "container", name, "router", rn, "error", err)
+				rejected.router(pc.c, model.KindTCPRouter, rn, metrics.ReasonInvalidLabel, err)
+				continue
+			}
 			parsedRule, perr := rule.Parse(r.ruleExpr)
 			if perr != nil {
 				logger.Warn("skipping tcp router: invalid rule expression", "container", name, "router", rn, "rule", r.ruleExpr, "error", perr)
@@ -410,6 +481,10 @@ func discoverTCPCounted(containers []container.Summary, defaultNetwork string, l
 				PrioritySet:    r.prioritySet,
 				TLSPassthrough: r.tlsPassthrough,
 				Origin:         name + "/" + rn,
+			}
+			if len(r.middlewares) > 0 {
+				router.MiddlewareNames = append([]string(nil), r.middlewares...)
+				router.Middlewares = resolvedMiddlewares
 			}
 			if err := router.Validate(); err != nil {
 				logger.Warn("skipping tcp router: invalid router", "container", name, "router", rn, "error", err)

@@ -30,6 +30,7 @@ import (
 	"github.com/bryanpfremm/envoy-control-plane/internal/metrics"
 	"github.com/bryanpfremm/envoy-control-plane/internal/model"
 	"github.com/bryanpfremm/envoy-control-plane/internal/pipeline"
+	"github.com/bryanpfremm/envoy-control-plane/internal/plugins"
 	"github.com/bryanpfremm/envoy-control-plane/internal/sso"
 	"github.com/bryanpfremm/envoy-control-plane/internal/staticconfig"
 	"github.com/bryanpfremm/envoy-control-plane/internal/xds"
@@ -123,6 +124,22 @@ func run(logger *slog.Logger) error {
 		streamObs, ackObs = m, m
 	}
 	callbacks := xds.NewCallbacks(logger, streamObs, ackObs)
+	// An Envoy reporting another version than ENVOY_VERSION is logged:
+	// dynamic modules built for ENVOY_VERSION may crash it.
+	callbacks.SetEnvoyVersion(cfg.EnvoyVersion)
+	// A plugin Envoy cannot load (a remote wasm module it is still
+	// downloading, a missing module file or shared library) is retried:
+	// its NACK nudges pluginRetry after a backoff, and buildLoop rebuilds
+	// with the retrier's attempts, which change the plugin's ECDS resource.
+	pluginRetry := make(chan struct{}, 1)
+	retrier := xds.NewPluginRetrier(logger, func() {
+		select {
+		case pluginRetry <- struct{}{}:
+		default:
+		}
+	})
+	defer retrier.Stop()
+	callbacks.SetNackListener(retrier)
 	adsServer := xds.NewServerWithCallbacks(logger, callbacks, grpcOpts...)
 
 	// SSO profiles are re-read on every snapshot build (each docker event
@@ -130,6 +147,9 @@ func run(logger *slog.Logger) error {
 	// that fails to load never stops the control plane: it only rejects the
 	// sso-labeled routers.
 	ssoLoader := sso.NewLoader(cfg.SSOConfigPath, logger)
+	// The plugin catalog is re-read the same way (plugins.Loader); a file
+	// that stops loading keeps the last good catalog in use.
+	pluginLoader := plugins.NewLoader(cfg.PluginsConfigPath, plugins.Options{EnvoyVersion: cfg.EnvoyVersion}, logger)
 
 	snapCfg := pipeline.SnapshotConfig(&cfg, logger)
 
@@ -152,12 +172,16 @@ func run(logger *slog.Logger) error {
 	applyUpdate := func(dockerConfig model.Configuration) error {
 		start := time.Now()
 		staticRoutes, rejected, staticErr := staticReloader.Current()
+		pluginCatalog := pluginLoader.Current()
 		res, err := pipeline.Build(snapCfg, pipeline.Inputs{
 			Docker:         dockerConfig,
 			StaticRoutes:   staticRoutes,
 			StaticRejected: rejected,
 			StaticFile:     staticconfig.FileRejection(cfg.StaticConfigPath, staticErr),
 			SSO:            ssoLoader.Current(),
+			Plugins:        pluginCatalog,
+			PluginsFile:    pluginLoader.FileRejection(),
+			PluginAttempts: retrier.Attempts(pluginCatalog),
 		}, logger)
 		if err != nil {
 			m.ObserveBuild(time.Since(start), false)
@@ -181,7 +205,7 @@ func run(logger *slog.Logger) error {
 		// ones: route metadata that never reaches Envoy (e.g. the origin
 		// container name after a rename) still shows up.
 		if infoSrv != nil {
-			infoSrv.Update(buildInfoView(cfg, merged, res.Rejections, version))
+			infoSrv.Update(buildInfoView(cfg, merged, res.Rejections, res.Plugins, version))
 		}
 		return nil
 	}
@@ -217,6 +241,7 @@ func run(logger *slog.Logger) error {
 		loop := buildLoop{
 			updates: updates,
 			changed: staticChanged,
+			retry:   pluginRetry,
 			reload:  staticReloader.Reload,
 			apply:   applyUpdate,
 			logger:  logger,
@@ -284,6 +309,7 @@ func run(logger *slog.Logger) error {
 	select {
 	case <-ctx.Done():
 		logger.Info("shutting down")
+		retrier.Stop()
 		adsServer.GracefulStopTimeout(xds.DefaultGracefulStopTimeout)
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -314,13 +340,16 @@ func run(logger *slog.Logger) error {
 }
 
 // buildLoop serializes every snapshot build in one goroutine: one per
-// docker update, and one per static routes file change (rebuilt with the
-// last docker configuration).
+// docker update, one per static routes file change and one per due plugin
+// retry (both rebuilt with the last docker configuration).
 type buildLoop struct {
 	updates <-chan model.Configuration
 	// changed is notified when the static routes file changed; nil without
 	// a static config.
 	changed <-chan struct{}
+	// retry is notified when a failed plugin is due for a retry
+	// (xds.PluginRetrier); nil: never.
+	retry <-chan struct{}
 	// reload re-checks the static routes file. It runs before every docker
 	// build, so each docker event and RESYNC_INTERVAL scan also picks up
 	// file changes the watch missed (e.g. on a single-file bind mount).
@@ -347,13 +376,17 @@ func (l buildLoop) run(last model.Configuration) {
 			if err := l.apply(last); err != nil {
 				l.logger.Error("failed to apply static route update", "error", err)
 			}
+		case <-l.retry:
+			if err := l.apply(last); err != nil {
+				l.logger.Error("failed to apply plugin retry", "error", err)
+			}
 		}
 	}
 }
 
 // buildInfoView converts the current merged route map and the build's
 // rejection records into the read-only view the info page renders.
-func buildInfoView(cfg config.Config, routes map[string]model.Route, rejections []model.Rejection, version string) infoserver.View {
+func buildInfoView(cfg config.Config, routes map[string]model.Route, rejections []model.Rejection, plugs []pipeline.PluginStatus, version string) infoserver.View {
 	names := make([]string, 0, len(routes))
 	for name := range routes {
 		names = append(names, name)
@@ -383,6 +416,22 @@ func buildInfoView(cfg config.Config, routes map[string]model.Route, rejections 
 		rejected = append(rejected, infoserver.Rejection(r))
 	}
 
+	pluginViews := make([]infoserver.Plugin, 0, len(plugs))
+	for _, ps := range plugs {
+		p := ps.Plugin
+		pluginViews = append(pluginViews, infoserver.Plugin{
+			Name:        p.Name,
+			Kind:        p.Kind,
+			Layer:       p.Layer,
+			Phase:       p.Phase,
+			FailureMode: p.FailureMode,
+			Source:      p.Location(),
+			SHA256:      p.Source.SHA256,
+			VMID:        p.VMID,
+			Routers:     ps.Routers,
+		})
+	}
+
 	return infoserver.View{
 		Settings: infoserver.Settings{
 			BaseDomain:         cfg.BaseDomain,
@@ -393,9 +442,12 @@ func buildInfoView(cfg config.Config, routes map[string]model.Route, rejections 
 			CertSecretName:     cfg.CertSecretName,
 			ACMESDSClusterName: cfg.ACMESDSClusterName,
 			StaticConfigPath:   cfg.StaticConfigPath,
+			PluginsConfigPath:  cfg.PluginsConfigPath,
+			EnvoyVersion:       cfg.EnvoyVersion,
 			Tracing:            cfg.Tracing,
 		},
 		Routes:     views,
+		Plugins:    pluginViews,
 		Rejections: rejected,
 		Version:    version,
 		UpdatedAt:  time.Now(),

@@ -237,6 +237,7 @@ standard middleware stack. Unsupported orderings reject only that router.
 | `buffering` | `maxrequestbytes` (required); `maxresponsebytes`, `memrequestbytes`, `memresponsebytes` and `retryexpression` are rejected |
 | `errors` | `status` (required list of codes/ranges like `404,500-599`), `service` (required), `query` (path, optional) |
 | `grpcweb` | `enabled` (must be `true`; omit the middleware if you don't want gRPC-Web) |
+| `plugin` | `name` (required: an HTTP-layer plugin the operator declared in the [plugin catalog](#plugins-wasm-ext_proc); TCP routers use [TCP middlewares](#tcp-middlewares) for network plugins), `config` (optional JSON object: merged over a wasm or dynamic_module entry's default config; for an ext_proc entry only `{"processing_mode": {...}}` overrides) |
 
 #### Resilience and protocol middleware
 
@@ -489,7 +490,10 @@ fixed, ordered HTTP filter chain no matter which middlewares routers use:
 1. `envoy.filters.http.header_mutation.hsts` (the global HSTS policy; only
    when it is on, see [HSTS](#hsts)), then
    `envoy.filters.http.header_mutation.hsts_route` (a router's own
-   `headers.stsseconds` policy)
+   `headers.stsseconds` policy), then the `pre_auth`
+   [plugins](#plugins-wasm-ext_proc) (`envoy.filters.http.wasm.<name>`,
+   `envoy.filters.http.ext_proc.<name>` or
+   `envoy.filters.http.dynamic_modules.<name>`, sorted by name)
 2. one `envoy.filters.http.oauth2.<profile>` per browser SSO profile
    (sorted), `envoy.filters.http.jwt_authn`, and
    `envoy.filters.http.rbac.sso_clients` when a profile sets
@@ -503,14 +507,16 @@ fixed, ordered HTTP filter chain no matter which middlewares routers use:
 7. `envoy.filters.http.lua` (request/response mutations; always enabled, a
    no-op without a per-route program)
 8. `envoy.filters.http.ext_authz`
-9. `envoy.filters.http.lua.basic_auth_remove`
+9. `envoy.filters.http.lua.basic_auth_remove`, then the `post_auth`
+   [plugins](#plugins-wasm-ext_proc)
 10. `envoy.filters.http.grpc_web` (wrapped in `match_delegate`)
 11. `envoy.filters.http.compressor.gzip` and `.brotli`, then one pair per
     non-default `compress` setting in use
 12. `envoy.filters.http.custom_response`
 13. `envoy.filters.http.cors` (always enabled; a no-op without a per-route
     policy)
-14. `envoy.filters.http.buffer`, `envoy.filters.http.lua.buffer_limit`
+14. `envoy.filters.http.buffer`, `envoy.filters.http.lua.buffer_limit`, then
+    the `pre_router` [plugins](#plugins-wasm-ext_proc)
 15. `envoy.filters.http.router`
 
 Every filter except the global HSTS filter, mutation, CORS and the router is installed with
@@ -518,18 +524,21 @@ Every filter except the global HSTS filter, mutation, CORS and the router is ins
 (or SSO profile) needs by carrying their per-route config in
 `typed_per_filter_config`; Envoy runs a listener-disabled filter for a route
 that has such a config. Filters without a per-route config type in Envoy
-1.37 (`grpc_web`, `oauth2`) are wrapped in `match_delegate`, whose (empty)
+1.37 (`grpc_web`, `oauth2`, `wasm`) are wrapped in `match_delegate`, whose (empty)
 `ExtensionWithMatcherPerRoute` enables them. The listener-level configs of
 the disabled filters are fixed placeholders that never depend on labels (no
 rate-limit bucket, no RBAC rules, an inert BasicAuth user, an ext_authz
-service that is never contacted, a pass-through custom_response).
+service that is never contacted, a pass-through custom_response). Plugin
+filters carry no config at all: theirs is delivered separately over ECDS
+([Plugin config delivery](#plugin-config-delivery-ecds)).
 
 As a result, adding or removing a router (or a container) that uses
 `compress` (default settings), `grpcweb`, `buffering`, `errors`,
 `forwardauth`, `basicauth` (without a new `headerfield`), `ratelimit`,
 `ipallowlist`/`ipdenylist` (without `ipstrategy`), `headers` (including
 `stsseconds`), path and
-redirect middlewares, `cors`, `retry`, `circuitbreaker`, or an SSO opt-in
+redirect middlewares, `cors`, `retry`, `circuitbreaker`, `plugin` (with or
+without a `config` override), or an SSO opt-in
 leaves every Listener resource byte-identical: only RDS, CDS and EDS change,
 and open connections, including WebSockets, are kept. The remaining
 listener-change triggers are:
@@ -537,9 +546,15 @@ listener-change triggers are:
 - **Operator configuration:** ports and entrypoints, the certificate secret
   and SDS cluster names, `COMPRESSION_BROTLI_ENABLED`, the
   [front-door hardening](#front-door-hardening) variables, the
-  [access-log](#access-logging) variables, and the SSO
+  [access-log](#access-logging) variables, the SSO
   profile file (adding, removing or editing a profile rebuilds the SSO
-  filters).
+  filters), and the [plugin catalog](#plugins-wasm-ext_proc): adding or
+  removing an HTTP-layer plugin, or changing its `name`, `kind`, `phase` or
+  `failure_mode`. Every other plugin edit (module, `sha256`, `config`,
+  `vm_id`, `root_id`, ext_proc service, timeouts, modes, mutation rules) only
+  changes ECDS ([Plugin config delivery](#plugin-config-delivery-ecds)).
+  [Network plugins](#network-tcp-plugins) never change an HTTP listener;
+  they only change the filter chains of the TCP routers using them.
 - **`ipstrategy`** (XFF trust depth or trusted CIDRs): original-IP detection
   (`xff_num_trusted_hops`, `use_remote_address`, the XFF original-IP
   extension) is an HTTP connection manager setting with no per-route
@@ -673,7 +688,7 @@ is exactly the legacy shape (one virtual host per subdomain, no catch-all).
 
 The control plane rescans every container on the Docker socket and rebuilds
 the whole Envoy configuration (Docker routes merged with the static routes
-loaded at startup, plus the SSO profiles, which are re-read on each build):
+loaded at startup, plus the SSO profiles and the [plugin catalog](#plugins-wasm-ext_proc), which are re-read on each build):
 
 - **at startup**, immediately;
 - **after relevant container events.** Only the container actions `start`,
@@ -1671,6 +1686,718 @@ There is no way to put the secret itself into the profile file; it must be
 an SDS file reference ({name, sds_path}) as in
 [SDS secret files](#sds-secret-files).
 
+## Plugins (Wasm, ext_proc)
+
+The operator can run custom proxy code in Envoy's HTTPS filter chain:
+[proxy-wasm](https://github.com/proxy-wasm/spec) modules inside Envoy
+(`kind: wasm`), an external gRPC service Envoy streams requests to
+(`kind: ext_proc`, see [ext_proc plugins](#ext_proc-plugins)), or a native
+shared library Envoy loads into its own process (`kind: dynamic_module`, see
+[Dynamic modules (native code)](#dynamic-modules-native-code), and read its
+security warning first). Wasm modules and dynamic modules can also run at the
+network layer, on the connections of [TCP routers](#tcp-routers-raw-tcp-and-tls-passthrough)
+(`layer: network`, see [Network (TCP) plugins](#network-tcp-plugins)).
+Plugins are declared once, by the
+operator, in a **plugin catalog** file; routers enable them with a `plugin`
+middleware that can only *name* a declared plugin. A container label can never
+load code, point Envoy at a module, a library or a service, or change a
+plugin's phase, failure mode, timeouts or mutation rules.
+
+### Plugin catalog (`PLUGINS_CONFIG_PATH`)
+
+`PLUGINS_CONFIG_PATH` points at the catalog YAML (optional; unset means no
+plugins, and every router using a `plugin` middleware is rejected):
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PLUGINS_CONFIG_PATH` | unset | The catalog file. |
+| `ENVOY_VERSION` | unset | The **exact** version (`x.y.z`, a leading `v` is stripped) of the Envoy this control plane configures, e.g. `1.37.0`. Required by `dynamic_module` entries, which must have been built for it ([Dynamic modules](#dynamic-modules-native-code)); anything less exact (`1.37`, `v1.37-latest`) is a startup error. When set, an Envoy connecting with another version is logged as an `ERROR` (once per node and version); its config is still served. |
+
+```yaml
+# /etc/envoy-control-plane/plugins.yaml
+plugins:
+  - name: wasm-header            # required, unique, [a-z0-9-]+ (max 63)
+    kind: wasm                   # wasm | ext_proc | dynamic_module
+    source:
+      path: /etc/envoy/plugins/wasm_header.wasm   # a file INSIDE the Envoy container
+    phase: pre_router            # pre_auth | post_auth | pre_router (default pre_router)
+    failure_mode: closed         # open | closed (default closed)
+    config:                      # default plugin config: a mapping, or a string holding a JSON object
+      header: x-plugin-test
+      value: hello
+  - name: geo
+    kind: wasm
+    source:
+      url: https://plugins.example.com/geo-1.4.2.wasm
+      sha256: 9f8ecc3588874b3dab7d5337155e425de4e9b4835c337f95f8844ba5ef24d6ef  # required for url
+      timeout: 10s               # optional, per fetch attempt (default 10s)
+      retries: 3                 # optional, 0-10 (default 3)
+    phase: pre_auth
+    failure_mode: open
+    vm_id: shared                # optional (default: the plugin name)
+    root_id: geo_root            # optional proxy-wasm root context id
+  - name: tagger                 # an ext_proc plugin, see "ext_proc plugins"
+    kind: ext_proc
+    service: {address: "ext-proc:9000"}
+    failure_mode: open
+  - name: banner                 # a dynamic module, see "Dynamic modules (native code)"
+    kind: dynamic_module
+    module: header               # Envoy loads libheader.so from ENVOY_DYNAMIC_MODULES_SEARCH_PATH
+    envoy_version: "1.37.0"      # must equal ENVOY_VERSION
+    config: {header: x-banner, value: hello}
+  - name: tcp-stats              # a TCP router plugin, see "Network (TCP) plugins"
+    kind: wasm
+    layer: network               # http | network (default http)
+    source: {path: /etc/envoy/plugins/wasm_tcp_stats.wasm}
+    config: {tag: tcp}
+```
+
+| Field | Notes |
+| --- | --- |
+| `name` | Required, unique, 1-63 lowercase letters, digits or `-`. The first entry with a name wins; a later duplicate is rejected. |
+| `kind` | `wasm`, `ext_proc` (its fields: [ext_proc plugins](#ext_proc-plugins)) or `dynamic_module` (its fields: [Dynamic modules](#dynamic-modules-native-code)). Fields of another kind are rejected (e.g. `source` on an `ext_proc` entry, `module` on a `wasm` entry). |
+| `layer` | `http` (default): an HTTPS filter, enabled by `envoy.http.middlewares` plugin middlewares. `network`: a network filter of the TCP routers enabling it with `envoy.tcp.middlewares` plugin middlewares, for `wasm` and `dynamic_module` only (an `ext_proc` entry with `layer: network` is rejected: only HTTP-layer ext_proc is supported). See [Network (TCP) plugins](#network-tcp-plugins). |
+| `source.path` | Absolute path of the module **inside the Envoy container**. Envoy reads it, not the control plane: mount it into Envoy (e.g. `./plugins:/etc/envoy/plugins:ro`). A missing file makes Envoy reject the plugin's config (a NACK, `Invalid path: <path>`): the previous config of that plugin keeps serving, and the control plane retries until the file appears ([Plugin config delivery](#plugin-config-delivery-ecds)). |
+| `source.url` + `source.sha256` | `http://` or `https://` URL (no credentials, no fragment) and the module's lowercase hex SHA-256 (64 characters, required). Envoy fetches it itself (Envoy `RemoteDataSource`) through a generated cluster `plugin_source__<name>` (TLS with SNI for `https`) and verifies the digest. The fetch happens in the background when a config with a new `sha256` arrives; see [Plugin config delivery](#plugin-config-delivery-ecds) for what that means. `timeout` is per fetch. `retries` is still accepted and passed to Envoy as the source's retry policy, but Envoy does not use it for these background fetches: a failed fetch is retried by the control plane re-sending the config. Pin a versioned URL: changing the content without changing `sha256` makes the fetch fail. |
+| `phase` | Where an HTTP-layer plugin runs, see below. A `layer: network` entry setting it is rejected: a network plugin runs in the order of its TCP router's `middlewares` label. |
+| `failure_mode` | `closed`: requests on routes using the plugin fail (500/503) when the VM cannot load or crashes (Envoy `failure_policy: FAIL_CLOSED`), or when an ext_proc service is unreachable, errors or times out (`failure_mode_allow: false`: 500, 504 on a timeout), or when a dynamic module cannot be loaded. `open`: they pass through the plugin untouched (`FAIL_OPEN`, `failure_mode_allow: true`). A dynamic module that crashes takes Envoy down whatever the mode. |
+| `vm_id` | Plugins with the same `vm_id` **and the same module** share one Wasm VM. Two entries with the same `vm_id` but different modules are rejected (the later one). |
+| `root_id` | Optional proxy-wasm root context id (for modules hosting several plugins). |
+| `config` | Default plugin configuration, a JSON object (default `{}`), passed to the plugin as its plugin configuration (a JSON string). |
+
+Envoy 1.37 exposes no VM count or memory limits in its Wasm API, so none are
+configurable. Every VM uses the `envoy.wasm.runtime.v8` runtime.
+
+Validation is per entry: an invalid entry is rejected on its own (logged, shown
+as a `plugin` row on the info page / `/api/state` and listed by `check`), the
+others load, and only the routers referencing it are rejected.
+
+**Reload.** The catalog is re-read on every snapshot build, the same way the
+SSO profile file is (`sso.Loader`): each docker event, each `RESYNC_INTERVAL`
+scan and each static routes file change; unchanged content is a no-op. It is
+not watched with inotify, so after editing it, a docker event (or the next
+resync) applies the edit. Unlike the SSO file, a catalog that becomes
+unreadable or unparseable keeps the **last good catalog** in use (like the
+static routes file) and shows a `file` row until fixed: dropping every plugin
+would change every HTTPS listener and reject every plugin router because of
+one bad edit. A catalog that never loaded rejects every router using a
+`plugin` middleware.
+
+### Phases
+
+None of Envoy's Wasm, ext_proc and dynamic modules filters has a phase setting of its own (Istio's `WasmPlugin`
+`AUTHN`/`AUTHZ`/`STATS` phases are likewise just filter positions), so a phase
+is a slot of the [fixed HTTPS filter chain](#fixed-https-filter-chain):
+
+| Phase | Slot | Sees |
+| --- | --- | --- |
+| `pre_auth` | right after the HSTS filters, before SSO, rate limit, basic auth, IP lists and forwardauth | every request, authenticated or not; on the response path, every auth filter's local reply (401/403/429) |
+| `post_auth` | after every auth filter and the request mutations (`headers`, path rewrites), before gRPC-Web/compression/CORS | only requests every auth filter let through, as rewritten |
+| `pre_router` | last, right before the router (after CORS, compression, buffering) | the request exactly as forwarded; the upstream response first, before compression |
+
+Within a phase plugins (of every kind) run in name order.
+
+### Plugin middleware
+
+```yaml
+labels:
+  envoy.http.routers.app.middlewares: banner
+  envoy.http.middlewares.banner.plugin.name: wasm-header
+  envoy.http.middlewares.banner.plugin.config: '{"value":"app"}'
+```
+
+- `plugin.name` (required) must name a valid catalog entry. An undeclared,
+  invalid or unconfigured plugin rejects **only the routers using the
+  middleware** (reason `plugin` in the info page, `/api/state`, `check` and
+  the `routers_rejected` metric); sibling routers are unaffected.
+- `plugin.config` (optional, at most 64 KiB) must be one JSON object. It is
+  merged over the entry's default `config` as an
+  [RFC 7386 JSON merge patch](https://www.rfc-editor.org/rfc/rfc7386):
+  objects merge recursively, other values replace, `null` removes a key.
+  Config values are never shown in logs, rejection messages or the info page.
+- A router can enable a given plugin once (two middlewares naming the same
+  plugin on one router are rejected); different plugins compose freely.
+
+**How a route enables a plugin.** Every valid catalog plugin is installed
+once, disabled, on every HTTPS listener as `envoy.filters.http.wasm.<name>`.
+Envoy 1.37's Wasm filter has no per-route config ("doesn't support virtual
+host or route specific configurations"), so, like `grpc_web` and `oauth2`, it
+is wrapped in `match_delegate` and a route enables it with an empty
+`ExtensionWithMatcherPerRoute`. Enabling or disabling a plugin on a router
+therefore only changes RDS; the Listener stays byte-identical. The plugin's
+own config comes over ECDS ([Plugin config delivery](#plugin-config-delivery-ecds)).
+Dynamic modules are installed and enabled the same way
+([Dynamic modules](#dynamic-modules-native-code)).
+
+**Per-route config contract.** For the same reason the merged per-router
+config cannot be a per-route filter config. It is written to the route's
+metadata instead, as a JSON string:
+`filter_metadata["envoy-control-plane.plugins"]["<plugin name>"]`. A plugin
+that supports per-router config reads it with the proxy-wasm property path
+
+```
+["xds", "route_metadata", "filter_metadata", "envoy-control-plane.plugins", <plugin name>]
+```
+
+(its own name is the `["plugin_name"]` property) and falls back to its plugin
+configuration (the catalog default) when the property is absent. A plugin
+that ignores route metadata always runs with the catalog default.
+
+**Stats.** The Wasm `PluginConfig.name` is the plugin name, so Envoy's
+per-plugin stats are `wasm.<plugin name>.*` (`vm_reload`,
+`vm_reload_failure`, ...); remote fetches count under
+`wasm.remote_load_fetch_successes`/`_failures`, and metrics a plugin defines
+itself are prefixed `wasmcustom.` by Envoy.
+
+**Info page.** With `INFO_ENDPOINT_ENABLED`, a Plugins table (and the
+`plugins` array of `/api/state`) lists each loaded plugin: name, kind,
+layer (`http` or `network`), phase (`-` on the page and `""` in the JSON
+for a network plugin), failure mode, source (a URL without userinfo, query or fragment; for
+an ext_proc plugin its service as `grpc://host:port` or `grpcs://host:port`;
+for a dynamic module the `lib<module>.so` file Envoy loads),
+the expected `sha256` of a remote source, VM id (wasm; empty for the other
+kinds) and the number of published routers enabling it (HTTP routers for
+an HTTP-layer plugin, TCP routers for a network one). Plugin configs are
+never shown. The settings show `ENVOY_VERSION` (`envoy_version`, `""` when
+unset).
+
+### ext_proc plugins
+
+An `ext_proc` entry points Envoy's
+[external processing](https://www.envoyproxy.io/docs/envoy/v1.37.0/configuration/http/http_filters/ext_proc_filter)
+filter at a gRPC service (`envoy.service.ext_proc.v3.ExternalProcessor`) the
+operator runs. On each request of a route enabling it, Envoy opens a stream
+to the service and sends the parts of the request and response the
+processing mode selects; the service answers each with mutations (add, set
+or remove headers, replace a body) or with an immediate response (e.g. a
+`403`) in place of the upstream.
+
+```yaml
+plugins:
+  - name: tagger
+    kind: ext_proc
+    phase: post_auth             # pre_auth | post_auth | pre_router (default pre_router)
+    failure_mode: closed         # open | closed (default closed)
+    service:
+      address: ext-proc:9000     # required, host:port of the gRPC service
+      tls: false                 # optional (default false)
+      server_name: proc.internal # optional, TLS only (default: the host)
+    processing_mode:             # optional; the defaults are Envoy's
+      request_headers: send      # send | skip (default send)
+      response_headers: send     # send | skip (default send)
+      request_body: none         # none | buffered | streamed (default none)
+      response_body: none        # none | buffered | streamed (default none)
+    timeouts:
+      message: 200ms             # per message (default 200ms, max 1h)
+      max_message: 2s            # optional cap for the service's override_message_timeout (default: off)
+    mutation_rules:              # optional; what the service may change
+      headers: true              # false: no header mutation at all (default true)
+      routing_headers: false     # allow host, :authority, :scheme, :method (default false)
+      envoy_headers: false       # allow x-envoy-* (default false)
+      allow: "^x-"               # optional RE2 over header names that may be mutated
+      deny: "^x-secret"          # optional RE2 over header names that may not (wins over allow)
+      reject_disallowed: false   # a disallowed mutation fails the request instead of being ignored
+      immediate_response: true   # false: Envoy ignores the service's immediate responses
+```
+
+| Field | Notes |
+| --- | --- |
+| `service.address` | `host:port`. The control plane generates an **HTTP/2** cluster `plugin_service__<name>` for it (`STATIC` for an IP, `STRICT_DNS` otherwise; connect timeout 2s); the gRPC `:authority` is the address (or the TLS server name). |
+| `service.tls`, `service.server_name` | TLS to the service: ALPN `h2`, SNI and the certificate's DNS SAN pinned to `server_name` (default the host; required when the host is an IP), verified against the system CA bundle (`/etc/ssl/certs/ca-certificates.crt` in the Envoy container). |
+| `processing_mode` | Which parts are sent: each header phase `send`/`skip`; each body `none`, `buffered` (the whole body in one message; a body above Envoy's buffer limit fails the request) or `streamed` (chunk by chunk as it arrives). Trailers are never sent. |
+| `timeouts.message` | How long Envoy waits for the service's answer to each message (Envoy `message_timeout`). A timeout counts as a failure (see `failure_mode`). |
+| `timeouts.max_message` | Upper bound the service may raise its own timeout to (`max_message_timeout`); not below `timeouts.message`. Unset disables `override_message_timeout`. |
+| `mutation_rules` | Envoy `HeaderMutationRules`. Envoy has no separate switch for body mutations: the service can rewrite a body it is sent (and replace one from a headers response with `CONTINUE_AND_REPLACE`); restrict what it sees with `processing_mode`. `immediate_response: false` sets `disable_immediate_response`. |
+| `failure_mode` | `failure_mode_allow`: `open` lets the request through unprocessed when the service is unreachable, errors or times out; `closed` fails it (500, 504 on a timeout). |
+
+An ext_proc entry has no `source`, `vm_id`, `root_id` or `config`; a wasm
+entry has none of the fields above. An invalid entry (e.g. an address
+without a port, a bad regex) is rejected on its own like any other.
+
+**Enabling it on a router.** The same `plugin` middleware:
+
+```yaml
+labels:
+  envoy.http.routers.app.middlewares: tag
+  envoy.http.middlewares.tag.plugin.name: tagger
+  # optional: override the processing mode on this router only
+  envoy.http.middlewares.tag.plugin.config: '{"processing_mode": {"request_body": "buffered"}}'
+```
+
+For an ext_proc plugin `plugin.config` may only hold `processing_mode` (any
+of its four keys, with the values above); it is applied over the catalog
+mode. Anything else (another key, an unknown mode) rejects only that router.
+The service address, failure mode, timeouts and mutation rules can never be
+set from labels.
+
+**How a route enables it.** Each ext_proc plugin is installed once, disabled,
+on every HTTPS listener as `envoy.filters.http.ext_proc.<name>` in its
+phase's slot. Unlike the Wasm filter, ext_proc has a per-route config: a
+route enables it with an `ExtProcPerRoute` whose `overrides.processing_mode`
+is the router's effective mode (always written, so the route is explicit).
+Enabling, disabling or re-moding the plugin on a router only changes RDS;
+the Listener stays byte-identical (verified on Envoy 1.37). Editing the
+catalog entry itself only changes its ECDS resource (and its cluster when the
+service address moves), unless the edit is to its `name`, `kind`, `phase`
+or `failure_mode` ([Plugin config delivery](#plugin-config-delivery-ecds)).
+
+**WebSockets and buffering.** Header phases work on upgrades: the service
+sees the handshake request and the `101` response and can add headers to
+both, and frames flow as usual (verified). With a `streamed` body mode the
+frames are streamed to the service too (verified: frames still echo). A
+`buffered` body never completes on an upgraded connection, so a router
+whose effective mode buffers a request or response body has WebSocket
+upgrades **turned off**, exactly like the `buffering` middleware: the
+handshake gets a fast `403` instead of hanging (see
+[WebSockets and middleware](#protocol-support-http2-http3-websockets)).
+Note that `failure_mode: closed` also fails WebSocket handshakes (500) while
+the service is down; `open` lets them through.
+
+**Stats.** `stat_prefix` is the plugin name, so Envoy's per-plugin stats are
+`http.<connection manager stat prefix>.ext_proc.<plugin name>.*`
+(`streams_started`, `streams_failed`, `failure_mode_allowed`,
+`immediate_responses_sent`, `message_timeouts`, ...), e.g.
+`http.https.ext_proc.tagger.streams_started`.
+
+### Dynamic modules (native code)
+
+> **⚠ Security warning: a dynamic module is native code running unsandboxed
+> inside the Envoy process.** It has Envoy's privileges and all of its
+> memory: the listener **TLS private keys**, the **SSO client secrets and
+> HMAC keys**, and every request and response of every router, not just the
+> routes enabling it. A bug, a crash or a Rust panic in it **takes the whole
+> Envoy process down** (no `failure_mode` helps). Envoy checks **no signature
+> and no sha256**: whatever file has the module's name is loaded. Mount the
+> module directory **read-only**, only from a build you trust; anyone who
+> can write to the search path (or to `LD_LIBRARY_PATH`) can run code in
+> Envoy. **Prefer a [Wasm plugin](#plugin-catalog-plugins_config_path)**
+> (sandboxed, crash-isolated, digest-pinned) or an
+> [ext_proc service](#ext_proc-plugins) unless you need native code.
+
+A `dynamic_module` entry names a shared library implementing Envoy's
+[dynamic modules](https://www.envoyproxy.io/docs/envoy/v1.37.0/intro/arch_overview/advanced/dynamic_modules)
+HTTP filter ABI (`envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter`),
+typically built with Envoy's Rust SDK
+([`examples/plugins/dynamic-module-header`](../examples/plugins/dynamic-module-header)).
+As for every plugin, labels can only *name* a declared entry: a container
+label can never load a library or choose which one.
+
+```yaml
+plugins:
+  - name: banner
+    kind: dynamic_module
+    module: header             # required: Envoy loads libheader.so
+    envoy_version: "1.37.0"    # required: the exact Envoy version the module was built for
+    filter_name: header        # optional (default: the plugin name)
+    phase: pre_router          # pre_auth | post_auth | pre_router (default pre_router)
+    failure_mode: closed       # open | closed (default closed)
+    config:                    # default config, a JSON object (default {})
+      header: x-banner
+      value: hello
+```
+
+| Field | Notes |
+| --- | --- |
+| `module` | The library **name**: `module: header` loads `libheader.so`. 1-128 letters, digits, `_` or `-` (not starting with `-`). A path, a file name or anything with `/` or `.` (e.g. `libheader.so`) is rejected: Envoy looks the name up in its search path (below), never at a path. |
+| `envoy_version` | The exact Envoy version `x.y.z` (a leading `v` is stripped) whose SDK the module was built against. Quote it in YAML: an unquoted `1.37` is a number and is rejected as inexact. It must equal `ENVOY_VERSION`, which must be set: an entry without it, or for another version, is rejected (with both versions named) and only the routers using it are rejected. |
+| `filter_name` | Which filter of the module to create (a module may implement several), 1-128 letters, digits, `_`, `.` or `-`; default the plugin name. It is also the route metadata key of the routers' configs (below). |
+| `config` | The default config, passed to the module as its filter config (a `google.protobuf.StringValue` holding the JSON object). A module refusing it makes Envoy NACK the config. |
+| `phase`, `failure_mode` | As for wasm. `failure_mode` only covers a module Envoy **cannot load** (or whose config it refuses on first load): `closed` answers 500 on the routes enabling it, `open` passes them through (a built-in no-op config). It does not cover a module that crashes or panics: that kills Envoy. |
+
+`source`, `vm_id`, `root_id` and the ext_proc fields do not apply (there is
+no URL source: a library cannot be fetched); `module`, `envoy_version` and
+`filter_name` do not apply to the other kinds. `terminal_filter`,
+`do_not_close` and `load_globally` are never set and not configurable:
+`do_not_close` would keep a library resident after its last use, so a module
+that failed Envoy's ABI check would still be loaded at the next attempt,
+which then skips the check.
+
+**Where Envoy finds the library.** By name only, first
+`$ENVOY_DYNAMIC_MODULES_SEARCH_PATH/lib<module>.so` (one directory; Envoy's
+**working directory** when the variable is unset), then a plain
+`dlopen("lib<module>.so")`, i.e. `LD_LIBRARY_PATH` and the system library
+directories. Set the variable on the **Envoy** container and mount the
+directory read-only:
+
+```yaml
+envoy:
+  image: envoyproxy/envoy:v1.37.0          # an exact tag, not v1.37-latest
+  environment:
+    ENVOY_DYNAMIC_MODULES_SEARCH_PATH: /etc/envoy/modules
+  volumes:
+    - ./modules:/etc/envoy/modules:ro
+```
+
+Every load failure in the search path is reported with the same text, the
+real reason (missing file, ABI mismatch, a glibc symbol the image lacks) is
+lost:
+
+```text
+Failed to load dynamic module: Failed to load dynamic module: libheader.so not found in any search path: /etc/envoy/modules/libheader.so or standard library paths such as LD_LIBRARY_PATH, /usr/lib, etc.
+```
+
+So when the file is there, check the version it was built for and the glibc
+it needs: the official `envoyproxy/envoy` image is Ubuntu 22.04 (glibc
+2.35); build modules on the same or an older glibc, never on a newer distro.
+
+**Why exact versions matter.** A module is compiled against one Envoy
+release's ABI header. Envoy 1.37.0 refuses a module whose ABI hash differs
+(reported as above). **From 1.37.1 on, Envoy only logs a warning**
+(`Dynamic module ABI version ... is deprecated`) **and loads it anyway**, and
+the ABI did change between 1.37.0 and 1.37.1: a module built for one patch
+release can load into another and misbehave or crash it. A floating image
+tag such as `envoyproxy/envoy:v1.37-latest` changes the patch release under
+a running deployment. Hence `ENVOY_VERSION`: the control plane rejects
+entries built for another version, and logs an `ERROR` for every connected
+Envoy whose reported build version (its node's `user_agent_build_version`)
+differs from `ENVOY_VERSION` (`connected Envoy's version differs from
+ENVOY_VERSION: dynamic modules built for ENVOY_VERSION may crash it`, once
+per node and version; the config is still served). Pin the Envoy image to the
+exact tag.
+
+**How a route enables it, and the per-route contract.** Like a wasm plugin:
+installed once, disabled, on every HTTPS listener as
+`envoy.filters.http.dynamic_modules.<name>`, wrapped in `match_delegate`, its
+config over ECDS, and enabled per route with an empty
+`ExtensionWithMatcherPerRoute`, so routers enabling or disabling it only
+change RDS. The router's merged config (the default `config` with its
+`plugin.config` label merged over it as a JSON merge patch) is a JSON string
+in the route metadata:
+
+```
+filter_metadata["envoy-control-plane.dynamic_modules"]["<filter_name>"]
+```
+
+A module reads it with the SDK's `get_metadata_string(Route,
+"envoy-control-plane.dynamic_modules", <filter_name>)` and falls back to its
+filter config when absent (or invalid: the sample logs and uses the
+default). The key is the **filter_name**, not the plugin name (and the
+namespace is not the wasm one), because Envoy passes a module its
+`filter_name` but never the catalog's plugin name. Two dynamic modules with
+the same `filter_name` on one router would read the same key, so that
+router is rejected (naming both plugins); other routers are unaffected.
+
+The dynamic modules filter has a native per-route config
+(`DynamicModuleFilterPerRoute`), deliberately **not used**: Envoy loads the
+module while parsing it in RDS, so a missing module, or a label-supplied
+config the module refuses, would get the **whole route table** rejected,
+every router of every container, not just the one using the plugin.
+
+**Config errors.** A module refusing its config is NACKed with only
+`Failed to create filter config: Failed to initialize dynamic module` (no
+module name; the module's own log line is in Envoy's log). This is not
+retried. Only the filter keeps its previous config (ECDS): routes always
+carry the merged config in their metadata, and RDS is accepted on its own,
+so after a rejected edit (a missing new module, a refused config) the **old**
+module keeps running while the routes enabling it already carry the **new**
+merged config. A module must therefore validate the route config and fall
+back when it does not fit, rather than trust it, and never panic on it.
+
+**Upgrading a module.** Envoy keeps a loaded library as long as any config
+uses it: replacing `lib<module>.so` (even by a rename) and pushing the config
+again keeps running the **old** code. **Never overwrite the file in place**:
+the running Envoy has it mmapped, and that can crash it. To roll out new
+code without a restart, give it a new name:
+
+1. Build the new version as a new library, e.g. `libheader_v2.so` (the
+   sample: `[lib] name = "header_v2"`), and copy it next to the old one.
+2. Set `module: header_v2` in the catalog. Only the plugin's ECDS resource
+   changes: Envoy swaps the filter in place, with no listener change and no
+   failed request (verified under load).
+3. Delete the old file once nothing uses it.
+
+An Envoy restart also picks up new code under the same name. To move to
+another Envoy version, rebuild the module against that version's SDK, set
+`envoy_version` and `ENVOY_VERSION` to it, and run that exact Envoy image.
+
+**Retry and `check`.** A module Envoy cannot load is retried like a missing
+wasm file ([Plugin config delivery](#plugin-config-delivery-ecds)): mounting
+it later heals itself. `check --envoy-bin` never loads native code: it
+validates the config with a do-nothing filter in each module's place and
+says so ([Envoy validation](#envoy-validation)).
+
+**Stats.** Envoy keeps no per-plugin stats for a dynamic module; the only
+metrics are those the module defines itself.
+
+### Plugin config delivery (ECDS)
+
+A plugin's filter config is not part of the listener. Each plugin filter on
+the HTTPS listeners is a `config_discovery` reference, and its config is an
+xDS extension config resource (ECDS) of the same name
+(`envoy.filters.http.wasm.<name>` / `envoy.filters.http.ext_proc.<name>` /
+`envoy.filters.http.dynamic_modules.<name>`), served on the same ADS stream. Envoy swaps an ECDS config in place, without
+draining anything. This section is about HTTP-layer plugins; network plugins
+use ECDS too, with the differences in
+[Network (TCP) plugins](#network-tcp-plugins).
+
+- **ECDS only:** a new module (`path`, `url`, `sha256`), `config`, `vm_id`,
+  `root_id`, for ext_proc `service`, `processing_mode`, `timeouts` and
+  `mutation_rules`, and for a dynamic module `module`, `filter_name` and
+  `envoy_version` (with `ENVOY_VERSION`). The listeners stay byte-identical and open connections,
+  WebSockets included, are kept. A new source or service host also changes
+  that plugin's cluster (CDS); a new default `config` or `processing_mode`
+  also changes the routes enabling the plugin (RDS), as does a dynamic
+  module's new `filter_name` (its route metadata key).
+- **Listener change** (all connections on it drain): adding or removing a
+  catalog entry, and changing a plugin's `name`, `kind`, `phase` or
+  `failure_mode`.
+
+**No usable config.** A new listener waits for its plugins' configs
+before it serves. If a plugin's first config is rejected (or never
+arrives), a `failure_mode: closed` plugin has no config, and the routes
+enabling it answer **500** until one loads; other routes are unaffected. A
+`failure_mode: open` plugin falls back to a built-in no-op config: its
+routes pass through untouched. A rejected **edit** (Envoy NACKs it) keeps the
+plugin's previous config serving, though the routes enabling it already
+carry the new merged config (wasm and dynamic_module).
+
+**Remote modules.** A config naming a module Envoy does not have yet is
+refused once (a NACK, `Unable to create Wasm plugin <name>`) while Envoy
+downloads the module in the background; the old module keeps serving until
+the new one is loaded. So each new `sha256` shows one NACK and one retry in
+the logs, by design (the remote config carries
+`nack_on_code_cache_miss`: without it Envoy would accept the config and
+silently run without the plugin). On a freshly started Envoy that means the
+routes of a `failure_mode: closed` remote plugin answer 500 for about a
+second or two; use a local `path` to avoid that.
+
+**Retry.** When Envoy cannot load a wasm plugin (a module being downloaded,
+a missing module file, a failed fetch) or a dynamic module (`lib<module>.so
+not found in any search path`, which is also how Envoy reports a library
+built for another ABI or needing a newer glibc), the control plane re-sends
+that plugin's config after 1s, 2s, 4s ... up to 60s, until it loads: a module
+file mounted later heals itself. Every plugin using that library is retried.
+A dynamic module refusing its config (`Failed to initialize dynamic module`)
+is not retried: the same config would be refused again. Any snapshot build in between (a docker
+event, `RESYNC_INTERVAL`) retries it sooner, so with the default 30s resync a
+failing plugin is retried at least every 30s. Each retry renames the wrapped
+extension to `envoy.filters.http.wasm.retry-<n>` (or
+`envoy.filters.http.dynamic_modules.retry-<n>`; Envoy skips a config whose
+bytes it has seen before, even a rejected one), which changes only that
+plugin's ECDS resource. The backoff starts over when the plugin's own config
+changes or after a quiet period. The control plane logs each scheduled retry
+at `INFO` (`envoy could not load plugin; retrying`, with the plugin's
+`kind`). `check` always builds the
+first attempt, so after a retry (e.g. once per new remote module) the
+running control plane's `/api/state` version differs from `check`'s for the
+same input.
+
+**While a plugin fails**, Envoy also refuses any listener change (a new
+entrypoint, a front-door setting, ...) with the same error, until the
+plugin loads.
+
+**Required bootstrap extension.** On CPUs with memory protection keys
+(`pku` in `/proc/cpuinfo`), Envoy crashes (SEGFAULT) when its first V8 Wasm
+VM is created after it started serving, e.g. when the first wasm plugin is
+added to a running Envoy, or a plugin whose first config was rejected is
+fixed later. The bundled bootstrap templates create one V8 VM at startup
+(the `envoy.bootstrap.wasm` bootstrap extension). **Existing deployments must
+update their rendered bootstrap and restart Envoy** before relying on wasm
+plugins.
+
+### Network (TCP) plugins
+
+A `wasm` or `dynamic_module` entry with `layer: network` is a network filter
+instead of an HTTPS filter: it runs on the connections of the
+[TCP routers](#tcp-routers-raw-tcp-and-tls-passthrough) that enable it (and
+nowhere else), seeing their bytes in both directions: a proxy-wasm stream
+context, or a dynamic module network filter (the SDK's network filter API,
+`declare_network_filter_init_functions!` in the Rust SDK).
+
+```yaml
+# plugins.yaml
+plugins:
+  - name: tcp-stats
+    kind: wasm
+    layer: network
+    source: {path: /etc/envoy/plugins/wasm_tcp_stats.wasm}
+    failure_mode: open
+    config: {tag: tcp}
+  - name: tcp-audit
+    kind: dynamic_module
+    layer: network
+    module: tcpaudit             # libtcpaudit.so
+    envoy_version: "1.37.0"
+```
+
+```yaml
+# a container's labels
+labels:
+  envoy.enable: "true"
+  envoy.tcp.routers.pg.rule: HostSNI(*)
+  envoy.tcp.routers.pg.entrypoints: db
+  envoy.tcp.routers.pg.service: pg
+  envoy.tcp.routers.pg.middlewares: stats,audit
+  envoy.tcp.middlewares.stats.plugin.name: tcp-stats
+  envoy.tcp.middlewares.stats.plugin.config: '{"tag":"db"}'
+  envoy.tcp.middlewares.audit.plugin.name: tcp-audit
+  envoy.tcp.services.pg.loadbalancer.servers.0.port: "5432"
+```
+
+- **Catalog entry.** Every other field means what it means at the HTTP
+  layer: `source`, `vm_id`, `root_id`, `failure_mode` and `config`, and for a
+  dynamic module `module`, `filter_name`, `envoy_version` (with
+  `ENVOY_VERSION`). Names are unique across both layers. An HTTP and a
+  network entry may load the same module and share its VM (same `vm_id`,
+  same module), for a module implementing both an HTTP and a stream context.
+  `phase` does not apply (setting it rejects the entry) and `kind: ext_proc`
+  cannot be `layer: network`.
+- **Labels.** A TCP router lists its plugins in
+  `envoy.tcp.routers.<r>.middlewares`, each one an
+  `envoy.tcp.middlewares.<m>.plugin.name` (optionally with
+  `plugin.config`); see [TCP middlewares](#tcp-middlewares).
+- **Order.** The router's filter chain is: a `set_filter_state` filter (only
+  when one of its middlewares has a `plugin.config`, see below), the plugins
+  in the order of the `middlewares` label, then the `tcp_proxy`. Envoy runs
+  network filters' read callbacks (bytes from the client) in chain order and
+  their write callbacks (bytes to the client) in reverse order. A router
+  without middlewares keeps a lone `tcp_proxy`, as before.
+- **Layer validation.** The layers are not interchangeable: an HTTP-layer
+  plugin named by a TCP middleware, or a network plugin named by an HTTP
+  middleware, rejects only that router (reason `plugin`), with a message
+  naming the plugin, its layer and the label namespace to use.
+- **Fail closed.** A TCP router whose plugin cannot be applied (no catalog,
+  an undeclared or invalid entry, the wrong layer, two dynamic modules with
+  the same `filter_name`) is rejected (`tcp_router`, reason `plugin`)
+  before its entrypoints and SNI overlaps are resolved: it never serves
+  without its plugin, and never takes an SNI match from another router.
+
+**Router config contract.** All TCP routers using a network plugin share one
+instance of it, configured by the catalog alone (its ECDS resource, below).
+A router's `plugin.config` (merged over the catalog default) reaches the
+plugin as **connection filter state** instead: the router's chain starts with
+Envoy's `set_filter_state` network filter, which on every new connection sets
+the merged config, a JSON object string, as a read-only string object (not
+shared with the upstream connection) under:
+
+| Kind | Filter state key | Read with |
+| --- | --- | --- |
+| `wasm` | `envoy-control-plane.plugins.<plugin name>` | the proxy-wasm property `["filter_state", "envoy-control-plane.plugins.<plugin name>"]` (the plugin's own name is the `["plugin_name"]` property) |
+| `dynamic_module` | `envoy-control-plane.dynamic_modules.<filter_name>` | the SDK's filter state getter (the key is the `filter_name`, which a module knows, not the catalog name) |
+
+- Read it when the connection opens (`on_new_connection`) or later. A dynamic
+  module must not read it when its filter is created (`new_network_filter`):
+  Envoy creates every filter of the chain before any of them sees the
+  connection, so `set_filter_state` has not set it yet.
+- No value means the router has no `plugin.config` for the plugin: use the
+  plugin configuration (the catalog default), which the plugin gets at
+  configure time as usual. A router without any `plugin.config` label has no
+  `set_filter_state` filter.
+- The value is canonical JSON (keys sorted) with every `%` written as the
+  JSON escape `\u0025`, which any JSON parser decodes back to `%`: the value
+  is an Envoy format string, where `%` starts a command (`%ENVIRONMENT(...)%`
+  would expand to Envoy's environment, an unknown one gets the listener
+  rejected), so no `%` ever reaches Envoy. Parse it as JSON; do not compare
+  it as text.
+- A plugin should treat a router config it cannot use as that connection's
+  problem (log it, use the default config) rather than fail the plugin.
+
+**Why labels never go into the plugin config.** When Envoy refuses a
+plugin's ECDS config, it also refuses every later update of the listeners
+referencing it until a good one arrives. If a label could make Envoy refuse
+the plugin's config, one container could freeze every TCP router of the
+entrypoint. So the ECDS resource only ever holds operator config, and label
+configs only ever change the router's filter chain.
+
+**Failure modes.**
+
+- `failure_mode: closed` (the default) has no fallback config. While the
+  plugin has no usable config (its first config was refused or never
+  arrived: a missing module file, a library that does not load), Envoy
+  closes the **new connections** of the routers using it (counted in the
+  listener stat `listener.<address>.network_extension_config_missing`);
+  other routers are unaffected. A wasm plugin's `failure_policy` is
+  `FAIL_CLOSED`: when its VM crashes at runtime, the connection it crashed
+  on and later ones are closed.
+- `failure_mode: open` falls back to a no-op (an RBAC network filter without
+  rules, stat prefix `plugin_noop_<name>`): connections pass through
+  untouched; a wasm plugin's `failure_policy` is `FAIL_OPEN`: when its VM
+  crashes at runtime, Envoy still closes the connection it crashed on, and
+  later connections pass through without the plugin (each Envoy worker
+  thread has its own VM, so this happens once per worker).
+- A dynamic module that crashes takes Envoy down, whatever the mode.
+
+**What an edit changes.**
+
+- **ECDS only:** the plugin itself (module, `sha256`, the default `config`,
+  `vm_id`, `root_id`, a dynamic module's `module` and `envoy_version`), as at
+  the HTTP layer. An ECDS edit applies to **new connections**; open
+  connections keep running on the plugin instance they started with and are
+  not closed. Every valid network entry always has its ECDS resource, used
+  or not, named like its filter: `envoy.filters.network.wasm.<name>` or
+  `envoy.filters.network.dynamic_modules.<name>`.
+- **One filter chain:** adding, removing or reordering a TCP router's plugin
+  middlewares, or editing its `plugin.config`, changes only that router's
+  filter chain in its TCP listener. HTTP listeners and the other chains stay
+  byte-identical, and Envoy updates the listener in place: only the changed
+  chain drains, its open connections being closed after Envoy's drain time
+  (`--drain-time-s`, default 600s); the other routers' connections stay. A
+  catalog edit that changes the filter or the router config does the same
+  for every router using the plugin: `failure_mode`, `kind`, and, for the
+  routers with a `plugin.config`, the default `config` (their merged value)
+  or a dynamic module's `filter_name` (their filter state key).
+
+**Retry.** Envoy reports a network plugin it cannot load with the same
+errors as an HTTP one (`Unable to create Wasm plugin <name>`, `Invalid path:
+<path>`, `lib<module>.so not found in any search path`), so it is retried
+the same way ([Plugin config delivery](#plugin-config-delivery-ecds)). There
+is no wrapper extension to rename, so retry `n` appends `n % 64` spaces to
+the plugin's configuration string instead (Envoy skips a config whose bytes it
+has seen before); the JSON value is unchanged.
+
+**Stats.** `wasm.<plugin name>.*` for a wasm plugin's VM, metrics a plugin
+defines itself under `wasmcustom.`, the TCP router's own
+`tcp.tcp_<router>.*` from its `tcp_proxy`, and
+`listener.<address>.network_extension_config_missing` for connections closed
+for want of a plugin config.
+
+**TLS passthrough.** Envoy does not terminate TLS on a passthrough router, so
+its plugins see the **encrypted** bytes, plus the SNI the client asked for
+(the proxy-wasm property `["connection", "requested_server_name"]`). On a raw
+TCP router they see the bytes as sent.
+
+**`check`** validates network plugins like HTTP ones
+([Envoy validation](#envoy-validation)): local modules missing on the
+checking machine are replaced by a placeholder, dynamic modules are never
+loaded (an RBAC no-op takes their place), and the routers' `set_filter_state`
+format strings are validated as generated.
+
+### Example plugins
+
+[`examples/plugins/wasm-header`](../examples/plugins/wasm-header) is a tiny
+Rust proxy-wasm plugin adding one response header, `{"header": ..., "value":
+...}`, honoring the per-route config contract above. Build it with
+`examples/plugins/wasm-header/build.sh` (`cargo build --target wasm32-wasip1
+--release`; needs `rustup target add wasm32-wasip1`, or `RUST_HOME` pointing
+at a self-contained rustup install) and mount
+`target/wasm32-wasip1/release/wasm_header.wasm` into Envoy.
+
+[`examples/plugins/dynamic-module-header`](../examples/plugins/dynamic-module-header)
+is a Rust dynamic module (`libheader.so`, built against the Envoy v1.37.0
+SDK) adding the same response header, honoring the dynamic module per-route
+contract. `make build` builds it (needs clang/libclang), `make smoke` runs
+it in a real Envoy 1.37.0; its README covers mounting, the glibc constraint
+and upgrades.
+
+[`examples/plugins/wasm-tcp-stats`](../examples/plugins/wasm-tcp-stats) is a
+Rust proxy-wasm **network** plugin (`layer: network`) for TCP routers: it
+never changes traffic, counts each connection's bytes in both directions and
+logs them with the client address and SNI when the connection ends, tagged by
+its config (`{"tag": "db"}`; a router's `plugin.config` is read from filter
+state, falling back to the catalog default), and counts into
+`wasmcustom.tcp_stats.<tag>.*`. Build it with
+`examples/plugins/wasm-tcp-stats/build.sh` and mount
+`target/wasm32-wasip1/release/wasm_tcp_stats.wasm` into Envoy; its README
+has the catalog entry and labels.
+
+[`examples/plugins/ext-proc-header`](../examples/plugins/ext-proc-header) is
+a small Go ext_proc server: it answers requests whose path starts with a
+`-block` prefix (default `/blocked`) with a `403`, adds `x-ext-proc: <value>`
+to every other request (the upstream sees it) and response, and passes
+bodies through. Run it next to Envoy (its `Dockerfile` builds from the
+repository root) and declare it with `service: {address:
+"ext-proc-header:9000"}`.
+
 ## Protocol support (HTTP/2, HTTP/3, WebSockets)
 
 What the generated listeners speak today, from `buildHTTPSListener` and
@@ -1723,7 +2450,11 @@ any other request:
 
 **WebSockets and middleware.** Header, path, CORS, auth, IP and rate-limit
 middlewares act on the handshake request only. The `compress` filters leave
-the `101` response and the frames alone (verified). The `buffering`
+the `101` response and the frames alone (verified). An
+[ext_proc plugin](#ext_proc-plugins) sees the handshake and the `101`
+(header phases) and, in `streamed` body mode, the frames; one whose
+effective processing mode has a `buffered` body turns upgrades off on its
+routers exactly like `buffering` (verified on Envoy 1.37). The `buffering`
 middleware does not work with upgrades: Envoy's buffer filter waits for the
 end of the request body, which never comes on an upgrade, so the handshake
 would hang. Routers with a buffering middleware therefore have WebSocket
@@ -1973,7 +2704,7 @@ plane's log line for it.
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `envoy_cp_snapshot_builds_total` | counter | — | Snapshot build attempts: the startup static-only build plus one per docker scan (event-driven or `RESYNC_INTERVAL`) and one per static routes file change. |
+| `envoy_cp_snapshot_builds_total` | counter | — | Snapshot build attempts: the startup static-only build plus one per docker scan (event-driven or `RESYNC_INTERVAL`), one per static routes file change and one per [plugin retry](#plugin-config-delivery-ecds). |
 | `envoy_cp_snapshot_build_failures_total` | counter | — | Build attempts that failed to build or publish (the previous snapshot stays live). |
 | `envoy_cp_snapshot_build_duration_seconds` | histogram | — | Time to build and publish one update (buckets 1 ms – 10 s). |
 | `envoy_cp_snapshot_publishes_total` | counter | `result`: `published`, `unchanged` | Successful builds: `published` pushed a changed snapshot to Envoy; `unchanged` had the same content hash and was not re-pushed (see snapshot versioning). |
@@ -1985,7 +2716,7 @@ plane's log line for it.
 | `envoy_cp_xds_streams` | gauge | `type`: `ads`, `cds`, `eds`, `lds`, `rds`, `srds`, `vhds`, `sds`, `rtds`, `ecds`, `other`, and `delta_`-prefixed variants for incremental xDS | Currently open Envoy xDS streams (Envoy with the example bootstrap opens one `ads` stream). |
 | `envoy_cp_xds_ack_total` | counter | `type`: `cluster`, `endpoint`, `listener`, `route`, `scoped_route`, `virtual_host`, `secret`, `runtime`, `extension_config`, `rate_limit_config`, `other` | Responses Envoy accepted (ACKed). See [Envoy NACK detection](#nacks). |
 | `envoy_cp_xds_nack_total` | counter | `type`: as above | Responses Envoy rejected (NACKed): the config of that type was **not** applied. |
-| `envoy_cp_xds_nacked` | gauge | `type`: as above | Envoy nodes whose latest response of that type was NACKed and not yet superseded by an ACK, i.e. nodes still running an older config. |
+| `envoy_cp_xds_nacked` | gauge | `type`: as above | Envoy nodes whose latest response of that type was NACKed and not yet superseded by an ACK, i.e. nodes still running an older config. For `extension_config` (plugin configs) only an ACK of a different version counts ([ECDS](#nacks)). |
 | `envoy_cp_docker_last_successful_scan_timestamp_seconds` | gauge | — | Unix time of the last successful full container list. Alert when it falls far behind `RESYNC_INTERVAL`. |
 | `envoy_cp_docker_events_total` | counter | `action` | Docker events received, by action: `start`, `stop`, `die`, `kill`, `restart`, `pause`, `unpause`, `create`, `destroy`, `rename`, `update`, `health_status`, `attach`, `detach`, `commit`, `copy`, `export`, `oom`, `resize`, `top`, `connect`, `disconnect`, `exec_create`, `exec_start`, `exec_die`, `exec_detach`; the `: <detail>` suffix is dropped (`health_status: unhealthy` counts as `health_status`) and anything else is `other`. |
 | `envoy_cp_static_config_reloads_total` | counter | `result`: `success`, `failure` | Static routes file reloads: `success` re-parsed changed content (or recovered from a failure); `failure` is a new reload error, the last good routes stay live. Unchanged content and a repeat of the pending error are not counted. |
@@ -2006,6 +2737,7 @@ Rejection reason classes:
 | `invalid_rule` | A `.rule` expression that does not parse, or one (or its middleware chain) that cannot be translated to an Envoy route match (e.g. `ClientIP`). |
 | `conflict` | A duplicate router name across containers (HTTP or TCP); a replica of the same router with an incompatible definition; a docker router whose subdomain a static route already claims; conflicting forwardauth or `ipstrategy` settings; a recursive `errors` middleware; a TCP router whose SNI match overlaps a higher-precedence router's on every entrypoint it selects. |
 | `sso` | An `.sso` / static `sso` profile that cannot be applied (no `SSO_CONFIG_PATH`, the file failed to load, or the profile is unknown or invalid). |
+| `plugin` | A `plugin` middleware naming a plugin that cannot be applied (no `PLUGINS_CONFIG_PATH`, the catalog never loaded, the plugin is undeclared or invalid in it, or it is of the other layer: a network plugin on an HTTP router, an HTTP-layer plugin on a TCP router), on an HTTP router or a TCP router. Invalid catalog entries and a failed catalog reload also show on the info page with this reason (source `plugins`, kind `plugin` / `file`), but they are not routers and are not counted here. |
 | `unknown_entrypoint` | A router whose `.entrypoints` select no configured HTTP/TCP entrypoint (or a TCP router with no `.entrypoints` and no `TCP_DEFAULT_ENTRYPOINT`). |
 | `static_config` | A static-config router rejected when the file (re)loads (invalid `protocol`, `tls` block or wrongly typed `sso`); counted on every build. A failed reload of the whole file also shows on the info page with this reason (kind `file`), but it is not a router and is not counted here. |
 | `other` | Anything else; today a router whose container has no IP on its network yet. |
@@ -2054,7 +2786,8 @@ level=ERROR msg="envoy rejected xds config (NACK)" node=envoy type=type.googleap
 ```
 
 **After a NACK.** Envoy keeps serving its last accepted config of that type.
-The control plane does **not** re-send the rejected snapshot: it holds that
+The control plane does **not** re-send the rejected snapshot (ECDS aside,
+below): it holds that
 type for that node until the next snapshot is published, then sends it at
 once (if a newer snapshot was already published by the time the NACK
 arrives, it is sent immediately). `held_until_next_snapshot=true` on the
@@ -2067,6 +2800,19 @@ a nonce the control plane still remembers; for an unknown nonce
 snapshot as before. Delta xDS needs no hold: its server treats what it sent
 as delivered, so a NACK gets no re-send. The bundled bootstraps use
 state-of-the-world ADS.
+
+**ECDS (plugin configs).** Envoy applies an ECDS response one plugin at a
+time and stops at the first it rejects, so the plugins after it are not
+updated. An ECDS NACK is therefore answered with the **same** version again
+(`resent=true` on the `ERROR` line): Envoy skips the plugin it rejected
+(it remembers its hash) and applies the others. This happens at most 64
+times per version and stream, then the type is held like the others. Since
+Envoy remembers the hash of what it rejected, an ACK of a version it NACKed
+does not mean the rejected plugin runs: that node stays NACKed (also after
+a reconnect) until it ACKs a different version, e.g. the control plane's
+[retry](#plugin-config-delivery-ecds). Each NACK names one failing plugin;
+the distinct errors NACKed for one ECDS version are all kept, joined with
+`; `.
 
 Envoy NACKs the same version again only when it is sent again (e.g. after a
 reconnect): a NACK identical to the previous one for that node and type
@@ -2084,8 +2830,9 @@ version) is ACKed.
 is the short resource type, never the node ID or error text.
 
 **Info page.** With `INFO_ENDPOINT_ENABLED`, the info page has an "Envoy
-config status" table with one row per node and resource type: the node
-(and whether it is connected), the last ACKed version and time, and the last
+config status" table with one row per node and resource type (the plugins'
+ECDS configs are type `extension_config`): the node (and whether it is
+connected), the last ACKed version and time, and the last
 NACK (rejected version, nonce, time and Envoy's error message, with secrets
 redacted as described in [Rejected routers](#info-state)). Rows whose
 latest response was NACKed are highlighted and marked `NACKED`. All values
@@ -2107,9 +2854,9 @@ per router, middleware, service or container that was dropped, with
 
 | Column | Meaning |
 | --- | --- |
-| Source | `docker` or `static`. |
+| Source | `docker` or `static`; `plugins` for a [plugin catalog](#plugins-wasm-ext_proc) entry or file. |
 | Origin | Docker: the container name and short ID (`web-1 (0123456789ab)`), or `container/router` for a router dropped by the snapshot build; static: `path[index]` of the router in the static file, or the path itself for a `file` row. |
-| Kind | `router`, `middleware`, `service`, `tcp_router`, `tcp_service`, `container` (a container whose router labels are too broken to attribute), or `file` (the static routes file failed to reload; the last good routes are kept). |
+| Kind | `router`, `middleware`, `service`, `tcp_router`, `tcp_middleware`, `tcp_service`, `container` (a container whose router labels are too broken to attribute), or `file` (the static routes file or the plugin catalog failed to reload; the last good version is kept), or `plugin` (an invalid plugin catalog entry, origin `path[index]`). |
 | Name | The router, middleware or service name (a static router: its subdomain; a `file` row: the file's base name). |
 | Reason | The reason class, the same values as the `reason` label of `envoy_cp_routers_rejected` (see [the reason classes](#metrics)). |
 | Message | The human-readable reason, the error that is also logged, with secrets redacted (below). |
@@ -2120,15 +2867,15 @@ references, duplicate router names, conflicting replicas, unresolvable
 container IPs; invalid or conflicting middlewares and services), the static
 config file (invalid `protocol`/`tls`/`sso`), merging (a docker router whose
 subdomain a static route claims) and the snapshot build (duplicate router
-names, SSO profiles that cannot be applied, conflicting forwardauth or
+names, SSO profiles or plugins that cannot be applied (on HTTP or TCP routers), conflicting forwardauth or
 `ipstrategy` settings, recursive `errors` middlewares, unknown entrypoints,
 untranslatable rules, overlapping TCP SNI matches). The table shows the
 latest **successful** build, like the routes; a failed build leaves the
 previous one in place. Rows are sorted by source, origin, kind, name and
 reason. When nothing was rejected the page says so explicitly ("None").
 
-Router rows are exactly what `envoy_cp_routers_rejected` counts. Middleware,
-service, container and file rows are extra detail: a rejected middleware or service
+Router rows (`router`, `tcp_router`) are exactly what `envoy_cp_routers_rejected` counts. Middleware
+(`middleware`, `tcp_middleware`), service, container and file rows are extra detail: a rejected middleware or service
 is not counted itself, only the routers referencing it are (as
 `invalid_reference`), and those appear as rows too.
 
@@ -2153,6 +2900,8 @@ answers `405 Method Not Allowed`.
     "cert_secret_name": "wildcard-cert",
     "acme_sds_cluster_name": "acme_sds_cluster",
     "static_config_path": "/config/static.yaml",
+    "plugins_config_path": "/config/plugins.yaml",
+    "envoy_version": "1.37.0",
     "tracing": {
       "enabled": true,
       "otlp_endpoint": "otel-collector:4317",
@@ -2168,6 +2917,41 @@ answers `405 Method Not Allowed`.
       "source": "docker",
       "endpoints": ["172.20.0.5:8080"],
       "origin": "app-1/web"
+    }
+  ],
+  "plugins": [
+    {
+      "name": "wasm-header",
+      "kind": "wasm",
+      "layer": "http",
+      "phase": "pre_router",
+      "failure_mode": "closed",
+      "source": "/etc/envoy/plugins/wasm_header.wasm",
+      "sha256": "",
+      "vm_id": "wasm-header",
+      "routers": 1
+    },
+    {
+      "name": "banner",
+      "kind": "dynamic_module",
+      "layer": "http",
+      "phase": "pre_router",
+      "failure_mode": "closed",
+      "source": "libheader.so",
+      "sha256": "",
+      "vm_id": "",
+      "routers": 2
+    },
+    {
+      "name": "tcp-stats",
+      "kind": "wasm",
+      "layer": "network",
+      "phase": "",
+      "failure_mode": "open",
+      "source": "/etc/envoy/plugins/wasm_tcp_stats.wasm",
+      "sha256": "",
+      "vm_id": "tcp-stats",
+      "routers": 1
     }
   ],
   "rejections": [
@@ -2254,10 +3038,10 @@ Everything on the page is HTML-escaped.
 ## TCP routers, raw TCP, and TLS passthrough
 
 TCP routing is a separate label namespace (`envoy.tcp.*`) from HTTP. It
-never attaches an HTTP connection manager: a TCP filter chain always carries
-exactly a `tcp_proxy` network filter, optionally gated by Envoy's TLS
-inspector for passthrough. No TCP middlewares are supported in this
-milestone.
+never attaches an HTTP connection manager: a TCP filter chain carries a
+`tcp_proxy` network filter, optionally gated by Envoy's TLS inspector for
+passthrough, preceded by the network filters of the router's
+[TCP middlewares](#tcp-middlewares) (network-layer plugins), if any.
 
 ### Per-router fields
 
@@ -2272,6 +3056,43 @@ Each router is a group of labels sharing the prefix
 | `envoy.tcp.routers.<name>.priority` | no | Explicit integer priority; higher wins on overlapping SNI. See [Precedence and conflicts](#tcp-precedence-and-conflicts). |
 | `envoy.tcp.routers.<name>.tls.passthrough` | no (default `false`) | `true` selects TLS passthrough; `false` (default) selects raw TCP. |
 | `envoy.tcp.routers.<name>.network` | no | Docker network override, same semantics as the HTTP router field. |
+| `envoy.tcp.routers.<name>.middlewares` | no | Ordered list (same [list syntax](#list-syntax) as the HTTP router label) of [TCP middlewares](#tcp-middlewares): the router's network plugins, run in this order before the `tcp_proxy`. |
+
+### TCP middlewares
+
+TCP middlewares live in their own namespace, `envoy.tcp.middlewares.<name>.*`,
+and `plugin` is their only type: it enables a
+[network-layer plugin](#network-tcp-plugins) of the operator's catalog.
+
+| Label | Meaning |
+| --- | --- |
+| `envoy.tcp.middlewares.<m>.plugin.name` | Required: a catalog entry with `layer: network`. |
+| `envoy.tcp.middlewares.<m>.plugin.config` | Optional JSON object (at most 64 KiB), merged over the entry's default `config` as an RFC 7386 merge patch, as for HTTP. It reaches the plugin as connection filter state ([contract](#network-tcp-plugins)). |
+
+```yaml
+labels:
+  envoy.tcp.routers.pg.middlewares: stats
+  envoy.tcp.middlewares.stats.plugin.name: tcp-stats
+  envoy.tcp.middlewares.stats.plugin.config: '{"tag":"db"}'
+```
+
+- Any other type (`ratelimit`, `ipallowlist`, ...) or field makes that
+  middleware invalid, with a message saying `plugin` is the only TCP
+  middleware type.
+- An HTTP middleware (`envoy.http.middlewares.<m>`) is not visible to TCP
+  routers, even with the same name; a TCP router naming a middleware that
+  only exists as an HTTP one is rejected with a message saying so.
+- Like HTTP middlewares, TCP middlewares are global across containers: an
+  identical definition on several containers is fine, conflicting ones
+  invalidate the middleware. An invalid or unknown middleware rejects only
+  the TCP routers using it (`invalid_reference`); the middleware itself
+  shows as a `tcp_middleware` row (not counted). A label whose middleware
+  name is empty (`envoy.tcp.middlewares..plugin.name`) skips the
+  container's TCP routers (`invalid_label`).
+- A router can enable a given plugin once (`invalid_label` otherwise).
+- A router whose plugin cannot be applied (no catalog, undeclared or
+  invalid entry, an HTTP-layer plugin, ...) is rejected with reason
+  `plugin`: it never serves without its plugin.
 
 ### The SNI rule DSL
 
@@ -2428,8 +3249,8 @@ listener with no TLS inspection since it is not TLS passthrough.
 
 ### Limitations
 
-- No TCP middlewares in this milestone (no rate limiting, IP filtering,
-  etc. on TCP routers).
+- The only TCP middlewares are network-layer [plugins](#network-tcp-plugins):
+  there is no built-in TCP rate limiting, IP filtering, etc.
 - A raw TCP router's rule must be exactly `HostSNI(*)`; concrete SNI
   matching requires TLS passthrough (or termination, which is out of scope
   here).
@@ -2456,7 +3277,8 @@ envoy-control-plane --check [flags]
 Settings come from the **same environment variables** as the running control
 plane (`BASE_DOMAIN`, `HTTP_PORT`/`HTTPS_PORT`, `HTTP_ENTRYPOINTS`,
 `TCP_ENTRYPOINTS`, the front-door, `ACCESS_LOG_*` and `TRACING_*` settings,
-`STATIC_CONFIG_PATH`, `SSO_CONFIG_PATH`, `DOCKER_NETWORK`, `DOCKER_HOST`, ...),
+`STATIC_CONFIG_PATH`, `SSO_CONFIG_PATH`, `PLUGINS_CONFIG_PATH`, `ENVOY_VERSION`,
+`DOCKER_NETWORK`, `DOCKER_HOST`, ...),
 validated the same way; set them as in your deployment so the result matches.
 Settings only the server uses are ignored: `XDS_PORT`, `XDS_TLS_*`,
 `INFO_ENDPOINT_ENABLED`, `INFO_PORT`, `METRICS_ENABLED`, `METRICS_PORT`,
@@ -2466,6 +3288,8 @@ Settings only the server uses are ignored: `XDS_PORT`, `XDS_TLS_*`,
 | --- | --- |
 | `--static PATH` | Static routes YAML (overrides `STATIC_CONFIG_PATH`). A file-level error (bad YAML, duplicate subdomain, missing port, ...) is a load error: exit 2. |
 | `--sso PATH` | SSO profiles YAML (overrides `SSO_CONFIG_PATH`). Loaded like the runtime does: a file that fails to load rejects every sso-labeled router and is listed under Errors (exit 1); an invalid profile is listed too. |
+| `--plugins PATH` | [Plugin catalog](#plugins-wasm-ext_proc) YAML (overrides `PLUGINS_CONFIG_PATH`). A catalog that fails to load rejects every router using a `plugin` middleware and is listed under Errors (exit 1); each invalid entry is listed too. With `--envoy-bin`, local module paths that do not exist here (they live in the Envoy container) are validated with a do-nothing placeholder proxy-wasm module, reported as "Plugin modules not present here"; remote sources are not fetched by `--mode validate`. Dynamic modules are never loaded (see [Envoy validation](#envoy-validation)). |
+| `--envoy-version X.Y.Z` | The exact Envoy version the config is for (overrides `ENVOY_VERSION`; a leading `v` is stripped). `dynamic_module` entries require it and must match it. Anything less exact (`1.37`, `v1.37-latest`) is a usage error (exit 2). |
 | `--compose PATH` | A docker-compose file. Repeat to merge files like `docker compose -f a.yml -f b.yml`: per service, a later file replaces `container_name`, merges `labels` per key and adds `networks`. |
 | `--compose-project NAME` | Project name for generated container names (default: the files' top-level `name:`, else the first file's directory name). |
 | `--docker` | Also list the live daemon's running containers once (`DOCKER_HOST` as usual). Compose services and live containers go through **one** discovery pass, so conflicts between them are found as at runtime. A live container with the same name as a compose service is left out: deploying the compose file replaces it. |
@@ -2537,11 +3361,13 @@ error: write `$$`.
 
 The text report lists the accepted HTTP routes (public host, rule, upstream
 service/cluster and endpoints, entrypoints, middlewares, SSO profile, source
-`static`/`docker`/`compose` and origin), the accepted TCP routers, and every
+`static`/`docker`/`compose` and origin), the accepted TCP routers (rule,
+service, endpoints, entrypoints, mode, TCP middlewares, source and origin;
+JSON `middlewares`, omitted when empty), and every
 rejection (source, origin, kind, name, reason class and message, redacted like
 the [info page](#info-state)), all sorted, then a summary with the snapshot's
 content-hash version (the version the running control plane would publish for
-the same input). Output of the example below, with one typo in a port label:
+the same input, unless it [retried a plugin](#plugin-config-delivery-ecds)). Output of the example below, with one typo in a port label:
 
 ```yaml
 # docker-compose.yml
@@ -2642,7 +3468,8 @@ empty for a subdomain-only router.
 
 `--dump json|yaml` writes the generated xDS resources: an object with the
 `version`, then `listeners`, `clusters`, `routes` and `endpoints` (and any
-other type present, e.g. `secrets`), each sorted by resource name, every
+other type present, e.g. `extension_configs`, the plugins' ECDS configs),
+each sorted by resource name, every
 resource in protojson form with its `@type`. The YAML is the same document
 re-encoded with the key order kept. The dump is byte-identical across runs for
 the same input, so it can be committed and diffed. Inline secret material
@@ -2674,7 +3501,22 @@ become static with their endpoints, the listener certificate (normally from
 the envoy-acme SDS cluster) is a throwaway self-signed one, and SDS secret
 files that do not exist on this machine (the SSO profiles' `sds_path` files
 live in the Envoy container) are replaced by placeholders, which the report
-lists. Envoy's verdict is printed, with its output on failure (exit 1):
+lists. Plugin filters get their ECDS config inline, the network plugins of
+the TCP routers' filter chains too (a remote module's
+`nack_on_code_cache_miss` is turned off there, since validate mode never
+fetches), and local modules missing here are validated with a do-nothing
+placeholder module (also as a network filter). A TCP router's
+`set_filter_state` filter is validated as generated, so a router config that
+would not be a valid format string fails here. Dynamic modules are **never loaded**: validate mode would `dlopen`
+the operator's native library on the machine running `check` (running its
+code there), or fail because it is not installed there. Each one is replaced
+by a do-nothing filter (an empty `header_mutation` in its `match_delegate`
+wrapper; for a network dynamic module, an RBAC network filter without rules)
+and listed as "Dynamic modules NOT validated" (JSON
+`envoy_validate.unvalidated_dynamic_modules`, as `<plugin> (lib<module>.so)`):
+the config around it is validated, the module itself (whether it loads in
+that Envoy, and accepts its config) is not. Envoy's verdict is printed, with
+its output on failure (exit 1):
 
 ```text
 $ envoy-control-plane check --compose docker-compose.yml --static routes.yaml --envoy-bin ./envoy
@@ -2816,6 +3658,7 @@ features documented elsewhere in this file) are supported.
 | *(provider default: skip starting/unhealthy containers)* | *(same default)*; `envoy.docker.ignorehealth=true` opts a container out | Both skip containers whose Docker HEALTHCHECK is `starting` or `unhealthy`. When no healthy server is left, Traefik by default (`allowEmptyServices=false`) drops the router, so requests fall through to other routers or 404; this control plane always keeps the router and answers `503`, like Traefik with `allowEmptyServices=true`. Traefik has no per-container opt-out label. See [Docker HEALTHCHECK status](#docker-healthcheck-status). |
 | `traefik.tcp.routers.<r>.rule=HostSNI(\`db.example.com\`)` | `envoy.tcp.routers.<r>.rule=HostSNI(db.example.com)` | Same idea, no backticks. See [TCP routers](#tcp-routers-raw-tcp-and-tls-passthrough). |
 | `traefik.tcp.routers.<r>.tls.passthrough=true` | `envoy.tcp.routers.<r>.tls.passthrough=true` | Same semantics. |
+| `traefik.tcp.routers.<r>.middlewares=<m>` | `envoy.tcp.routers.<r>.middlewares=<m>` | Same list label, but the only TCP middleware type is `plugin` (`envoy.tcp.middlewares.<m>.plugin.name`, a network-layer plugin of the operator's catalog). Traefik's TCP `ipallowlist` and `inflightconn` have no equivalent. See [TCP middlewares](#tcp-middlewares). |
 
 Traefik features with **no equivalent** in this control plane (do not expect
 these labels to do anything if carried over verbatim): dynamic file/etcd/consul
