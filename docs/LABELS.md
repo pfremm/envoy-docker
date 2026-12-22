@@ -2072,8 +2072,13 @@ every router of every container, not just the one using the plugin.
 
 **Config errors.** A module refusing its config is NACKed with only
 `Failed to create filter config: Failed to initialize dynamic module` (no
-module name; the module's own log line is in Envoy's log). The previous
-config keeps serving. This is not retried.
+module name; the module's own log line is in Envoy's log). This is not
+retried. Only the filter keeps its previous config (ECDS): routes always
+carry the merged config in their metadata, and RDS is accepted on its own,
+so after a rejected edit (a missing new module, a refused config) the **old**
+module keeps running while the routes enabling it already carry the **new**
+merged config. A module must therefore validate the route config and fall
+back when it does not fit, rather than trust it, and never panic on it.
 
 **Upgrading a module.** Envoy keeps a loaded library as long as any config
 uses it: replacing `lib<module>.so` (even by a rename) and pushing the config
@@ -2128,7 +2133,8 @@ arrives), a `failure_mode: closed` plugin has no config, and the routes
 enabling it answer **500** until one loads; other routes are unaffected. A
 `failure_mode: open` plugin falls back to a built-in no-op config: its
 routes pass through untouched. A rejected **edit** (Envoy NACKs it) keeps the
-plugin's previous config serving.
+plugin's previous config serving, though the routes enabling it already
+carry the new merged config (wasm and dynamic_module).
 
 **Remote modules.** A config naming a module Envoy does not have yet is
 refused once (a NACK, `Unable to create Wasm plugin <name>`) while Envoy
