@@ -237,7 +237,7 @@ standard middleware stack. Unsupported orderings reject only that router.
 | `buffering` | `maxrequestbytes` (required); `maxresponsebytes`, `memrequestbytes`, `memresponsebytes` and `retryexpression` are rejected |
 | `errors` | `status` (required list of codes/ranges like `404,500-599`), `service` (required), `query` (path, optional) |
 | `grpcweb` | `enabled` (must be `true`; omit the middleware if you don't want gRPC-Web) |
-| `plugin` | `name` (required: a plugin the operator declared in the [plugin catalog](#plugins-wasm-ext_proc)), `config` (optional JSON object: merged over a wasm entry's default config; for an ext_proc entry only `{"processing_mode": {...}}` overrides) |
+| `plugin` | `name` (required: a plugin the operator declared in the [plugin catalog](#plugins-wasm-ext_proc)), `config` (optional JSON object: merged over a wasm or dynamic_module entry's default config; for an ext_proc entry only `{"processing_mode": {...}}` overrides) |
 
 #### Resilience and protocol middleware
 
@@ -491,8 +491,9 @@ fixed, ordered HTTP filter chain no matter which middlewares routers use:
    when it is on, see [HSTS](#hsts)), then
    `envoy.filters.http.header_mutation.hsts_route` (a router's own
    `headers.stsseconds` policy), then the `pre_auth`
-   [plugins](#plugins-wasm-ext_proc) (`envoy.filters.http.wasm.<name>` or
-   `envoy.filters.http.ext_proc.<name>`, sorted by name)
+   [plugins](#plugins-wasm-ext_proc) (`envoy.filters.http.wasm.<name>`,
+   `envoy.filters.http.ext_proc.<name>` or
+   `envoy.filters.http.dynamic_modules.<name>`, sorted by name)
 2. one `envoy.filters.http.oauth2.<profile>` per browser SSO profile
    (sorted), `envoy.filters.http.jwt_authn`, and
    `envoy.filters.http.rbac.sso_clients` when a profile sets
@@ -1687,23 +1688,31 @@ an SDS file reference ({name, sds_path}) as in
 
 The operator can run custom proxy code in Envoy's HTTPS filter chain:
 [proxy-wasm](https://github.com/proxy-wasm/spec) modules inside Envoy
-(`kind: wasm`), or an external gRPC service Envoy streams requests to
-(`kind: ext_proc`, see [ext_proc plugins](#ext_proc-plugins)). Plugins are declared once, by the
+(`kind: wasm`), an external gRPC service Envoy streams requests to
+(`kind: ext_proc`, see [ext_proc plugins](#ext_proc-plugins)), or a native
+shared library Envoy loads into its own process (`kind: dynamic_module`, see
+[Dynamic modules (native code)](#dynamic-modules-native-code), and read its
+security warning first). Plugins are declared once, by the
 operator, in a **plugin catalog** file; routers enable them with a `plugin`
 middleware that can only *name* a declared plugin. A container label can never
-load code, point Envoy at a module or a service, or change a plugin's phase,
-failure mode, timeouts or mutation rules.
+load code, point Envoy at a module, a library or a service, or change a
+plugin's phase, failure mode, timeouts or mutation rules.
 
 ### Plugin catalog (`PLUGINS_CONFIG_PATH`)
 
 `PLUGINS_CONFIG_PATH` points at the catalog YAML (optional; unset means no
 plugins, and every router using a `plugin` middleware is rejected):
 
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PLUGINS_CONFIG_PATH` | unset | The catalog file. |
+| `ENVOY_VERSION` | unset | The **exact** version (`x.y.z`, a leading `v` is stripped) of the Envoy this control plane configures, e.g. `1.37.0`. Required by `dynamic_module` entries, which must have been built for it ([Dynamic modules](#dynamic-modules-native-code)); anything less exact (`1.37`, `v1.37-latest`) is a startup error. When set, an Envoy connecting with another version is logged as an `ERROR` (once per node and version); its config is still served. |
+
 ```yaml
 # /etc/envoy-control-plane/plugins.yaml
 plugins:
   - name: wasm-header            # required, unique, [a-z0-9-]+ (max 63)
-    kind: wasm                   # wasm | ext_proc (dynamic_module is not yet supported)
+    kind: wasm                   # wasm | ext_proc | dynamic_module
     source:
       path: /etc/envoy/plugins/wasm_header.wasm   # a file INSIDE the Envoy container
     phase: pre_router            # pre_auth | post_auth | pre_router (default pre_router)
@@ -1726,16 +1735,21 @@ plugins:
     kind: ext_proc
     service: {address: "ext-proc:9000"}
     failure_mode: open
+  - name: banner                 # a dynamic module, see "Dynamic modules (native code)"
+    kind: dynamic_module
+    module: header               # Envoy loads libheader.so from ENVOY_DYNAMIC_MODULES_SEARCH_PATH
+    envoy_version: "1.37.0"      # must equal ENVOY_VERSION
+    config: {header: x-banner, value: hello}
 ```
 
 | Field | Notes |
 | --- | --- |
 | `name` | Required, unique, 1-63 lowercase letters, digits or `-`. The first entry with a name wins; a later duplicate is rejected. |
-| `kind` | `wasm` or `ext_proc` (its fields: [ext_proc plugins](#ext_proc-plugins)). `dynamic_module` is recognized but **not yet supported**: such an entry is rejected with that message (the rest of the catalog still loads). Fields of the other kind are rejected (e.g. `source` on an `ext_proc` entry). |
+| `kind` | `wasm`, `ext_proc` (its fields: [ext_proc plugins](#ext_proc-plugins)) or `dynamic_module` (its fields: [Dynamic modules](#dynamic-modules-native-code)). Fields of another kind are rejected (e.g. `source` on an `ext_proc` entry, `module` on a `wasm` entry). |
 | `source.path` | Absolute path of the module **inside the Envoy container**. Envoy reads it, not the control plane: mount it into Envoy (e.g. `./plugins:/etc/envoy/plugins:ro`). A missing file makes Envoy reject the plugin's config (a NACK, `Invalid path: <path>`): the previous config of that plugin keeps serving, and the control plane retries until the file appears ([Plugin config delivery](#plugin-config-delivery-ecds)). |
 | `source.url` + `source.sha256` | `http://` or `https://` URL (no credentials, no fragment) and the module's lowercase hex SHA-256 (64 characters, required). Envoy fetches it itself (Envoy `RemoteDataSource`) through a generated cluster `plugin_source__<name>` (TLS with SNI for `https`) and verifies the digest. The fetch happens in the background when a config with a new `sha256` arrives; see [Plugin config delivery](#plugin-config-delivery-ecds) for what that means. `timeout` is per fetch. `retries` is still accepted and passed to Envoy as the source's retry policy, but Envoy does not use it for these background fetches: a failed fetch is retried by the control plane re-sending the config. Pin a versioned URL: changing the content without changing `sha256` makes the fetch fail. |
 | `phase` | Where the plugin runs, see below. |
-| `failure_mode` | `closed`: requests on routes using the plugin fail (500/503) when the VM cannot load or crashes (Envoy `failure_policy: FAIL_CLOSED`), or when an ext_proc service is unreachable, errors or times out (`failure_mode_allow: false`: 500, 504 on a timeout). `open`: they pass through the plugin untouched (`FAIL_OPEN`, `failure_mode_allow: true`). |
+| `failure_mode` | `closed`: requests on routes using the plugin fail (500/503) when the VM cannot load or crashes (Envoy `failure_policy: FAIL_CLOSED`), or when an ext_proc service is unreachable, errors or times out (`failure_mode_allow: false`: 500, 504 on a timeout), or when a dynamic module cannot be loaded. `open`: they pass through the plugin untouched (`FAIL_OPEN`, `failure_mode_allow: true`). A dynamic module that crashes takes Envoy down whatever the mode. |
 | `vm_id` | Plugins with the same `vm_id` **and the same module** share one Wasm VM. Two entries with the same `vm_id` but different modules are rejected (the later one). |
 | `root_id` | Optional proxy-wasm root context id (for modules hosting several plugins). |
 | `config` | Default plugin configuration, a JSON object (default `{}`), passed to the plugin as its plugin configuration (a JSON string). |
@@ -1760,7 +1774,7 @@ one bad edit. A catalog that never loaded rejects every router using a
 
 ### Phases
 
-Neither Envoy's Wasm nor its ext_proc filter has a phase setting of its own (Istio's `WasmPlugin`
+None of Envoy's Wasm, ext_proc and dynamic modules filters has a phase setting of its own (Istio's `WasmPlugin`
 `AUTHN`/`AUTHZ`/`STATS` phases are likewise just filter positions), so a phase
 is a slot of the [fixed HTTPS filter chain](#fixed-https-filter-chain):
 
@@ -1770,7 +1784,7 @@ is a slot of the [fixed HTTPS filter chain](#fixed-https-filter-chain):
 | `post_auth` | after every auth filter and the request mutations (`headers`, path rewrites), before gRPC-Web/compression/CORS | only requests every auth filter let through, as rewritten |
 | `pre_router` | last, right before the router (after CORS, compression, buffering) | the request exactly as forwarded; the upstream response first, before compression |
 
-Within a phase plugins (of both kinds) run in name order.
+Within a phase plugins (of every kind) run in name order.
 
 ### Plugin middleware
 
@@ -1801,6 +1815,8 @@ is wrapped in `match_delegate` and a route enables it with an empty
 `ExtensionWithMatcherPerRoute`. Enabling or disabling a plugin on a router
 therefore only changes RDS; the Listener stays byte-identical. The plugin's
 own config comes over ECDS ([Plugin config delivery](#plugin-config-delivery-ecds)).
+Dynamic modules are installed and enabled the same way
+([Dynamic modules](#dynamic-modules-native-code)).
 
 **Per-route config contract.** For the same reason the merged per-router
 config cannot be a per-route filter config. It is written to the route's
@@ -1825,9 +1841,12 @@ itself are prefixed `wasmcustom.` by Envoy.
 **Info page.** With `INFO_ENDPOINT_ENABLED`, a Plugins table (and the
 `plugins` array of `/api/state`) lists each loaded plugin: name, kind,
 phase, failure mode, source (a URL without userinfo, query or fragment; for
-an ext_proc plugin its service as `grpc://host:port` or `grpcs://host:port`),
-the expected `sha256` of a remote source, VM id (wasm) and the number of
-published routers enabling it. Plugin configs are never shown.
+an ext_proc plugin its service as `grpc://host:port` or `grpcs://host:port`;
+for a dynamic module the `lib<module>.so` file Envoy loads),
+the expected `sha256` of a remote source, VM id (wasm; empty for the other
+kinds) and the number of published routers enabling it. Plugin configs are
+never shown. The settings show `ENVOY_VERSION` (`envoy_version`, `""` when
+unset).
 
 ### ext_proc plugins
 
@@ -1927,21 +1946,178 @@ the service is down; `open` lets them through.
 `immediate_responses_sent`, `message_timeouts`, ...), e.g.
 `http.https.ext_proc.tagger.streams_started`.
 
+### Dynamic modules (native code)
+
+> **⚠ Security warning: a dynamic module is native code running unsandboxed
+> inside the Envoy process.** It has Envoy's privileges and all of its
+> memory: the listener **TLS private keys**, the **SSO client secrets and
+> HMAC keys**, and every request and response of every router, not just the
+> routes enabling it. A bug, a crash or a Rust panic in it **takes the whole
+> Envoy process down** (no `failure_mode` helps). Envoy checks **no signature
+> and no sha256**: whatever file has the module's name is loaded. Mount the
+> module directory **read-only**, only from a build you trust; anyone who
+> can write to the search path (or to `LD_LIBRARY_PATH`) can run code in
+> Envoy. **Prefer a [Wasm plugin](#plugin-catalog-plugins_config_path)**
+> (sandboxed, crash-isolated, digest-pinned) or an
+> [ext_proc service](#ext_proc-plugins) unless you need native code.
+
+A `dynamic_module` entry names a shared library implementing Envoy's
+[dynamic modules](https://www.envoyproxy.io/docs/envoy/v1.37.0/intro/arch_overview/advanced/dynamic_modules)
+HTTP filter ABI (`envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter`),
+typically built with Envoy's Rust SDK
+([`examples/plugins/dynamic-module-header`](../examples/plugins/dynamic-module-header)).
+As for every plugin, labels can only *name* a declared entry: a container
+label can never load a library or choose which one.
+
+```yaml
+plugins:
+  - name: banner
+    kind: dynamic_module
+    module: header             # required: Envoy loads libheader.so
+    envoy_version: "1.37.0"    # required: the exact Envoy version the module was built for
+    filter_name: header        # optional (default: the plugin name)
+    phase: pre_router          # pre_auth | post_auth | pre_router (default pre_router)
+    failure_mode: closed       # open | closed (default closed)
+    config:                    # default config, a JSON object (default {})
+      header: x-banner
+      value: hello
+```
+
+| Field | Notes |
+| --- | --- |
+| `module` | The library **name**: `module: header` loads `libheader.so`. 1-128 letters, digits, `_` or `-` (not starting with `-`). A path, a file name or anything with `/` or `.` (e.g. `libheader.so`) is rejected: Envoy looks the name up in its search path (below), never at a path. |
+| `envoy_version` | The exact Envoy version `x.y.z` (a leading `v` is stripped) whose SDK the module was built against. Quote it in YAML: an unquoted `1.37` is a number and is rejected as inexact. It must equal `ENVOY_VERSION`, which must be set: an entry without it, or for another version, is rejected (with both versions named) and only the routers using it are rejected. |
+| `filter_name` | Which filter of the module to create (a module may implement several), 1-128 letters, digits, `_`, `.` or `-`; default the plugin name. It is also the route metadata key of the routers' configs (below). |
+| `config` | The default config, passed to the module as its filter config (a `google.protobuf.StringValue` holding the JSON object). A module refusing it makes Envoy NACK the config. |
+| `phase`, `failure_mode` | As for wasm. `failure_mode` only covers a module Envoy **cannot load** (or whose config it refuses on first load): `closed` answers 500 on the routes enabling it, `open` passes them through (a built-in no-op config). It does not cover a module that crashes or panics: that kills Envoy. |
+
+`source`, `vm_id`, `root_id` and the ext_proc fields do not apply (there is
+no URL source: a library cannot be fetched); `module`, `envoy_version` and
+`filter_name` do not apply to the other kinds. `terminal_filter`,
+`do_not_close` and `load_globally` are never set and not configurable:
+`do_not_close` would keep a library resident after its last use, so a module
+that failed Envoy's ABI check would still be loaded at the next attempt,
+which then skips the check.
+
+**Where Envoy finds the library.** By name only, first
+`$ENVOY_DYNAMIC_MODULES_SEARCH_PATH/lib<module>.so` (one directory; Envoy's
+**working directory** when the variable is unset), then a plain
+`dlopen("lib<module>.so")`, i.e. `LD_LIBRARY_PATH` and the system library
+directories. Set the variable on the **Envoy** container and mount the
+directory read-only:
+
+```yaml
+envoy:
+  image: envoyproxy/envoy:v1.37.0          # an exact tag, not v1.37-latest
+  environment:
+    ENVOY_DYNAMIC_MODULES_SEARCH_PATH: /etc/envoy/modules
+  volumes:
+    - ./modules:/etc/envoy/modules:ro
+```
+
+Every load failure in the search path is reported with the same text, the
+real reason (missing file, ABI mismatch, a glibc symbol the image lacks) is
+lost:
+
+```text
+Failed to load dynamic module: Failed to load dynamic module: libheader.so not found in any search path: /etc/envoy/modules/libheader.so or standard library paths such as LD_LIBRARY_PATH, /usr/lib, etc.
+```
+
+So when the file is there, check the version it was built for and the glibc
+it needs: the official `envoyproxy/envoy` image is Ubuntu 22.04 (glibc
+2.35); build modules on the same or an older glibc, never on a newer distro.
+
+**Why exact versions matter.** A module is compiled against one Envoy
+release's ABI header. Envoy 1.37.0 refuses a module whose ABI hash differs
+(reported as above). **From 1.37.1 on, Envoy only logs a warning**
+(`Dynamic module ABI version ... is deprecated`) **and loads it anyway**, and
+the ABI did change between 1.37.0 and 1.37.1: a module built for one patch
+release can load into another and misbehave or crash it. A floating image
+tag such as `envoyproxy/envoy:v1.37-latest` changes the patch release under
+a running deployment. Hence `ENVOY_VERSION`: the control plane rejects
+entries built for another version, and logs an `ERROR` for every connected
+Envoy whose reported build version (its node's `user_agent_build_version`)
+differs from `ENVOY_VERSION` (`connected Envoy's version differs from
+ENVOY_VERSION: dynamic modules built for ENVOY_VERSION may crash it`, once
+per node and version; the config is still served). Pin the Envoy image to the
+exact tag.
+
+**How a route enables it, and the per-route contract.** Like a wasm plugin:
+installed once, disabled, on every HTTPS listener as
+`envoy.filters.http.dynamic_modules.<name>`, wrapped in `match_delegate`, its
+config over ECDS, and enabled per route with an empty
+`ExtensionWithMatcherPerRoute`, so routers enabling or disabling it only
+change RDS. The router's merged config (the default `config` with its
+`plugin.config` label merged over it as a JSON merge patch) is a JSON string
+in the route metadata:
+
+```
+filter_metadata["envoy-control-plane.dynamic_modules"]["<filter_name>"]
+```
+
+A module reads it with the SDK's `get_metadata_string(Route,
+"envoy-control-plane.dynamic_modules", <filter_name>)` and falls back to its
+filter config when absent (or invalid: the sample logs and uses the
+default). The key is the **filter_name**, not the plugin name (and the
+namespace is not the wasm one), because Envoy passes a module its
+`filter_name` but never the catalog's plugin name. Two dynamic modules with
+the same `filter_name` on one router would read the same key, so that
+router is rejected (naming both plugins); other routers are unaffected.
+
+The dynamic modules filter has a native per-route config
+(`DynamicModuleFilterPerRoute`), deliberately **not used**: Envoy loads the
+module while parsing it in RDS, so a missing module, or a label-supplied
+config the module refuses, would get the **whole route table** rejected,
+every router of every container, not just the one using the plugin.
+
+**Config errors.** A module refusing its config is NACKed with only
+`Failed to create filter config: Failed to initialize dynamic module` (no
+module name; the module's own log line is in Envoy's log). The previous
+config keeps serving. This is not retried.
+
+**Upgrading a module.** Envoy keeps a loaded library as long as any config
+uses it: replacing `lib<module>.so` (even by a rename) and pushing the config
+again keeps running the **old** code. **Never overwrite the file in place**:
+the running Envoy has it mmapped, and that can crash it. To roll out new
+code without a restart, give it a new name:
+
+1. Build the new version as a new library, e.g. `libheader_v2.so` (the
+   sample: `[lib] name = "header_v2"`), and copy it next to the old one.
+2. Set `module: header_v2` in the catalog. Only the plugin's ECDS resource
+   changes: Envoy swaps the filter in place, with no listener change and no
+   failed request (verified under load).
+3. Delete the old file once nothing uses it.
+
+An Envoy restart also picks up new code under the same name. To move to
+another Envoy version, rebuild the module against that version's SDK, set
+`envoy_version` and `ENVOY_VERSION` to it, and run that exact Envoy image.
+
+**Retry and `check`.** A module Envoy cannot load is retried like a missing
+wasm file ([Plugin config delivery](#plugin-config-delivery-ecds)): mounting
+it later heals itself. `check --envoy-bin` never loads native code: it
+validates the config with a do-nothing filter in each module's place and
+says so ([Envoy validation](#envoy-validation)).
+
+**Stats.** Envoy keeps no per-plugin stats for a dynamic module; the only
+metrics are those the module defines itself.
+
 ### Plugin config delivery (ECDS)
 
 A plugin's filter config is not part of the listener. Each plugin filter on
 the HTTPS listeners is a `config_discovery` reference, and its config is an
 xDS extension config resource (ECDS) of the same name
-(`envoy.filters.http.wasm.<name>` / `envoy.filters.http.ext_proc.<name>`),
-served on the same ADS stream. Envoy swaps an ECDS config in place, without
+(`envoy.filters.http.wasm.<name>` / `envoy.filters.http.ext_proc.<name>` /
+`envoy.filters.http.dynamic_modules.<name>`), served on the same ADS stream. Envoy swaps an ECDS config in place, without
 draining anything.
 
 - **ECDS only:** a new module (`path`, `url`, `sha256`), `config`, `vm_id`,
-  `root_id`, and for ext_proc `service`, `processing_mode`, `timeouts` and
-  `mutation_rules`. The listeners stay byte-identical and open connections,
+  `root_id`, for ext_proc `service`, `processing_mode`, `timeouts` and
+  `mutation_rules`, and for a dynamic module `module`, `filter_name` and
+  `envoy_version` (with `ENVOY_VERSION`). The listeners stay byte-identical and open connections,
   WebSockets included, are kept. A new source or service host also changes
   that plugin's cluster (CDS); a new default `config` or `processing_mode`
-  also changes the routes enabling the plugin (RDS).
+  also changes the routes enabling the plugin (RDS), as does a dynamic
+  module's new `filter_name` (its route metadata key).
 - **Listener change** (all connections on it drain): adding or removing a
   catalog entry, and changing a plugin's `name`, `kind`, `phase` or
   `failure_mode`.
@@ -1965,16 +2141,22 @@ routes of a `failure_mode: closed` remote plugin answer 500 for about a
 second or two; use a local `path` to avoid that.
 
 **Retry.** When Envoy cannot load a wasm plugin (a module being downloaded,
-a missing module file, a failed fetch), the control plane re-sends that
-plugin's config after 1s, 2s, 4s ... up to 60s, until it loads: a module
-file mounted later heals itself. Any snapshot build in between (a docker
+a missing module file, a failed fetch) or a dynamic module (`lib<module>.so
+not found in any search path`, which is also how Envoy reports a library
+built for another ABI or needing a newer glibc), the control plane re-sends
+that plugin's config after 1s, 2s, 4s ... up to 60s, until it loads: a module
+file mounted later heals itself. Every plugin using that library is retried.
+A dynamic module refusing its config (`Failed to initialize dynamic module`)
+is not retried: the same config would be refused again. Any snapshot build in between (a docker
 event, `RESYNC_INTERVAL`) retries it sooner, so with the default 30s resync a
-failing plugin is retried at least every 30s. Each retry renames the wrapped extension to
-`envoy.filters.http.wasm.retry-<n>` (Envoy skips a config whose bytes it has
-seen before, even a rejected one), which changes only that plugin's ECDS
-resource. The backoff starts over when the plugin's own config changes or
-after a quiet period. The control plane logs each scheduled retry at `INFO`
-(`envoy could not load wasm plugin; retrying`). `check` always builds the
+failing plugin is retried at least every 30s. Each retry renames the wrapped
+extension to `envoy.filters.http.wasm.retry-<n>` (or
+`envoy.filters.http.dynamic_modules.retry-<n>`; Envoy skips a config whose
+bytes it has seen before, even a rejected one), which changes only that
+plugin's ECDS resource. The backoff starts over when the plugin's own config
+changes or after a quiet period. The control plane logs each scheduled retry
+at `INFO` (`envoy could not load plugin; retrying`, with the plugin's
+`kind`). `check` always builds the
 first attempt, so after a retry (e.g. once per new remote module) the
 running control plane's `/api/state` version differs from `check`'s for the
 same input.
@@ -2001,6 +2183,13 @@ Rust proxy-wasm plugin adding one response header, `{"header": ..., "value":
 --release`; needs `rustup target add wasm32-wasip1`, or `RUST_HOME` pointing
 at a self-contained rustup install) and mount
 `target/wasm32-wasip1/release/wasm_header.wasm` into Envoy.
+
+[`examples/plugins/dynamic-module-header`](../examples/plugins/dynamic-module-header)
+is a Rust dynamic module (`libheader.so`, built against the Envoy v1.37.0
+SDK) adding the same response header, honoring the dynamic module per-route
+contract. `make build` builds it (needs clang/libclang), `make smoke` runs
+it in a real Envoy 1.37.0; its README covers mounting, the glibc constraint
+and upgrades.
 
 [`examples/plugins/ext-proc-header`](../examples/plugins/ext-proc-header) is
 a small Go ext_proc server: it answers requests whose path starts with a
@@ -2513,6 +2702,7 @@ answers `405 Method Not Allowed`.
     "acme_sds_cluster_name": "acme_sds_cluster",
     "static_config_path": "/config/static.yaml",
     "plugins_config_path": "/config/plugins.yaml",
+    "envoy_version": "1.37.0",
     "tracing": {
       "enabled": true,
       "otlp_endpoint": "otel-collector:4317",
@@ -2540,6 +2730,16 @@ answers `405 Method Not Allowed`.
       "sha256": "",
       "vm_id": "wasm-header",
       "routers": 1
+    },
+    {
+      "name": "banner",
+      "kind": "dynamic_module",
+      "phase": "pre_router",
+      "failure_mode": "closed",
+      "source": "libheader.so",
+      "sha256": "",
+      "vm_id": "",
+      "routers": 2
     }
   ],
   "rejections": [
@@ -2828,7 +3028,8 @@ envoy-control-plane --check [flags]
 Settings come from the **same environment variables** as the running control
 plane (`BASE_DOMAIN`, `HTTP_PORT`/`HTTPS_PORT`, `HTTP_ENTRYPOINTS`,
 `TCP_ENTRYPOINTS`, the front-door, `ACCESS_LOG_*` and `TRACING_*` settings,
-`STATIC_CONFIG_PATH`, `SSO_CONFIG_PATH`, `DOCKER_NETWORK`, `DOCKER_HOST`, ...),
+`STATIC_CONFIG_PATH`, `SSO_CONFIG_PATH`, `PLUGINS_CONFIG_PATH`, `ENVOY_VERSION`,
+`DOCKER_NETWORK`, `DOCKER_HOST`, ...),
 validated the same way; set them as in your deployment so the result matches.
 Settings only the server uses are ignored: `XDS_PORT`, `XDS_TLS_*`,
 `INFO_ENDPOINT_ENABLED`, `INFO_PORT`, `METRICS_ENABLED`, `METRICS_PORT`,
@@ -2838,7 +3039,8 @@ Settings only the server uses are ignored: `XDS_PORT`, `XDS_TLS_*`,
 | --- | --- |
 | `--static PATH` | Static routes YAML (overrides `STATIC_CONFIG_PATH`). A file-level error (bad YAML, duplicate subdomain, missing port, ...) is a load error: exit 2. |
 | `--sso PATH` | SSO profiles YAML (overrides `SSO_CONFIG_PATH`). Loaded like the runtime does: a file that fails to load rejects every sso-labeled router and is listed under Errors (exit 1); an invalid profile is listed too. |
-| `--plugins PATH` | [Plugin catalog](#plugins-wasm-ext_proc) YAML (overrides `PLUGINS_CONFIG_PATH`). A catalog that fails to load rejects every router using a `plugin` middleware and is listed under Errors (exit 1); each invalid entry is listed too. With `--envoy-bin`, local module paths that do not exist here (they live in the Envoy container) are validated with a do-nothing placeholder proxy-wasm module, reported as "Plugin modules not present here"; remote sources are not fetched by `--mode validate`. |
+| `--plugins PATH` | [Plugin catalog](#plugins-wasm-ext_proc) YAML (overrides `PLUGINS_CONFIG_PATH`). A catalog that fails to load rejects every router using a `plugin` middleware and is listed under Errors (exit 1); each invalid entry is listed too. With `--envoy-bin`, local module paths that do not exist here (they live in the Envoy container) are validated with a do-nothing placeholder proxy-wasm module, reported as "Plugin modules not present here"; remote sources are not fetched by `--mode validate`. Dynamic modules are never loaded (see [Envoy validation](#envoy-validation)). |
+| `--envoy-version X.Y.Z` | The exact Envoy version the config is for (overrides `ENVOY_VERSION`; a leading `v` is stripped). `dynamic_module` entries require it and must match it. Anything less exact (`1.37`, `v1.37-latest`) is a usage error (exit 2). |
 | `--compose PATH` | A docker-compose file. Repeat to merge files like `docker compose -f a.yml -f b.yml`: per service, a later file replaces `container_name`, merges `labels` per key and adds `networks`. |
 | `--compose-project NAME` | Project name for generated container names (default: the files' top-level `name:`, else the first file's directory name). |
 | `--docker` | Also list the live daemon's running containers once (`DOCKER_HOST` as usual). Compose services and live containers go through **one** discovery pass, so conflicts between them are found as at runtime. A live container with the same name as a compose service is left out: deploying the compose file replaces it. |
@@ -2914,7 +3116,7 @@ service/cluster and endpoints, entrypoints, middlewares, SSO profile, source
 rejection (source, origin, kind, name, reason class and message, redacted like
 the [info page](#info-state)), all sorted, then a summary with the snapshot's
 content-hash version (the version the running control plane would publish for
-the same input, unless it [retried a wasm plugin](#plugin-config-delivery-ecds)). Output of the example below, with one typo in a port label:
+the same input, unless it [retried a plugin](#plugin-config-delivery-ecds)). Output of the example below, with one typo in a port label:
 
 ```yaml
 # docker-compose.yml
@@ -3050,7 +3252,15 @@ files that do not exist on this machine (the SSO profiles' `sds_path` files
 live in the Envoy container) are replaced by placeholders, which the report
 lists. Plugin filters get their ECDS config inline (a remote module's
 `nack_on_code_cache_miss` is turned off there, since validate mode never
-fetches). Envoy's verdict is printed, with its output on failure (exit 1):
+fetches). Dynamic modules are **never loaded**: validate mode would `dlopen`
+the operator's native library on the machine running `check` (running its
+code there), or fail because it is not installed there. Each one is replaced
+by a do-nothing filter (an empty `header_mutation` in its `match_delegate`
+wrapper) and listed as "Dynamic modules NOT validated" (JSON
+`envoy_validate.unvalidated_dynamic_modules`, as `<plugin> (lib<module>.so)`):
+the config around it is validated, the module itself (whether it loads in
+that Envoy, and accepts its config) is not. Envoy's verdict is printed, with
+its output on failure (exit 1):
 
 ```text
 $ envoy-control-plane check --compose docker-compose.yml --static routes.yaml --envoy-bin ./envoy
