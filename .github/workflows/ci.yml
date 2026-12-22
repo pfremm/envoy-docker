@@ -37,3 +37,54 @@ jobs:
 
       - name: Test (race)
         run: go test -race -count=1 ./...
+
+  dynamic-module-sample:
+    name: dynamic module sample (Rust, Envoy 1.37.0 SDK)
+    # The official envoyproxy/envoy image is Ubuntu 22.04 (glibc 2.35): a
+    # module built on a newer glibc may not load in it.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    env:
+      RUST_TOOLCHAIN: '1.98.1'
+    defaults:
+      run:
+        working-directory: examples/plugins/dynamic-module-header
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Install clang and libclang (bindgen)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libclang-dev
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+
+      - name: Cache cargo registry, git checkouts and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            examples/plugins/dynamic-module-header/target
+          key: dynamic-module-${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('examples/plugins/dynamic-module-header/Cargo.lock') }}
+
+      - name: Cache the Envoy release binary
+        uses: actions/cache@v4
+        with:
+          path: examples/plugins/dynamic-module-header/.envoy
+          key: envoy-1.37.0-linux-x86_64
+
+      - name: cargo fmt
+        run: cargo fmt --check
+
+      - name: Build (--locked)
+        run: ./build.sh
+
+      - name: Unit tests
+        run: ./build.sh test
+
+      - name: Smoke test in Envoy 1.37.0
+        run: ./smoke.sh
