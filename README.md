@@ -272,7 +272,7 @@ Files in `deploy/`:
 | `docker-compose.yml` | `docker-socket-proxy` (`tecnativa/docker-socket-proxy`, the only container with the Docker socket), `envoy-control-plane` (`ghcr.io/pfremm/envoy-docker:${ENVOY_DOCKER_TAG}`, non-root, reaches Docker through the proxy), `envoy` (`envoyproxy/envoy:v1.37-latest`, bootstrap rendered at start from `../envoy/bootstrap.yaml.tmpl`, or `../envoy/bootstrap-mtls.yaml.tmpl` when `BOOTSTRAP_TEMPLATE` selects it), `envoy-acme` (`ghcr.io/pfremm/envoy-acme:latest`), and a `traefik/whoami` demo at `whoami.<BASE_DOMAIN>`. Commented-out lines turn on [xDS mTLS](docs/LABELS.md#xds-mtls). |
 | `.env.example` | `BASE_DOMAIN`, `CERT_SECRET_NAME`, `ENVOY_DOCKER_TAG`, `ACME_CA_DIR`, `ENVOY_NODE_ID`. Copy to `.env`. |
 | `envoy-acme/sites.example.yaml` | envoy-acme certificate config. Copy to `envoy-acme/sites.yaml`. |
-| `config/static-routes.yaml` | Static routes (`STATIC_CONFIG_PATH`), empty by default. Hot-reloaded on change; a broken edit keeps the last good routes. |
+| `config/static-routes.yaml` | Static routes (`STATIC_CONFIG_PATH`), empty by default. Hot-reloaded when edited in place; an editor that replaces the file breaks the single-file mount, so restart `envoy-control-plane` then. A broken edit keeps the last good routes. |
 | `.gitignore` | Keeps `.env`, `envoy-acme/sites.yaml` and `secrets/` (SSO secret files, xDS certificates) out of git. |
 
 The stack uses three networks:
